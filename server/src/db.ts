@@ -205,6 +205,27 @@ db.exec(`
     applied_locally_at INTEGER DEFAULT 0
   );
 
+  -- Removal requests from other hubs (remove-files calls and sync tombstones) wait here for local approval (SEC-3)
+  CREATE TABLE IF NOT EXISTS peer_removal_requests (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    dedupe_key TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    identity_label TEXT DEFAULT '',
+    category TEXT DEFAULT '',
+    title TEXT DEFAULT '',
+    year TEXT DEFAULT '',
+    match_count INTEGER DEFAULT 0,
+    request_json TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    decided_at INTEGER DEFAULT 0,
+    result_json TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_peer_removal_requests_status ON peer_removal_requests(status, received_at);
+
   -- Local SFW Searchable Torrent Catalog Index (Archive.org Open Media, User Custom Sources, Prowlarr Harvest)
   CREATE TABLE IF NOT EXISTS torrent_index (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1860,4 +1881,146 @@ export function markPeerTombstoneApplied(canonicalKey: string, ts = Date.now()):
     ts,
     canonicalKey
   );
+}
+
+// --- Peer removal requests awaiting local approval (SEC-3) ---
+
+export type PeerRemovalRequestStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+export interface PeerRemovalRequestRecord {
+  id: string;
+  kind: 'remove-files' | 'tombstone';
+  status: PeerRemovalRequestStatus;
+  dedupeKey: string;
+  identity: string;
+  identityLabel: string;
+  category: string;
+  title: string;
+  year: string;
+  matchCount: number;
+  request: Record<string, any>;
+  deletedAt: number;
+  receivedAt: number;
+  decidedAt: number;
+  result: Record<string, any> | null;
+}
+
+function hydrateRemovalRequest(r: any): PeerRemovalRequestRecord {
+  const parse = (raw: unknown): Record<string, any> | null => {
+    try {
+      const v = JSON.parse(String(raw ?? ''));
+      return v && typeof v === 'object' ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    id: String(r.id),
+    kind: r.kind === 'tombstone' ? 'tombstone' : 'remove-files',
+    status: (['pending', 'approved', 'rejected', 'expired'].includes(r.status) ? r.status : 'pending') as PeerRemovalRequestStatus,
+    dedupeKey: String(r.dedupe_key || ''),
+    identity: String(r.identity || ''),
+    identityLabel: String(r.identity_label || ''),
+    category: String(r.category || ''),
+    title: String(r.title || ''),
+    year: String(r.year || ''),
+    matchCount: Number(r.match_count ?? 0),
+    request: parse(r.request_json) ?? {},
+    deletedAt: Number(r.deleted_at ?? 0),
+    receivedAt: Number(r.received_at ?? 0),
+    decidedAt: Number(r.decided_at ?? 0),
+    result: parse(r.result_json),
+  };
+}
+
+export function countPendingPeerRemovalRequests(): number {
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM peer_removal_requests WHERE status = 'pending'`).get() as { n?: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * Queues a removal request, or refreshes the pending one for the same target so a hub that repeats
+ * its tombstones every sync cycle produces exactly one prompt. Returns the pending record.
+ */
+export function upsertPendingPeerRemovalRequest(rec: {
+  kind: 'remove-files' | 'tombstone';
+  dedupeKey: string;
+  identity: string;
+  identityLabel: string;
+  category: string;
+  title: string;
+  year: string;
+  matchCount: number;
+  request: Record<string, any>;
+  deletedAt: number;
+  receivedAt: number;
+}): PeerRemovalRequestRecord {
+  const existing = db
+    .prepare(`SELECT id FROM peer_removal_requests WHERE status = 'pending' AND dedupe_key = ? LIMIT 1`)
+    .get(rec.dedupeKey) as { id?: string } | undefined;
+  if (existing?.id) {
+    db.prepare(
+      `UPDATE peer_removal_requests
+       SET identity = ?, identity_label = ?, match_count = ?, request_json = ?, deleted_at = MAX(deleted_at, ?)
+       WHERE id = ?`
+    ).run(rec.identity, rec.identityLabel, rec.matchCount, JSON.stringify(rec.request), rec.deletedAt, existing.id);
+    return getPeerRemovalRequest(existing.id)!;
+  }
+  const id = `rr_${crypto.randomBytes(8).toString('hex')}`;
+  db.prepare(
+    `INSERT INTO peer_removal_requests (
+      id, kind, status, dedupe_key, identity, identity_label, category, title, year, match_count,
+      request_json, deleted_at, received_at
+    ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    rec.kind,
+    rec.dedupeKey,
+    rec.identity,
+    rec.identityLabel,
+    rec.category,
+    rec.title,
+    rec.year,
+    rec.matchCount,
+    JSON.stringify(rec.request),
+    rec.deletedAt,
+    rec.receivedAt
+  );
+  return getPeerRemovalRequest(id)!;
+}
+
+export function getPeerRemovalRequest(id: string): PeerRemovalRequestRecord | null {
+  const row = db.prepare(`SELECT * FROM peer_removal_requests WHERE id = ?`).get(id);
+  return row ? hydrateRemovalRequest(row) : null;
+}
+
+export function listPeerRemovalRequests(status: PeerRemovalRequestStatus | 'all' = 'pending', limit = 100): PeerRemovalRequestRecord[] {
+  const lim = Math.max(1, Math.min(500, Math.floor(limit) || 100));
+  const rows =
+    status === 'all'
+      ? db.prepare(`SELECT * FROM peer_removal_requests ORDER BY received_at DESC LIMIT ?`).all(lim)
+      : db.prepare(`SELECT * FROM peer_removal_requests WHERE status = ? ORDER BY received_at DESC LIMIT ?`).all(status, lim);
+  return (rows as any[]).map(hydrateRemovalRequest);
+}
+
+/** Moves a pending request to its final state. Returns false when it was not pending any more. */
+export function decidePeerRemovalRequest(
+  id: string,
+  status: Exclude<PeerRemovalRequestStatus, 'pending'>,
+  result: Record<string, any> | null = null,
+  ts = Date.now()
+): boolean {
+  const res = db
+    .prepare(`UPDATE peer_removal_requests SET status = ?, decided_at = ?, result_json = ? WHERE id = ? AND status = 'pending'`)
+    .run(status, ts, result ? JSON.stringify(result) : null, id);
+  return Number(res.changes ?? 0) > 0;
+}
+
+/** Expires pending requests nobody decided and trims old decided rows. */
+export function prunePeerRemovalRequests(now = Date.now()): void {
+  db.prepare(`UPDATE peer_removal_requests SET status = 'expired', decided_at = ? WHERE status = 'pending' AND received_at < ?`).run(
+    now,
+    now - 30 * 86_400_000
+  );
+  db.prepare(`DELETE FROM peer_removal_requests WHERE status != 'pending' AND decided_at < ?`).run(now - 90 * 86_400_000);
 }

@@ -34,7 +34,13 @@ export interface PeerNodeConfig {
   name: string;
   label: string;
   url: string;
+  /** Token THIS hub presents to that peer (issued by the peer; plain text because it must be sent). */
   token?: string;
+  /**
+   * Opt-in: apply removal tombstones pulled from this peer without asking. Default false, which queues
+   * them for approval in the Ops Center (SEC-3).
+   */
+  autoApplyRemovals?: boolean;
 }
 
 export interface VaultSecrets {
@@ -121,6 +127,7 @@ export function getVault(): VaultSecrets {
         label: String(p.label || p.name || fallbackName).trim(),
         url: cleanUrl,
         token: typeof p.token === 'string' && p.token.trim() ? p.token.trim() : undefined,
+        autoApplyRemovals: p.autoApplyRemovals === true,
       };
     });
 
@@ -146,6 +153,10 @@ export function getVault(): VaultSecrets {
   return cachedVault;
 }
 
+/**
+ * Legacy shared token (`peerToken` / MEDIAHUB_PEER_TOKEN). Inbound it is only a reduced-scope fallback
+ * identity (see accessTokens.ts); outbound it is the default credential for peers without their own `token`.
+ */
 export function getPeerToken(): string {
   const envTok = (process.env.MEDIAHUB_PEER_TOKEN || '').trim();
   if (envTok) return envTok;

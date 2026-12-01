@@ -6,6 +6,7 @@ import { Router, type Request, type Response } from 'express';
 import {
   buildArchivedSnapshotFromItem,
   buildCanonicalKey,
+  countPendingPeerRemovalRequests,
   getCanonicalKeyForLocalItem,
   getDb,
   getLocalTmdbMetaMap,
@@ -27,10 +28,28 @@ import {
   type ArchivedItemSnapshot,
   type PeerTombstoneRecord,
 } from './db.js';
+import {
+  describeIdentity,
+  identityHasScope,
+  requiredPeerRemoteScope,
+  resolveRequestIdentity,
+  signOutboundRequest,
+  type AccessIdentity,
+} from './accessTokens.js';
+import { readAuditTail } from './auditLog.js';
 import { exportCuratedPlaylistsForPeer, mergePeerCuratedPlaylists } from './curatedLists.js';
 import { emitHubEvent } from './events.js';
-import { removeLocalMediaFiles, type LocalRemovalResult } from './mediaRemoval.js';
+import { isLocalRequest } from './locality.js';
+import { removeLocalMediaFiles, type LocalRemovalRequest, type LocalRemovalResult } from './mediaRemoval.js';
 import { GAME_DOWNLOADS_ROOT, GAMES_ROOT, getDiskUsage, IS_WINDOWS, isPathInside, MEDIA_ROOT } from './platform.js';
+import {
+  approveRemovalRequest,
+  describeRemovalRequests,
+  normalizeDeletedAt,
+  rejectRemovalRequest,
+  submitIncomingRemoval,
+  type RemovalMode,
+} from './removalApprovals.js';
 import { classifyGameFile, scanAllLibraries } from './scanner.js';
 import { getTorrentClientsStatus, getUnifiedDownloads, queueTorrent } from './torrentClient.js';
 import { exportTorrentIndexDelta, isAdultReleaseTitle, mergePeerTorrentIndexRows } from './torrentIndex.js';
@@ -187,29 +206,48 @@ export function isTailscaleHostHeader(hostHeader: string | undefined): boolean {
   return hostOnly.endsWith('.ts.net');
 }
 
-function timingSafeStrEqual(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const ba = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
-}
-
+/** True when the request carries a known per-device / per-peer token (or the legacy shared token). */
 export function hasValidPeerBearerToken(req: Request): boolean {
-  const expected = getPeerToken();
-  if (!expected) return false;
-  const auth = String(req.headers.authorization || '').trim();
-  if (!auth.toLowerCase().startsWith('bearer ')) return false;
-  const provided = auth.slice(7).trim();
-  return timingSafeStrEqual(provided, expected);
+  return resolveRequestIdentity(req) !== null;
 }
 
+/**
+ * Guard for /api/hub/peer/remote/*: the bearer token must be known AND carry the scope this exact
+ * method + route needs (see requiredPeerRemoteScope). Applies to local callers too.
+ */
 function requirePeerAuth(req: Request, res: Response, next: () => void): void {
-  if (!hasValidPeerBearerToken(req)) {
+  const identity = resolveRequestIdentity(req);
+  if (!identity) {
     res.status(401).json({ error: 'Valid Peer-Mesh Bearer token required' });
     return;
   }
+  const needed = requiredPeerRemoteScope(req.method, `${req.baseUrl}${req.path}`);
+  if (!identityHasScope(identity, needed)) {
+    res.status(403).json({ error: 'Token scope does not allow this route', requiredScope: needed });
+    return;
+  }
   next();
+}
+
+function requireLocalCaller(req: Request, res: Response, next: () => void): void {
+  if (!isLocalRequest(req)) {
+    res.status(403).json({ error: 'This route is only available on the hub itself' });
+    return;
+  }
+  next();
+}
+
+/** How removal requests from this token are treated: applied, queued for approval, or not accepted. */
+function removalModeForIdentity(identity: AccessIdentity): RemovalMode {
+  if (identity.scopes.has('peer:remove:auto')) return 'auto';
+  if (identity.scopes.has('peer:remove')) return 'queue';
+  return 'ignore';
+}
+
+function numOrNull(val: unknown): number | null {
+  if (val == null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
 }
 
 export function parsePeerItemId(id: string): { peerName: string; remoteId: string } | null {
@@ -232,7 +270,18 @@ function getTokenForPeer(peer: PeerNodeConfig): string {
 async function peerFetch(peer: PeerNodeConfig, reqPath: string, init: RequestInit = {}, timeoutMs = 10000): Promise<globalThis.Response> {
   const token = getTokenForPeer(peer);
   const headers = new Headers(init.headers ?? {});
-  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+    // State-changing calls carry a timestamp + nonce + HMAC over method, path and body: the receiving hub
+    // rejects replays and tampered bodies. Hubs that predate signed requests ignore the extra headers.
+    // Reads stay unsigned so a clock that is off by minutes cannot take streaming and catalogs down.
+    const method = String(init.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      const body = typeof init.body === 'string' || Buffer.isBuffer(init.body) ? init.body : null;
+      const signed = signOutboundRequest({ token, method, pathWithQuery: reqPath, body });
+      for (const [name, value] of Object.entries(signed)) headers.set(name, value);
+    }
+  }
   const url = `${peer.url.replace(/\/+$/, '')}${reqPath}`;
   return fetch(url, {
     ...init,
@@ -659,11 +708,22 @@ function buildLocalSyncPayload() {
   };
 }
 
-async function applyIncomingSyncPayload(payload: any, fromNode: string): Promise<{
+/** Who sent a sync payload and what their removal requests are allowed to do. */
+interface SyncSenderContext {
+  /** Token id, or "peer-pull:<name>" for a response pulled from a configured peer. */
+  identity: string;
+  identityLabel: string;
+  removalMode: RemovalMode;
+}
+
+const MAX_TOMBSTONES_PER_SYNC = 1000;
+
+async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: SyncSenderContext): Promise<{
   playbackMerged: number;
   watchlistMerged: number;
   ratingsMerged: number;
   tombstonesApplied: number;
+  tombstonesQueued: number;
   archivedMerged: number;
 }> {
   ensurePeerTables();
@@ -672,6 +732,7 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string): Promise
   let watchlistMerged = 0;
   let ratingsMerged = 0;
   let tombstonesApplied = 0;
+  let tombstonesQueued = 0;
   let archivedMerged = 0;
 
   // Build canonicalKey -> local item id lookup
@@ -808,12 +869,15 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string): Promise
     }
   }
 
-  // 4. Apply delayed CRDT file-removal tombstones (timestamp-guarded so newer re-downloads are never deleted!)
-  for (const t of Array.isArray(payload?.tombstones) ? payload.tombstones : []) {
+  // 4. File-removal tombstones. They never trash anything by themselves: each one becomes a removal request
+  // that waits for local approval (unless the sender is explicitly trusted with unattended removals).
+  // deletedAt is clamped to our own clock and doubles as the "leave newer files alone" guard.
+  const incomingTombstones = sender.removalMode === 'ignore' || !Array.isArray(payload?.tombstones) ? [] : payload.tombstones;
+  for (const t of incomingTombstones.slice(0, MAX_TOMBSTONES_PER_SYNC)) {
     const key = String(t?.canonicalKey || '').trim();
     const category = String(t?.category || '').trim();
-    const deletedAt = Number(t?.deletedAt ?? 0);
-    if (!key || !category || category === 'adult' || deletedAt <= 0) continue;
+    const when = normalizeDeletedAt(t?.deletedAt);
+    if (!key || !category || category === 'adult' || !when) continue;
 
     const existing = db
       .prepare(`SELECT deleted_at, applied_locally_at FROM peer_tombstones WHERE canonical_key = ?`)
@@ -822,36 +886,47 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string): Promise
     const tomb: PeerTombstoneRecord = {
       canonicalKey: key,
       category,
-      tmdbId: t.tmdbId ?? null,
-      parentTmdbId: t.parentTmdbId ?? null,
+      tmdbId: numOrNull(t.tmdbId),
+      parentTmdbId: numOrNull(t.parentTmdbId),
       title: String(t.title || ''),
       year: String(t.year || ''),
-      seasonNum: t.seasonNum ?? null,
-      episodeNum: t.episodeNum ?? null,
+      seasonNum: numOrNull(t.seasonNum),
+      episodeNum: numOrNull(t.episodeNum),
       keepWatched: t.keepWatched !== false,
-      deletedAt,
-      requestedBy: String(t.requestedBy || fromNode),
+      deletedAt: when.effective,
+      requestedBy: sender.identityLabel,
       appliedLocallyAt: Number(existing?.applied_locally_at ?? 0),
     };
     upsertPeerTombstone(tomb);
 
-    if (!existing || deletedAt > Number(existing.applied_locally_at ?? 0)) {
-      const rem = await removeLocalMediaFiles({
-        canonicalKey: key,
-        category,
-        tmdbId: tomb.tmdbId,
-        parentTmdbId: tomb.parentTmdbId,
-        title: tomb.title,
-        year: tomb.year,
-        seasonNum: tomb.seasonNum,
-        episodeNum: tomb.episodeNum,
-        keepWatched: tomb.keepWatched,
-        source: `peer-sync:${fromNode}`,
-        deletedAt,
-        maxFileAgeBeforeTs: deletedAt,
+    if (!existing || when.marker > Number(existing.applied_locally_at ?? 0)) {
+      const sub = await submitIncomingRemoval({
+        kind: 'tombstone',
+        identity: sender.identity,
+        identityLabel: sender.identityLabel,
+        mode: sender.removalMode,
+        candidates: [
+          {
+            canonicalKey: key,
+            category,
+            tmdbId: tomb.tmdbId,
+            parentTmdbId: tomb.parentTmdbId,
+            title: tomb.title,
+            year: tomb.year,
+            seasonNum: tomb.seasonNum,
+            episodeNum: tomb.episodeNum,
+            keepWatched: tomb.keepWatched,
+          },
+        ],
+        deletedAt: when.effective,
       });
-      markPeerTombstoneApplied(key, deletedAt);
-      if (rem.trashedPaths.length > 0 || rem.archivedCount > 0 || rem.removedCount > 0) {
+      // A full approval queue is retried on the next sync cycle; everything else is now handled.
+      if (sub.outcome === 'queue_full') continue;
+      markPeerTombstoneApplied(key, when.marker);
+      const rem = sub.result;
+      if (sub.outcome === 'queued') {
+        tombstonesQueued++;
+      } else if (rem.trashedPaths.length > 0 || rem.archivedCount > 0 || rem.removedCount > 0) {
         tombstonesApplied++;
         emitHubEvent('library', {
           action: 'peer_tombstone_applied',
@@ -871,7 +946,7 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string): Promise
     if (up) archivedMerged++;
   }
 
-  return { playbackMerged, watchlistMerged, ratingsMerged, tombstonesApplied, archivedMerged };
+  return { playbackMerged, watchlistMerged, ratingsMerged, tombstonesApplied, tombstonesQueued, archivedMerged };
 }
 
 export async function syncSharedIndexesWithPeers(): Promise<{
@@ -1105,7 +1180,13 @@ export async function syncStateWithPeers(): Promise<{
         );
         if (!resp.ok) return;
         const remoteState = (await resp.json()) as any;
-        const merged = await applyIncomingSyncPayload(remoteState, peer.name);
+        // The response is data from another machine: its tombstones are queued for approval like any
+        // other removal request unless this peer entry opts in with "autoApplyRemovals": true.
+        const merged = await applyIncomingSyncPayload(remoteState, peer.name, {
+          identity: `peer-pull:${peer.name}`,
+          identityLabel: `peer:${peer.name}`,
+          removalMode: peer.autoApplyRemovals ? 'auto' : 'queue',
+        });
         playbackMerged += merged.playbackMerged;
         watchlistMerged += merged.watchlistMerged;
         ratingsMerged += merged.ratingsMerged;
@@ -2075,8 +2156,9 @@ export function getPeerMeshSummary() {
   return {
     nodeName: vault.nodeName,
     nodeLabel: vault.nodeLabel,
-    configured: peers.length > 0 && Boolean(getPeerToken()),
+    configured: peers.length > 0 && vault.peers.some((p) => Boolean(getTokenForPeer(p))),
     peers,
+    pendingRemovalCount: countPendingPeerRemovalRequests(),
     pulls: Array.from(pullJobs.values()).sort((a, b) => b.startedAt - a.startedAt).slice(0, 20),
   };
 }
@@ -2084,7 +2166,7 @@ export function getPeerMeshSummary() {
 export interface PeerRemovalNodeReport {
   name: string;
   label: string;
-  status: 'removed' | 'not_present' | 'queued_offline' | 'error';
+  status: 'removed' | 'not_present' | 'queued_offline' | 'pending_approval' | 'error';
   freedBytes: number;
   trashedCount: number;
   trashedTorrents: string[];
@@ -2405,6 +2487,19 @@ export async function removeFilesAcrossMesh(opts: {
             });
             return;
           }
+          if (data.queued === true) {
+            // The other hub does not delete on request: it asks its own user first.
+            peerReports.push({
+              name: peer.name,
+              label: data.nodeLabel || peer.label,
+              status: 'pending_approval',
+              freedBytes: 0,
+              trashedCount: 0,
+              trashedTorrents: [],
+              error: 'Waiting for approval on that hub (Ops Center → Peer Mesh)',
+            });
+            return;
+          }
           const trashedCount = Array.isArray(data.trashedPaths) ? data.trashedPaths.length : 0;
           const freedBytes = Number(data.freedBytes ?? 0);
           peerReports.push({
@@ -2688,7 +2783,41 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     }
   });
 
-  // ---- AUTHENTICATED REMOTE PEER API (called over Tailscale :8446 with Bearer peerToken) ----
+  // ---- REMOVAL APPROVALS & AUDIT TRAIL (only from the hub itself, never with a token) ----
+
+  router.get('/removals', requireLocalCaller, (req, res) => {
+    const raw = String(req.query.status || 'pending');
+    const status = (['pending', 'approved', 'rejected', 'expired', 'all'] as const).find((s) => s === raw) ?? 'pending';
+    res.json({ requests: describeRemovalRequests(status), pendingCount: countPendingPeerRemovalRequests() });
+  });
+
+  router.post('/removals/:id/approve', requireLocalCaller, async (req, res) => {
+    try {
+      const decision = await approveRemovalRequest(String(req.params.id));
+      res.status(decision.statusCode).json({
+        ok: decision.ok,
+        error: decision.error,
+        freedBytes: decision.result?.freedBytes ?? 0,
+        trashedCount: decision.result?.trashedPaths.length ?? 0,
+        skippedNewerCount: decision.result?.skippedNewerCount ?? 0,
+        errors: decision.result?.errors ?? [],
+        pendingCount: countPendingPeerRemovalRequests(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/removals/:id/reject', requireLocalCaller, (req, res) => {
+    const decision = rejectRemovalRequest(String(req.params.id));
+    res.status(decision.statusCode).json({ ok: decision.ok, error: decision.error, pendingCount: countPendingPeerRemovalRequests() });
+  });
+
+  router.get('/audit', requireLocalCaller, (req, res) => {
+    res.json({ entries: readAuditTail(Number(req.query.limit ?? 100) || 100) });
+  });
+
+  // ---- AUTHENTICATED REMOTE PEER API (called over Tailscale :8446 with a per-peer / per-device Bearer token) ----
 
   router.get('/remote/ping', requirePeerAuth, async (_req, res) => {
     const vault = getVault();
@@ -2858,8 +2987,13 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
 
   router.post('/remote/sync', requirePeerAuth, async (req, res) => {
     try {
+      const identity = resolveRequestIdentity(req)!;
       const fromNode = String(req.body?.nodeName || 'peer');
-      const merged = await applyIncomingSyncPayload(req.body, fromNode);
+      const merged = await applyIncomingSyncPayload(req.body, fromNode, {
+        identity: identity.id,
+        identityLabel: describeIdentity(identity),
+        removalMode: removalModeForIdentity(identity),
+      });
       const localSnapshot = buildLocalSyncPayload();
       res.json({ ok: true, merged, ...localSnapshot });
     } catch (err: any) {
@@ -2911,96 +3045,121 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
   });
 
   router.post('/remote/remove-files', requirePeerAuth, async (req, res) => {
+    const identity = resolveRequestIdentity(req)!;
     const b = req.body ?? {};
     if (String(b.category || '').toLowerCase() === 'adult') {
       return res.status(400).json({ ok: false, error: 'Unsupported media category' });
     }
-    const requestedBy = String(b.requestedBy || 'peer');
+    // The acting identity comes from the token, never from the request body.
+    const requestedBy = describeIdentity(identity);
     const keepWatched = b.keepWatched !== false;
     const watchedOnly = Boolean(b.watchedOnly);
-    const deletedAt = Number(b.deletedAt || Date.now());
+    const when = normalizeDeletedAt(b.deletedAt ?? Date.now());
+    if (!when) {
+      return res.status(400).json({ ok: false, error: 'deletedAt is missing or too far in the future (check the clocks on both hubs)' });
+    }
+    const deletedAt = when.effective;
 
     try {
       // Try exact remoteId first, then fallback to canonicalKey/metadata match
-      let rem = b.remoteId
-        ? await removeLocalMediaFiles({
-            itemId: String(b.remoteId),
-            keepWatched,
-            watchedOnly,
-            source: `peer:${requestedBy}`,
-            deletedAt,
-          })
-        : null;
+      const candidates: LocalRemovalRequest[] = [];
+      if (b.remoteId) candidates.push({ itemId: String(b.remoteId), keepWatched, watchedOnly });
+      candidates.push({
+        canonicalKey: typeof b.canonicalKey === 'string' ? b.canonicalKey : undefined,
+        category: typeof b.category === 'string' ? b.category : undefined,
+        tmdbId: numOrNull(b.tmdbId),
+        parentTmdbId: numOrNull(b.parentTmdbId),
+        title: typeof b.title === 'string' ? b.title : undefined,
+        year: typeof b.year === 'string' ? b.year : undefined,
+        seasonNum: numOrNull(b.seasonNum),
+        episodeNum: numOrNull(b.episodeNum),
+        keepWatched,
+        watchedOnly,
+      });
 
-      if (!rem || !rem.found) {
-        rem = await removeLocalMediaFiles({
-          canonicalKey: typeof b.canonicalKey === 'string' ? b.canonicalKey : undefined,
-          category: typeof b.category === 'string' ? b.category : undefined,
-          tmdbId: b.tmdbId != null ? Number(b.tmdbId) : null,
-          parentTmdbId: b.parentTmdbId != null ? Number(b.parentTmdbId) : null,
-          title: typeof b.title === 'string' ? b.title : undefined,
-          year: typeof b.year === 'string' ? b.year : undefined,
-          seasonNum: b.seasonNum != null ? Number(b.seasonNum) : null,
-          episodeNum: b.episodeNum != null ? Number(b.episodeNum) : null,
-          keepWatched,
-          watchedOnly,
-          source: `peer:${requestedBy}`,
-          deletedAt,
-        });
+      // Never trashes anything unless this token was explicitly given `peer:remove:auto`: the request is
+      // stored and the local user approves or rejects it in the Ops Center.
+      const sub = await submitIncomingRemoval({
+        kind: 'remove-files',
+        identity: identity.id,
+        identityLabel: requestedBy,
+        mode: removalModeForIdentity(identity),
+        candidates,
+        deletedAt,
+      });
+      const rem = sub.result;
+
+      if (sub.outcome === 'forbidden') {
+        return res.status(403).json({ ok: false, error: rem.errors[0] });
+      }
+      if (sub.outcome === 'queue_full') {
+        return res.status(429).json({ ok: false, error: rem.errors[0] });
       }
 
-      // Record tombstones locally as applied so future sync cycles converge cleanly
+      // Record tombstones locally as handled so the same deletion arriving again through sync is not queued twice
       if (Array.isArray(b.tombstones)) {
-        for (const t of b.tombstones) {
+        for (const t of b.tombstones.slice(0, MAX_TOMBSTONES_PER_SYNC)) {
           if (!t?.canonicalKey || t.category === 'adult') continue;
           upsertPeerTombstone({
             canonicalKey: String(t.canonicalKey),
             category: String(t.category || b.category || 'movie'),
-            tmdbId: t.tmdbId ?? null,
-            parentTmdbId: t.parentTmdbId ?? null,
+            tmdbId: numOrNull(t.tmdbId),
+            parentTmdbId: numOrNull(t.parentTmdbId),
             title: String(t.title || ''),
             year: String(t.year || ''),
-            seasonNum: t.seasonNum ?? null,
-            episodeNum: t.episodeNum ?? null,
+            seasonNum: numOrNull(t.seasonNum),
+            episodeNum: numOrNull(t.episodeNum),
             keepWatched,
             deletedAt,
             requestedBy,
-            appliedLocallyAt: deletedAt,
+            appliedLocallyAt: when.marker,
           });
         }
       } else if (typeof b.canonicalKey === 'string' && b.canonicalKey.trim()) {
         upsertPeerTombstone({
           canonicalKey: b.canonicalKey.trim(),
           category: String(b.category || 'movie'),
-          tmdbId: b.tmdbId != null ? Number(b.tmdbId) : null,
-          parentTmdbId: b.parentTmdbId != null ? Number(b.parentTmdbId) : null,
+          tmdbId: numOrNull(b.tmdbId),
+          parentTmdbId: numOrNull(b.parentTmdbId),
           title: String(b.title || ''),
           year: String(b.year || ''),
-          seasonNum: b.seasonNum != null ? Number(b.seasonNum) : null,
-          episodeNum: b.episodeNum != null ? Number(b.episodeNum) : null,
+          seasonNum: numOrNull(b.seasonNum),
+          episodeNum: numOrNull(b.episodeNum),
           keepWatched,
           deletedAt,
           requestedBy,
-          appliedLocallyAt: deletedAt,
+          appliedLocallyAt: when.marker,
         });
       }
 
       // Ensure watched-archived library record is synced even if this peer didn't hold a local copy
+      // (a snapshot never removes a playable local file; it only merges the watched flag).
       if (keepWatched && Array.isArray(b.snapshots)) {
-        for (const snap of b.snapshots) {
+        for (const snap of b.snapshots.slice(0, MAX_TOMBSTONES_PER_SYNC)) {
           if (!snap || !snap.canonicalKey || snap.category === 'adult') continue;
           upsertArchivedMediaItem(snap as ArchivedItemSnapshot, `peer:${requestedBy}`);
         }
       }
 
-      emitHubEvent('library', {
-        action: 'peer_files_removed',
-        canonicalKey: b.canonicalKey || '',
-        title: b.title || '',
-        freedBytes: rem.freedBytes,
-        trashedCount: rem.trashedPaths.length,
-        requestedBy,
-      });
+      if (sub.outcome === 'queued') {
+        return res.status(202).json({
+          ...rem,
+          queued: true,
+          requestId: sub.requestId,
+          message: `Removal request is waiting for approval on ${rem.nodeLabel}`,
+        });
+      }
+
+      if (sub.outcome === 'applied') {
+        emitHubEvent('library', {
+          action: 'peer_files_removed',
+          canonicalKey: typeof b.canonicalKey === 'string' ? b.canonicalKey : '',
+          title: rem.primaryItem?.title || '',
+          freedBytes: rem.freedBytes,
+          trashedCount: rem.trashedPaths.length,
+          requestedBy,
+        });
+      }
 
       res.json(rem);
     } catch (err: any) {

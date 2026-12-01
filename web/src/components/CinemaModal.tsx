@@ -567,17 +567,21 @@ export const CinemaModal: React.FC<Props> = ({
         whereParts.push(`${res.local.nodeLabel} (${formatBytes(res.local.freedBytes)})`);
       }
       const offlinePeers: string[] = [];
+      const approvalPeers: string[] = [];
       for (const p of res.peers || []) {
         if (p.status === 'removed') {
           whereParts.push(`${p.label}${p.freedBytes > 0 ? ` (${formatBytes(p.freedBytes)})` : ''}`);
         } else if (p.status === 'queued_offline') {
           offlinePeers.push(p.label);
+        } else if (p.status === 'pending_approval') {
+          approvalPeers.push(p.label);
         }
       }
       const freedTxt = whereParts.length > 0 ? `Freed on ${whereParts.join(' + ')}` : 'Files cleared';
       const queuedTxt = offlinePeers.length > 0 ? ` · Queued ${offlinePeers.join(', ')} via Mesh sync` : '';
       const keptTxt = res.keepWatched ? ' · Kept as watched in library' : ' · Removed from library';
-      onToast(`${freedTxt}${queuedTxt}${keptTxt}`);
+      const approvalTxt = approvalPeers.length > 0 ? ` · Waiting for approval on ${approvalPeers.join(', ')}` : '';
+      onToast(`${freedTxt}${queuedTxt}${approvalTxt}${keptTxt}`);
 
       const closedTitle = !res.keepWatched && removePrompt.itemId === lItem?.id && !removePrompt.watchedOnly;
       setRemovePrompt(null);

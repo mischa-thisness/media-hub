@@ -38,6 +38,7 @@ import type {
   HardwareStatus,
   OrganizerLogItem,
   PeerMeshStatus,
+  PeerRemovalRequest,
   StackStatus,
   StoragePayload,
   TrackerTelemetry,
@@ -89,6 +90,8 @@ export const OpsCenter: React.FC<Props> = ({
   const [startingTransmission, setStartingTransmission] = useState(false);
   const [syncingPeers, setSyncingPeers] = useState(false);
   const [peerMesh, setPeerMesh] = useState<PeerMeshStatus | null>(stackStatus?.peerMesh ?? null);
+  const [removalRequests, setRemovalRequests] = useState<PeerRemovalRequest[]>([]);
+  const [decidingRemoval, setDecidingRemoval] = useState<string | null>(null);
   const [ixFilter, setIxFilter] = useState('');
   const [qualityProfile, setQualityProfile] = useState('balanced_1080p');
   const [cinemaModeSonos, setCinemaModeSonos] = useState(true);
@@ -178,6 +181,45 @@ export const OpsCenter: React.FC<Props> = ({
       onToast(e.message || 'Could not start Transmission');
     } finally {
       setStartingTransmission(false);
+    }
+  };
+
+  // Removal requests from other hubs are only listed (and decided) on the hub itself; a remote client gets 403.
+  const loadRemovalRequests = () => {
+    apiFetch<{ requests: PeerRemovalRequest[] }>('/api/hub/peer/removals')
+      .then((r) => setRemovalRequests(Array.isArray(r.requests) ? r.requests : []))
+      .catch(() => setRemovalRequests([]));
+  };
+
+  const pendingRemovalCount = peerMesh?.pendingRemovalCount ?? 0;
+  useEffect(() => {
+    if (subTab === 'storage') loadRemovalRequests();
+  }, [subTab, pendingRemovalCount]);
+
+  const handleDecideRemoval = async (req: PeerRemovalRequest, decision: 'approve' | 'reject') => {
+    setDecidingRemoval(req.id);
+    try {
+      const r = await apiFetch<{ ok: boolean; error?: string; freedBytes?: number; trashedCount?: number; skippedNewerCount?: number }>(
+        `/api/hub/peer/removals/${encodeURIComponent(req.id)}/${decision}`,
+        { method: 'POST' }
+      );
+      if (decision === 'reject') {
+        onToast(`Kept "${req.title}" — request from ${req.requestedBy} rejected`);
+      } else if ((r.trashedCount ?? 0) > 0) {
+        onToast(`Moved "${req.title}" to the Trash (${formatBytes(r.freedBytes ?? 0)} freed)`);
+      } else {
+        onToast(
+          (r.skippedNewerCount ?? 0) > 0
+            ? `Nothing removed: "${req.title}" is newer than the request`
+            : `Nothing left to remove for "${req.title}"`
+        );
+      }
+      onRefreshAll();
+    } catch (e: any) {
+      onToast(e.message || 'Could not update the removal request');
+    } finally {
+      setDecidingRemoval(null);
+      loadRemovalRequests();
     }
   };
 
@@ -695,6 +737,48 @@ export const OpsCenter: React.FC<Props> = ({
                         </div>
                       </div>
                       <span className="text-[10px] font-mono text-zinc-500 shrink-0">{p.os || 'peer'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {removalRequests.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                    Removal requests waiting for your approval ({removalRequests.length})
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    Another hub asked to remove these files here. Nothing is moved to the Trash until you approve it.
+                  </div>
+                  {removalRequests.map((req) => (
+                    <div key={req.id} className="p-2.5 rounded-xl bg-black/35 border border-amber-400/25 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-white font-semibold truncate">
+                          {req.title || 'Untitled item'}
+                          {req.year ? ` (${req.year})` : ''}
+                          {req.matchCount > 1 ? ` + ${req.matchCount - 1} more` : ''}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          Requested by {req.requestedBy} · {fmtAge(req.receivedAt)} ·{' '}
+                          {req.keepWatched ? 'keeps it as watched in the library' : 'removes it from the library'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={() => handleDecideRemoval(req, 'reject')}
+                          disabled={decidingRemoval === req.id}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-zinc-100 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          Keep files
+                        </button>
+                        <button
+                          onClick={() => handleDecideRemoval(req, 'approve')}
+                          disabled={decidingRemoval === req.id}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 text-rose-100 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          Move to Trash
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

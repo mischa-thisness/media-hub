@@ -560,7 +560,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.ok(dbMod.getMediaById('adult_peer_1'));
   });
 
-  it('applies delayed offline CRDT tombstones to older files while protecting newer re-downloads', async () => {
+  it('queues delayed offline CRDT tombstones for local approval, then removes older files while protecting newer re-downloads', async () => {
     const db = dbMod.getDb();
     const oldFile = path.join(MEDIA_DIR, 'Movies', 'OldPeerCopy (2025).mkv');
     const newFile = path.join(MEDIA_DIR, 'Movies', 'Redownloaded (2026).mkv');
@@ -620,6 +620,60 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       }),
     });
     assert.equal(syncRes.status, 200);
+    const syncJson = JSON.parse(syncRes.body);
+    assert.equal(syncJson.merged.tombstonesApplied, 0);
+    assert.equal(syncJson.merged.tombstonesQueued, 1);
+
+    // SEC-3: a tombstone from another hub never trashes anything by itself. Both files are still on disk
+    // and exactly one removal request (for the older copy) waits for local approval.
+    assert.equal(fs.existsSync(oldFile), true);
+    assert.equal(fs.existsSync(newFile), true);
+    const pendingRes = await rawReq({ port: mainPort, reqPath: '/api/hub/peer/removals' });
+    assert.equal(pendingRes.status, 200);
+    const pending = JSON.parse(pendingRes.body);
+    const mine = pending.requests.filter((r: any) => r.title === 'Old Peer Copy' || r.title === 'Redownloaded');
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].title, 'Old Peer Copy');
+    assert.equal(mine[0].kind, 'tombstone');
+    assert.equal(mine[0].requestedBy, 'legacy-shared');
+
+    // Repeating the same sync (hubs resend tombstones every cycle) does not create a second prompt
+    const again = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/sync',
+      headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nodeName: 'remote-mac',
+        tombstones: [
+          { canonicalKey: 'tmdb:movie:771100', category: 'movie', tmdbId: 771100, title: 'Old Peer Copy', year: '2025', deletedAt: tombstoneTs },
+        ],
+      }),
+    });
+    assert.equal(again.status, 200);
+    assert.equal(JSON.parse(again.body).merged.tombstonesQueued, 0);
+
+    // The approval routes are for the hub itself only: a token holder on the tailnet cannot approve
+    const remoteApprove = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: `/api/hub/peer/removals/${mine[0].id}/approve`,
+      headers: { Host: 'desk-pc.example.ts.net:8446', Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(remoteApprove.status, 403);
+    assert.equal(fs.existsSync(oldFile), true);
+
+    // Local approval applies it
+    const approveRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: `/api/hub/peer/removals/${mine[0].id}/approve`,
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(JSON.parse(approveRes.body).trashedCount, 1);
 
     // Older local copy MUST be moved to Trash & archived as Watched!
     assert.equal(fs.existsSync(oldFile), false);
@@ -732,7 +786,8 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(peerSub.status, 200);
     assert.match(peerSub.body, /Hello Pixel 10 Pro XL!/);
 
-    // 5. Removed adult routes return 404/400 even with valid Peer Bearer token
+    // 5. Removed adult routes return 403/404/400 even with valid Peer Bearer token
+    // (an unknown POST route needs `client:admin`, which the shared token no longer carries: 403 before routing)
     const adultUnlock = await rawReq({
       port: mainPort,
       method: 'POST',
@@ -740,7 +795,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ nonce: 'a'.repeat(32), hmac: 'b'.repeat(64) }),
     });
-    assert.equal(adultUnlock.status, 404);
+    assert.equal(adultUnlock.status, 403);
 
     const adultDiscover = await rawReq({
       port: mainPort,

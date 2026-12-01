@@ -51,7 +51,7 @@ export interface MeshRemovalResult {
   peers: Array<{
     name: string;
     label: string;
-    status: 'removed' | 'not_present' | 'queued_offline' | 'error';
+    status: 'removed' | 'not_present' | 'queued_offline' | 'pending_approval' | 'error';
     freedBytes: number;
     trashedCount: number;
     trashedTorrents: string[];
@@ -670,6 +670,25 @@ export interface PeerMeshStatus {
   configured: boolean;
   peers: PeerNodeStatus[];
   pulls: PullTransferJob[];
+  /** Removal requests from other hubs waiting for a decision on this hub. */
+  pendingRemovalCount?: number;
+}
+
+/** A file-removal request another hub sent; nothing is trashed until it is approved here. */
+export interface PeerRemovalRequest {
+  id: string;
+  kind: 'remove-files' | 'tombstone';
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  requestedBy: string;
+  category: string;
+  title: string;
+  year: string;
+  matchCount: number;
+  matchedTitles: string[];
+  keepWatched: boolean;
+  watchedOnly: boolean;
+  deletedAt: number;
+  receivedAt: number;
 }
 
 export interface StackStatus {

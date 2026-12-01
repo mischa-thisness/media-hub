@@ -254,7 +254,7 @@ fun MeshSettingsPanel(
     OutlinedTextField(
       value = peerToken,
       onValueChange = { peerToken = it },
-      label = { Text("Shared Peer-Mesh Token (secrets.json → peerToken)") },
+      label = { Text("Device token for this phone (issued on the hub)") },
       singleLine = true,
       visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
       trailingIcon = {

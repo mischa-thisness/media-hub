@@ -3,6 +3,21 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
+import {
+  hasAnyAccessCredential,
+  identityHasScope,
+  isGameDownloadRequest,
+  isLegacyPeerTokenActive,
+  listAccessTokens,
+  requiredClientScope,
+  requiredPeerRemoteScope,
+  resolveRequestIdentity,
+  sha256Hex,
+  verifyRequestSignature,
+  type AccessIdentity,
+  type AccessScope,
+} from './accessTokens.js';
+import { recordAudit } from './auditLog.js';
 import { ensureBuiltinPlaylists, warmEmptyBuiltinPlaylists } from './curatedLists.js';
 import {
   getPeerSurface,
@@ -16,7 +31,6 @@ import { createMcpRouter, hasValidAgentBearerToken, isAgentRoutePath } from './m
 import { runMediaOrganizer } from './organizer.js';
 import {
   createPeerRouter,
-  hasValidPeerBearerToken,
   isPeerRemoteRoutePath,
   isTailscaleHostHeader,
   pushSharedIndexesToPeers,
@@ -42,7 +56,7 @@ import {
   listPairedTvDevices,
   startTvDiscoveryBeacon,
 } from './tvPairing.js';
-import { getPeerListenerSettings, getPeerToken, getVault } from './vault.js';
+import { getPeerListenerSettings, getVault } from './vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -61,6 +75,65 @@ function isAllowedOrigin(originHeader: string | undefined): boolean {
   }
 }
 
+const BODY_SHA256 = Symbol.for('mediahub.bodySha256');
+const GATE_CALLER = Symbol.for('mediahub.gateCaller');
+const TV_CREDENTIAL = Symbol.for('mediahub.tvCredential');
+
+/**
+ * PIN-paired Apple TV (MediaHubTV) tokens live in their own store (tvPairing.ts), not in secrets.json.
+ * Inside the access gate they are held to the same scope model as every other token: the read-only
+ * client API, playback state and download queueing, plus the TV's own /api/hub/tv/* routes. They never
+ * carry `client:admin` or any peer scope.
+ */
+const TV_DEVICE_IDENTITY: AccessIdentity = {
+  id: 'tv-device',
+  name: 'paired Apple TV',
+  kind: 'device',
+  scopes: new Set<AccessScope>(['client:read', 'client:playback', 'client:download']),
+  legacy: false,
+  requireSignature: false,
+};
+
+/** True when the request carries a credential the Apple TV bridge accepts (checked once per request). */
+function hasTvCredential(req: express.Request): boolean {
+  const cached = (req as any)[TV_CREDENTIAL] as boolean | undefined;
+  if (cached !== undefined) return cached;
+  const ok = hasValidTvBearerToken(req);
+  (req as any)[TV_CREDENTIAL] = ok;
+  return ok;
+}
+
+function isTvRoutePath(reqPath: string): boolean {
+  return reqPath.toLowerCase().startsWith('/api/hub/tv/');
+}
+
+/** Scope a token needs for this exact method + route; null means "no token may do this". */
+function requiredScopeFor(req: express.Request, peerRemoteRoute: boolean): AccessScope | null {
+  if (peerRemoteRoute) return requiredPeerRemoteScope(req.method, req.path);
+  // The Apple TV's own API (HLS sessions, subtitles, trailers) for a caller the TV bridge accepts.
+  if (isTvRoutePath(req.path) && hasTvCredential(req)) return 'client:playback';
+  return requiredClientScope(req.method, req.path);
+}
+
+function auditPath(req: express.Request): string {
+  // Path only: query strings can carry search terms and are never logged.
+  return req.path.slice(0, 300);
+}
+
+function denyScope(req: express.Request, res: express.Response, identity: AccessIdentity, needed: AccessScope | null): void {
+  recordAudit({
+    identity: identity.id,
+    identityName: identity.name,
+    identityKind: identity.kind,
+    action: 'scope_denied',
+    method: req.method,
+    path: auditPath(req),
+    status: 403,
+    detail: { requiredScope: needed },
+  });
+  res.status(403).json({ error: 'Token scope does not allow this route', requiredScope: needed });
+}
+
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -76,23 +149,30 @@ export function createApp() {
     const peerSurface = getPeerSurface(req);
     const local = isLocalRequest(req);
     const agentRoute = isAgentRoutePath(req.path);
-    const peerAuthed = hasValidPeerBearerToken(req);
+    const peerRemoteRoute = isPeerRemoteRoutePath(req.path);
+    const clientRoute = !peerRemoteRoute && !agentRoute;
+    // Per-device / per-peer token (or the reduced-scope legacy shared token); null when absent or unknown.
+    // A PIN-paired Apple TV token is admitted below, on the client API only, as TV_DEVICE_IDENTITY.
+    let identity = resolveRequestIdentity(req);
 
     if (peerSurface) {
       // Dedicated peer listener: nothing is ever local, a bearer token is mandatory on every request,
       // and only /api/hub/peer/remote/* is served unless the native-client API was explicitly enabled.
-      // A PIN-paired Apple TV device token is accepted for that client API only, never for the peer API itself.
-      const clientAuthed = peerAuthed || (peerSurface.clientApi && hasValidTvBearerToken(req));
-      if (!clientAuthed) {
+      if (!identity && peerSurface.clientApi && clientRoute && hasTvCredential(req)) identity = TV_DEVICE_IDENTITY;
+      if (!identity) {
         res.setHeader('WWW-Authenticate', 'Bearer realm="MediaHub Peer Mesh"');
         res.status(401).json({ error: 'Valid Peer-Mesh Bearer token required' });
         return;
       }
-      const allowedPath =
-        (isPeerRemoteRoutePath(req.path) && peerAuthed) ||
-        (peerSurface.clientApi && !agentRoute && !isPeerRemoteRoutePath(req.path));
+      const allowedPath = peerRemoteRoute || (peerSurface.clientApi && !agentRoute);
       if (!allowedPath) {
         res.status(403).json({ error: 'Route is not available on the MediaHub peer listener' });
+        return;
+      }
+      // The token must also carry the scope for this exact method + route.
+      const needed = requiredScopeFor(req, peerRemoteRoute);
+      if (!identityHasScope(identity, needed)) {
+        denyScope(req, res, identity, needed);
         return;
       }
     } else if (!local) {
@@ -100,13 +180,6 @@ export function createApp() {
       // an explicit MEDIAHUB_ALLOW_REMOTE=1 bind, or the Apple TV LAN bridge on :3101).
       // Every route requires a bearer token, except the three Apple TV LAN bootstrap routes below.
       const authedRemoteAgent = agentRoute && hasValidAgentBearerToken(req);
-      const authedPeerRoute = isPeerRemoteRoutePath(req.path) && peerAuthed;
-      // PIN-paired Apple TV (MediaHubTV) device token: grants the same non-agent client API as a native peer client.
-      const tvAuthed = !agentRoute && !peerAuthed && hasValidTvBearerToken(req);
-      // Authenticated Tailscale native clients (Android Pixel & Apple TV MediaHubTV) using either the
-      // shared Peer-Mesh Bearer token or a PIN-paired TV device token.
-      const authedTailnetClient =
-        !agentRoute && isTailscaleHostHeader(req.headers.host) && (peerAuthed || tvAuthed);
       // Apple TV LAN bridge: the socket itself must be a private-LAN / Tailscale address that reached the
       // daemon directly (never relayed by a reverse proxy), and a Host naming loopback is never a LAN client.
       const fromPrivateLan =
@@ -114,7 +187,6 @@ export function createApp() {
         !hasForwardingHeaders(req.headers) &&
         isPrivateLanHostHeader(req.headers.host) &&
         !isLocalHostHeader(req.headers.host);
-      const authedLanTvClient = !agentRoute && fromPrivateLan && tvAuthed;
       const tvPairClaimRoute = req.method === 'POST' && req.path === '/api/hub/tv/pair/claim' && fromPrivateLan;
       const tvTopShelfRoute =
         req.method === 'GET' &&
@@ -124,18 +196,50 @@ export function createApp() {
       // The unauthenticated health probe exists only for direct private-LAN callers (Apple TV discovery);
       // a tailnet Host header alone no longer grants it.
       const lanHealthProbe = req.method === 'GET' && req.path === '/api/hub/health' && fromPrivateLan;
-      if (
-        !authedRemoteAgent &&
-        !authedPeerRoute &&
-        !authedTailnetClient &&
-        !authedLanTvClient &&
-        !tvPairClaimRoute &&
-        !tvTopShelfRoute &&
-        !lanHealthProbe
-      ) {
-        res.status(403).json({ error: 'Forbidden: non-local request without valid credentials' });
+      if (!authedRemoteAgent && !tvPairClaimRoute && !tvTopShelfRoute && !lanHealthProbe) {
+        // Peer API with a peer-scoped token, or the non-agent client API with a client-scoped token:
+        // over tailnet-only .ts.net HTTPS (the Android app's device token, a paired Apple TV), or on the
+        // private-LAN TV bridge for a credential that bridge accepts.
+        const tailnetClientRoute = clientRoute && isTailscaleHostHeader(req.headers.host);
+        const lanTvClientRoute = clientRoute && fromPrivateLan && hasTvCredential(req);
+        if (!identity && (tailnetClientRoute || lanTvClientRoute) && hasTvCredential(req)) identity = TV_DEVICE_IDENTITY;
+        if (!identity || (!peerRemoteRoute && !tailnetClientRoute && !lanTvClientRoute)) {
+          res.status(403).json({ error: 'Forbidden: non-local request without valid credentials' });
+          return;
+        }
+        const needed = requiredScopeFor(req, peerRemoteRoute);
+        if (!identityHasScope(identity, needed)) {
+          denyScope(req, res, identity, needed);
+          return;
+        }
+      }
+    } else if (peerRemoteRoute && identity) {
+      // A local caller presenting a token on the peer API is held to that token's scopes as well
+      // (a missing or unknown token is answered with 401 by the route itself).
+      const needed = requiredPeerRemoteScope(req.method, req.path);
+      if (!identityHasScope(identity, needed)) {
+        denyScope(req, res, identity, needed);
         return;
       }
+    }
+    (req as any)[GATE_CALLER] = identity;
+
+    // Audit trail: which identity made each state-changing token-authenticated request.
+    if (identity && (!local || peerRemoteRoute) && req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+      const caller = identity;
+      const method = req.method;
+      const pathOnly = auditPath(req);
+      res.on('finish', () => {
+        recordAudit({
+          identity: caller.id,
+          identityName: caller.name,
+          identityKind: caller.kind,
+          action: 'request',
+          method,
+          path: pathOnly,
+          status: res.statusCode,
+        });
+      });
     }
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin)) {
@@ -145,7 +249,15 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(
+    express.json({
+      limit: '2mb',
+      // Hash of the body exactly as received, for request-signature verification below.
+      verify: (req, _res, buf) => {
+        (req as any)[BODY_SHA256] = sha256Hex(buf);
+      },
+    })
+  );
 
   // Zero-dependency Gzip compression for JSON API payloads > 1 KB (cuts Home/Index payloads 6x–10x over LAN/Tailscale; skips SSE & media streams)
   app.use((req, res, next) => {
@@ -184,6 +296,46 @@ export function createApp() {
       return;
     }
     next(err);
+  });
+
+  // Token-authenticated requests: replay protection and body-dependent scope checks (needs the parsed body).
+  app.use((req, res, next) => {
+    // The caller the access gate authenticated: a per-device / per-peer token, or a paired Apple TV token.
+    const identity = ((req as any)[GATE_CALLER] as AccessIdentity | null | undefined) ?? resolveRequestIdentity(req);
+    const peerRemoteRoute = isPeerRemoteRoutePath(req.path);
+    if (!identity || (isLocalRequest(req) && !peerRemoteRoute)) return next();
+
+    // A signed request must verify (fresh timestamp, unused nonce, HMAC over method + path + body).
+    // Tokens issued to upgraded hubs require a signature on every state-changing peer call.
+    const mutating = req.method !== 'GET' && req.method !== 'HEAD';
+    const sig = verifyRequestSignature({
+      req,
+      identity,
+      pathWithQuery: req.originalUrl,
+      bodySha256: (req as any)[BODY_SHA256],
+      required: identity.requireSignature && mutating && peerRemoteRoute,
+    });
+    if (!sig.ok) {
+      recordAudit({
+        identity: identity.id,
+        identityName: identity.name,
+        identityKind: identity.kind,
+        action: 'signature_rejected',
+        method: req.method,
+        path: auditPath(req),
+        status: 401,
+        detail: { reason: sig.error },
+      });
+      res.status(401).json({ error: sig.error });
+      return;
+    }
+
+    // Remote clients may queue downloads, but never into the games library without the admin scope.
+    if (!peerRemoteRoute && isGameDownloadRequest(req.method, req.path, req.body) && !identityHasScope(identity, 'client:admin')) {
+      denyScope(req, res, identity, 'client:admin');
+      return;
+    }
+    next();
   });
 
   // Boot vault secrets
@@ -270,7 +422,15 @@ if (isEntrypoint) {
 
   // Dedicated peer listener: bearer token mandatory, /api/hub/peer/remote/* only (see createPeerListenerHandler).
   // Point the Tailscale front end (:8446) at this port instead of the main listener.
-  if (listenPlan.peer && getPeerToken()) {
+  const issuedTokens = listAccessTokens().filter((t) => !t.disabled);
+  if (isLegacyPeerTokenActive()) {
+    console.warn(
+      `[MediaHub v${MEDIAHUB_VERSION}] The shared peerToken is deprecated: it is accepted with reduced scopes only ` +
+        `(no storage delete, settings, organizer or unattended removals). Issue one token per peer and device with ` +
+        `"npm run tokens -- issue" and then remove peerToken from secrets.json (${issuedTokens.length} per-device token(s) configured).`
+    );
+  }
+  if (listenPlan.peer && hasAnyAccessCredential()) {
     const peerPlan = listenPlan.peer;
     const peerServer = http.createServer(createPeerListenerHandler(app, { clientApi: peerPlan.clientApi }));
     peerServer.on('error', (err: NodeJS.ErrnoException) => {

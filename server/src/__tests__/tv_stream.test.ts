@@ -141,6 +141,25 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     });
     assert.equal(withAuth.status, 200);
 
+    // 5b. A paired TV token is scoped like any other device token (SEC-3): it reads, plays and queues
+    // downloads, but storage deletion, the organizer and other admin routes are refused before routing.
+    const tvLan = { Host: '192.168.1.50:3101', Authorization: `Bearer ${claim.token}` };
+    const tvRead = await rawReq({ path: '/api/hub/library?tab=video', headers: tvLan });
+    assert.equal(tvRead.status, 200);
+    for (const [method, adminPath] of [
+      ['DELETE', '/api/hub/storage/item?id=whatever'],
+      ['POST', '/api/hub/library/organize'],
+      ['POST', '/api/hub/library/scan'],
+      ['GET', '/api/hub/peer/remote/catalog'],
+      ['GET', '/api/v1/status'],
+    ]) {
+      const denied = await rawReq({ method, path: adminPath, headers: tvLan });
+      assert.equal(denied.status, 403, `${method} ${adminPath}`);
+    }
+    // The same token relayed by a reverse proxy is not a private-LAN caller.
+    const tvRelayed = await rawReq({ path: '/api/hub/library?tab=video', headers: { ...tvLan, 'X-Forwarded-For': '203.0.113.7' } });
+    assert.equal(tvRelayed.status, 403);
+
     // 6. Revoke device immediately invalidates token
     const delRes = await fetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, {
       method: 'DELETE',
