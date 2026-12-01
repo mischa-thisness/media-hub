@@ -37,7 +37,7 @@ dotnet build windows/MediaHubApp/MediaHubApp.csproj -c Release
 
 1. **Zero Secrets / Zero PII:** Never commit `secrets.json`, `mediahub.db`, personal hostnames, private LAN/Tailscale IPs, serial numbers, or personal file paths. All user-specific values belong in runtime config files outside Git.
 2. **Preserve Hard Security Boundaries:**
-   - Never relax `Host` / `Origin` CSRF checks or loopback defaults.
+   - Never relax `Host` / `Origin` CSRF checks or loopback defaults, and never treat the `Host` header as proof that a caller is local: use `isLocalRequest()` from `server/src/locality.ts` (socket address + no proxy forwarding headers).
    - Never expose raw `secrets.json` keys or tokens over `/mcp`, `/api/v1/*`, or SSE, and preserve strict SFW filtering across indexers and APIs.
 3. **Keep Parity Across MCP Transports:** When adding or updating an MCP tool in `server/src/mcp.ts`, update `mcp/media_hub_mcp.py`, `mcp/README.md`, `skills/media-hub/SKILL.md`, and `llms.txt` to match, and add tests in `server/src/__tests__/mcp.test.ts`.
 4. **Verify Before Submitting:** Ensure `cd server && npm test`, `cd web && npm run build`, and `python3 mcp/media_hub_mcp.py --self-test` all exit `0`.

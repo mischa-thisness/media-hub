@@ -43,6 +43,7 @@ import {
 import { attachSseStream, emitHubEvent, getActiveSseClientCount } from './events.js';
 import { applySonosCinemaMode, getHardwareStatus, pushItemToPixel } from './hardware.js';
 import { downloadBookFromMirror, searchBookMirrors } from './bookMirrors.js';
+import { isLocalHostHeader, isLocalRequest, isLoopbackAddress } from './locality.js';
 import { getRetiredLeftovers, runMediaOrganizer } from './organizer.js';
 import { removeFilesAcrossMesh } from './peerMesh.js';
 import {
@@ -100,16 +101,8 @@ export function isAgentMcpEnabled(): boolean {
   return getSetting('agent_mcp_enabled', 'true') !== 'false';
 }
 
-export function isLoopbackAddress(addr: string | undefined): boolean {
-  if (!addr) return false;
-  const clean = addr.trim().toLowerCase();
-  return clean === '127.0.0.1' || clean === '::1' || clean === '::ffff:127.0.0.1';
-}
-
-export function isLocalHostHeader(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return true;
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(hostHeader.trim().toLowerCase());
-}
+// Locality is decided from the socket (see locality.ts), never from the Host header alone.
+export { isLoopbackAddress, isLocalHostHeader };
 
 export function timingSafeTokenEqual(provided: string, expected: string): boolean {
   if (!provided || !expected) return false;
@@ -158,8 +151,8 @@ function guardAgentRequest(opts: { requireEnabled?: boolean; blockOrigin?: boole
       return;
     }
 
-    const remoteAddr = req.socket?.remoteAddress;
-    const isLoopback = isLoopbackAddress(remoteAddr) && isLocalHostHeader(req.headers.host);
+    // Local = loopback socket, no reverse-proxy forwarding headers, local Host present (SEC-1).
+    const isLoopback = isLocalRequest(req);
     const configuredToken = getAgentRemoteToken();
     const providedAuth = String(req.headers.authorization || '').trim();
     const requireTokenLocal = ['1', 'true', 'yes'].includes(

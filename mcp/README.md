@@ -55,13 +55,19 @@ python3 mcp/media_hub_mcp.py --print-config vscode      # VS Code (.vscode/mcp.j
 python3 mcp/media_hub_mcp.py --http --port 3101         # Optional standalone Python HTTP MCP bridge
 ```
 
-### Optional Remote LAN / Tailscale Access
-Leave `agentRemoteToken` empty for loopback-only (`127.0.0.1`). To connect a remote agent over your private LAN or Tailscale mesh (e.g. `http://100.64.0.20:3100/mcp`), set `MEDIAHUB_MCP_TOKEN` (or `agentRemoteToken` in `secrets.json`) and pass:
+### Optional Remote Tailscale Access
+The daemon listens on loopback only and **refuses to start** with a non-loopback `HOST` (unless `MEDIAHUB_ALLOW_REMOTE=1` is set). Do not bind port 3100 to a LAN or Tailscale address. A request counts as local only when its TCP socket is loopback and it carries no reverse-proxy headers (`X-Forwarded-For`, `Forwarded`, `Tailscale-User-*`, ...); the `Host` header is never used to grant access.
+
+To connect a remote agent, keep the daemon on `127.0.0.1`, set `MEDIAHUB_MCP_TOKEN` (or `agentRemoteToken` in `secrets.json`), and publish `/mcp` over your tailnet with an HTTPS reverse proxy that adds forwarding headers, for example:
+```bash
+tailscale serve --bg --https=8443 http://127.0.0.1:3100
+```
+Every request arriving through the proxy is treated as remote and must carry the token:
 ```json
 {
   "mcpServers": {
     "media-hub": {
-      "url": "http://100.64.0.20:3100/mcp",
+      "url": "https://your-hub.example.ts.net:8443/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_STRONG_TOKEN"
       }
@@ -69,7 +75,9 @@ Leave `agentRemoteToken` empty for loopback-only (`127.0.0.1`). To connect a rem
   }
 }
 ```
-For the Python stdio bridge against a remote host, set `MEDIAHUB_URL=http://100.64.0.20:3100` and `MEDIAHUB_MCP_TOKEN=...`.
+An SSH tunnel (`ssh -L 3100:127.0.0.1:3100 your-hub`) also works, but a tunnelled connection is indistinguishable from a local one, so only use it for users you would give a local shell. Never put a plain TCP forwarder (one that adds no forwarding headers) in front of port 3100. Agent routes are not served on the Peer Mesh listener (`:3110`).
+
+For the Python stdio bridge against a remote host, set `MEDIAHUB_URL=https://your-hub.example.ts.net:8443` and `MEDIAHUB_MCP_TOKEN=...`.
 
 ---
 
@@ -132,7 +140,7 @@ curl -N http://127.0.0.1:3100/api/v1/events
 
 - **Strictly SFW & Secret Boundary:** MediaHub is strictly SFW-only (`sfw_only: true`); unsupported adult categories return `400 unsupported_category`, and `secrets.json` API keys/tokens are automatically redacted from all config outputs.
 - **Browser CSRF / DNS-Rebinding Defense:** `/mcp` and `/api/v1/*` reject any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store`.
-- **Loopback-Only Default & Constant-Time Bearer Auth:** Remote access is blocked unless `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` is explicitly configured and verified via `crypto.timingSafeEqual`.
+- **Loopback-Only Default & Constant-Time Bearer Auth:** Locality is decided from the TCP socket (loopback, no proxy forwarding headers), never from the `Host` header. Remote access is blocked unless `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` is explicitly configured and verified via `crypto.timingSafeEqual`.
 - **Master Kill Switch:** Set `MEDIAHUB_MCP_ENABLED=false` or call `POST /api/hub/settings` with `{"agentMcpEnabled": false}` to disable `/mcp` and `/api/v1/tool/*` immediately (`503`).
 - **Destructive Action Confirmation:** Removing a Transmission torrent with `delete_data: true` is rejected unless `confirm_delete_data: true` is explicitly passed.
 

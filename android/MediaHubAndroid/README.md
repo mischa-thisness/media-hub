@@ -12,6 +12,7 @@ Native Kotlin + Jetpack Compose + Jetpack Media3 (ExoPlayer + Jellyfin FFmpeg Au
   - Auto-loads external sidecar `.srt` / `.vtt` / `.ass` subtitles, Picture-in-Picture (PiP), `MediaSession` lock-screen/Bluetooth controls, and real-time 3-second two-way watch progress sync across all hubs.
 - **Full MediaHub Feature Parity**: Home + AI Concierge, Discover (Movies, TV, Music, Audiobooks, eBooks, Games, Curated Critic Lists, Local FTS5 Torrent Index & Open-Media Catalogs), Federated Library, Downloads / Storage / Trackers Ops Center, EPUB/PDF Reader, Inline Audio Mini-Player, and EmulatorJS Retro ROMs.
 - **Strict Security Boundary**: Tailscale-only authenticated Peer Mesh with Keystore-encrypted Bearer token storage and strict SFW-only content filtering.
+- **Hub-side requirement**: the app needs the hub's client API, not just the peer API. When the hub's Tailscale front end (`:8446`) points at the dedicated peer listener (`127.0.0.1:3110`, recommended), set `"peerClientApi": true` in the hub's `secrets.json` (or `MEDIAHUB_PEER_CLIENT_API=1`); otherwise the hub answers `403` to everything except `/api/hub/peer/remote/*`.
 
 ## Build & Install
 ```bash

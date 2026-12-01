@@ -275,7 +275,7 @@ python3 mcp/media_hub_mcp.py --self-test
 
 ## Configuration & Runtime Data
 
-No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `TMDB_API_KEY`, `PROWLARR_API_KEY`, `TRANSMISSION_RPC_URL`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`):
+No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `TMDB_API_KEY`, `PROWLARR_API_KEY`, `TRANSMISSION_RPC_URL`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`, `MEDIAHUB_PEER_HOST`, `MEDIAHUB_PEER_PORT`, `MEDIAHUB_PEER_CLIENT_API`, `MEDIAHUB_ALLOW_REMOTE`):
 
 | File | macOS | Windows |
 | :--- | :--- | :--- |
@@ -289,7 +289,7 @@ No API keys, tokens, or personal data are stored in this repository. Runtime pat
 
 ## Security Model
 
-- **Loopback-Only Default & CSRF / DNS-Rebinding Protection:** Core desktop & admin endpoints stay loopback-only (`127.0.0.1:3100`) and validate local `Host` & `Origin` headers. All `/mcp` and `/api/v1/*` routes strictly reject **any** browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store`.
+- **Loopback-Only Default & CSRF / DNS-Rebinding Protection:** Core desktop & admin endpoints stay loopback-only (`127.0.0.1:3100`). A request is local only when its TCP socket is loopback and it carries no reverse-proxy headers; the `Host` header never grants access. The daemon refuses a non-loopback `HOST` unless `MEDIAHUB_ALLOW_REMOTE=1`, and Peer Mesh / Android traffic belongs on the dedicated token-only peer listener (`127.0.0.1:3110`, see [SECURITY.md](SECURITY.md)). Core endpoints also validate `Origin` headers. All `/mcp` and `/api/v1/*` routes strictly reject **any** browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store`.
 - **Private-LAN PIN-Authenticated TV Bridge (`:3101`):** The Apple TV LAN bridge accepts requests exclusively from RFC 1918 private LAN / Tailscale CGNAT (`100.64.0.0/10`) addresses, gates pairing behind an interactive 6-digit desktop PIN, and requires a scoped Bearer token for all library, streaming, download, and Top Shelf endpoints.
 - **Optional Remote Bearer Auth & Kill Switch:** Remote agent access requires explicitly setting `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` (verified via constant-time `crypto.timingSafeEqual`). Toggle `agent_mcp_enabled` to `false` (or set `MEDIAHUB_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/tool/*` (`503`).
 - **Strictly SFW & Secret Isolation:** MediaHub strips adult/XXX categories and releases unconditionally across discovery, local FTS5 indexing, Peer Mesh sync, Apple TV feeds, and AI routes. `secrets.json` API keys and tokens are automatically redacted from all config outputs.

@@ -291,12 +291,28 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     });
     assert.equal(unauth.status, 403);
 
+    // 1b. The Host header is not an authentication signal: a caller relayed by the tailnet front end
+    // (loopback socket + X-Forwarded-For) claiming Host: localhost is still remote and needs the token.
+    const spoofedLocal = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/catalog',
+      headers: { Host: `localhost:${mainPort}`, 'X-Forwarded-For': '100.64.0.9' },
+    });
+    assert.equal(spoofedLocal.status, 403);
+    const spoofedLocalApi = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/downloads',
+      headers: { Host: 'localhost', 'X-Forwarded-For': '100.64.0.9', 'Tailscale-User-Login': 'someone@example.com' },
+    });
+    assert.equal(spoofedLocalApi.status, 403);
+
     // 2. Tailscale Host ACCEPTED on /api/hub/peer/remote/catalog with valid Bearer token, and excludes adult!
     const authed = await rawReq({
       port: mainPort,
       reqPath: '/api/hub/peer/remote/catalog',
       headers: {
         Host: 'desk-pc.example.ts.net:8446',
+        'X-Forwarded-For': '100.64.0.9',
         Authorization: `Bearer ${PEER_TOKEN}`,
       },
     });
@@ -663,6 +679,14 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       headers: { Host: tsHost },
     });
     assert.equal(unauth.status, 403);
+
+    // 1b. ...and so must the same proxied request when it claims Host: localhost instead
+    const unauthLocalHost = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/library?tab=video',
+      headers: { Host: `127.0.0.1:${mainPort}`, 'X-Forwarded-For': '100.64.0.9' },
+    });
+    assert.equal(unauthLocalHost.status, 403);
 
     // 2. Authenticated Tailnet client (Peer Bearer token) can access unified library
     const authedLib = await rawReq({

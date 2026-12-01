@@ -1,8 +1,17 @@
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
 import { ensureBuiltinPlaylists, warmEmptyBuiltinPlaylists } from './curatedLists.js';
+import {
+  getPeerSurface,
+  hasForwardingHeaders,
+  isLocalHostHeader,
+  isLocalRequest,
+  markPeerSurface,
+  resolveListenerPlan,
+} from './locality.js';
 import { createMcpRouter, hasValidAgentBearerToken, isAgentRoutePath } from './mcp.js';
 import { runMediaOrganizer } from './organizer.js';
 import {
@@ -33,17 +42,11 @@ import {
   listPairedTvDevices,
   startTvDiscoveryBeacon,
 } from './tvPairing.js';
-import { getVault } from './vault.js';
+import { getPeerListenerSettings, getPeerToken, getVault } from './vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
 export const MEDIAHUB_VERSION = '4.6.0';
-
-function isLocalHostname(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return true;
-  const normalized = hostHeader.trim().toLowerCase();
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(normalized);
-}
 
 function isAllowedOrigin(originHeader: string | undefined): boolean {
   if (!originHeader) return true;
@@ -61,6 +64,87 @@ function isAllowedOrigin(originHeader: string | undefined): boolean {
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
+
+  // Access gate, CSRF / DNS-rebinding protection & security headers.
+  // Runs before body parsing so unauthenticated callers cannot make the daemon parse request bodies.
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+
+    // Locality comes from the socket (loopback, no proxy forwarding headers), never from the Host header.
+    const peerSurface = getPeerSurface(req);
+    const local = isLocalRequest(req);
+    const agentRoute = isAgentRoutePath(req.path);
+    const peerAuthed = hasValidPeerBearerToken(req);
+
+    if (peerSurface) {
+      // Dedicated peer listener: nothing is ever local, a bearer token is mandatory on every request,
+      // and only /api/hub/peer/remote/* is served unless the native-client API was explicitly enabled.
+      // A PIN-paired Apple TV device token is accepted for that client API only, never for the peer API itself.
+      const clientAuthed = peerAuthed || (peerSurface.clientApi && hasValidTvBearerToken(req));
+      if (!clientAuthed) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="MediaHub Peer Mesh"');
+        res.status(401).json({ error: 'Valid Peer-Mesh Bearer token required' });
+        return;
+      }
+      const allowedPath =
+        (isPeerRemoteRoutePath(req.path) && peerAuthed) ||
+        (peerSurface.clientApi && !agentRoute && !isPeerRemoteRoutePath(req.path));
+      if (!allowedPath) {
+        res.status(403).json({ error: 'Route is not available on the MediaHub peer listener' });
+        return;
+      }
+    } else if (!local) {
+      // Non-local request on the main listener (a reverse proxy such as `tailscale serve` pointed at it,
+      // an explicit MEDIAHUB_ALLOW_REMOTE=1 bind, or the Apple TV LAN bridge on :3101).
+      // Every route requires a bearer token, except the three Apple TV LAN bootstrap routes below.
+      const authedRemoteAgent = agentRoute && hasValidAgentBearerToken(req);
+      const authedPeerRoute = isPeerRemoteRoutePath(req.path) && peerAuthed;
+      // PIN-paired Apple TV (MediaHubTV) device token: grants the same non-agent client API as a native peer client.
+      const tvAuthed = !agentRoute && !peerAuthed && hasValidTvBearerToken(req);
+      // Authenticated Tailscale native clients (Android Pixel & Apple TV MediaHubTV) using either the
+      // shared Peer-Mesh Bearer token or a PIN-paired TV device token.
+      const authedTailnetClient =
+        !agentRoute && isTailscaleHostHeader(req.headers.host) && (peerAuthed || tvAuthed);
+      // Apple TV LAN bridge: the socket itself must be a private-LAN / Tailscale address that reached the
+      // daemon directly (never relayed by a reverse proxy), and a Host naming loopback is never a LAN client.
+      const fromPrivateLan =
+        isPrivateLanOrTailnetIp(req.socket?.remoteAddress) &&
+        !hasForwardingHeaders(req.headers) &&
+        isPrivateLanHostHeader(req.headers.host) &&
+        !isLocalHostHeader(req.headers.host);
+      const authedLanTvClient = !agentRoute && fromPrivateLan && tvAuthed;
+      const tvPairClaimRoute = req.method === 'POST' && req.path === '/api/hub/tv/pair/claim' && fromPrivateLan;
+      const tvTopShelfRoute =
+        req.method === 'GET' &&
+        req.path === '/api/hub/tv/topshelf' &&
+        fromPrivateLan &&
+        listPairedTvDevices().length > 0;
+      // The unauthenticated health probe exists only for direct private-LAN callers (Apple TV discovery);
+      // a tailnet Host header alone no longer grants it.
+      const lanHealthProbe = req.method === 'GET' && req.path === '/api/hub/health' && fromPrivateLan;
+      if (
+        !authedRemoteAgent &&
+        !authedPeerRoute &&
+        !authedTailnetClient &&
+        !authedLanTvClient &&
+        !tvPairClaimRoute &&
+        !tvTopShelfRoute &&
+        !lanHealthProbe
+      ) {
+        res.status(403).json({ error: 'Forbidden: non-local request without valid credentials' });
+        return;
+      }
+    }
+    const origin = req.headers.origin;
+    if (origin && !isAllowedOrigin(origin)) {
+      res.status(403).json({ error: 'Cross-origin access to local MediaHub daemon is forbidden' });
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '2mb' }));
 
   // Zero-dependency Gzip compression for JSON API payloads > 1 KB (cuts Home/Index payloads 6x–10x over LAN/Tailscale; skips SSE & media streams)
@@ -100,65 +184,6 @@ export function createApp() {
       return;
     }
     next(err);
-  });
-
-  // Local-only CSRF / DNS-rebinding protection & security headers
-  app.use((req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-
-    const localHost = isLocalHostname(req.headers.host);
-    const agentRoute = isAgentRoutePath(req.path);
-    const authedRemoteAgent = agentRoute && hasValidAgentBearerToken(req);
-    const authedPeerRoute = isPeerRemoteRoutePath(req.path) && hasValidPeerBearerToken(req);
-    // Authenticated Tailscale or Private-LAN native clients (Android Pixel & Apple TV MediaHubTV)
-    // using either the shared Peer-Mesh Bearer token or a PIN-paired TV device token.
-    const fromPrivateNet = isPrivateLanOrTailnetIp(req.socket?.remoteAddress);
-    const authedTailnetClient =
-      !agentRoute &&
-      isTailscaleHostHeader(req.headers.host) &&
-      (hasValidPeerBearerToken(req) || hasValidTvBearerToken(req));
-    const authedLanTvClient =
-      !agentRoute &&
-      fromPrivateNet &&
-      isPrivateLanHostHeader(req.headers.host) &&
-      hasValidTvBearerToken(req);
-    const tvPairClaimRoute =
-      req.method === 'POST' &&
-      req.path === '/api/hub/tv/pair/claim' &&
-      fromPrivateNet &&
-      isPrivateLanHostHeader(req.headers.host);
-    const tvTopShelfRoute =
-      req.method === 'GET' &&
-      req.path === '/api/hub/tv/topshelf' &&
-      fromPrivateNet &&
-      isPrivateLanHostHeader(req.headers.host) &&
-      listPairedTvDevices().length > 0;
-    const lanHealthProbe =
-      req.method === 'GET' &&
-      req.path === '/api/hub/health' &&
-      (isTailscaleHostHeader(req.headers.host) || (fromPrivateNet && isPrivateLanHostHeader(req.headers.host)));
-
-    if (
-      !localHost &&
-      !authedRemoteAgent &&
-      !authedPeerRoute &&
-      !authedTailnetClient &&
-      !authedLanTvClient &&
-      !tvPairClaimRoute &&
-      !tvTopShelfRoute &&
-      !lanHealthProbe
-    ) {
-      res.status(403).json({ error: 'Forbidden host header' });
-      return;
-    }
-    const origin = req.headers.origin;
-    if (origin && !isAllowedOrigin(origin)) {
-      res.status(403).json({ error: 'Cross-origin access to local MediaHub daemon is forbidden' });
-      return;
-    }
-    next();
   });
 
   // Boot vault secrets
@@ -208,13 +233,59 @@ export function createApp() {
   return app;
 }
 
+/**
+ * Request handler for the dedicated peer listener. Requests entering through it are never treated as
+ * local: the access gate in createApp() demands a Peer-Mesh bearer token and serves only
+ * /api/hub/peer/remote/* (plus the non-agent client API when `clientApi` is enabled).
+ */
+export function createPeerListenerHandler(
+  app: http.RequestListener,
+  opts: { clientApi?: boolean } = {}
+): http.RequestListener {
+  const info = { clientApi: Boolean(opts.clientApi) };
+  return (req, res) => {
+    markPeerSurface(req, info);
+    app(req, res);
+  };
+}
+
 const isEntrypoint =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
+  // Decide the bind addresses before anything touches the vault: a non-loopback HOST is refused
+  // unless MEDIAHUB_ALLOW_REMOTE=1 is set explicitly.
+  const listenPlan = resolveListenerPlan(process.env, getPeerListenerSettings());
+  for (const warning of listenPlan.warnings) {
+    console.warn(`[MediaHub v${MEDIAHUB_VERSION}] ${warning}`);
+  }
+  if (listenPlan.fatal) {
+    console.error(`[MediaHub v${MEDIAHUB_VERSION}] ${listenPlan.fatal}`);
+    process.exit(1);
+  }
+
   const app = createApp();
-  const PORT = Number(process.env.PORT ?? 3100);
-  const HOST = process.env.HOST ?? '127.0.0.1';
+  const PORT = listenPlan.main.port;
+  const HOST = listenPlan.main.host;
+
+  // Dedicated peer listener: bearer token mandatory, /api/hub/peer/remote/* only (see createPeerListenerHandler).
+  // Point the Tailscale front end (:8446) at this port instead of the main listener.
+  if (listenPlan.peer && getPeerToken()) {
+    const peerPlan = listenPlan.peer;
+    const peerServer = http.createServer(createPeerListenerHandler(app, { clientApi: peerPlan.clientApi }));
+    peerServer.on('error', (err: NodeJS.ErrnoException) => {
+      console.error(
+        `[MediaHub v${MEDIAHUB_VERSION}] Peer listener failed on ${peerPlan.host}:${peerPlan.port} (${err.code ?? err.message}). ` +
+          'Peer Mesh stays reachable only through the main listener until this is fixed (set MEDIAHUB_PEER_PORT to a free port).'
+      );
+    });
+    peerServer.listen(peerPlan.port, peerPlan.host, () => {
+      console.log(
+        `[MediaHub v${MEDIAHUB_VERSION}] Peer listener ready on http://${peerPlan.host}:${peerPlan.port} ` +
+          `(bearer token required; ${peerPlan.clientApi ? 'peer API + native-client API' : 'peer API only'})`
+      );
+    });
+  }
 
   app.listen(PORT, HOST, () => {
     const plat = getPlatformDescriptor();

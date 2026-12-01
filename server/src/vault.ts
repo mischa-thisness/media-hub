@@ -152,6 +152,21 @@ export function getPeerToken(): string {
   return (getVault().peerToken || '').trim();
 }
 
+/**
+ * Non-secret peer listener settings from secrets.json (peerListenHost, peerListenPort, peerClientApi).
+ * Environment variables (MEDIAHUB_PEER_HOST / MEDIAHUB_PEER_PORT / MEDIAHUB_PEER_CLIENT_API) take
+ * precedence; see resolveListenerPlan() in locality.ts. Reads the file directly so it can be called
+ * before the vault is initialised.
+ */
+export function getPeerListenerSettings(): { peerListenHost?: unknown; peerListenPort?: unknown; peerClientApi?: unknown } {
+  const secrets = readJson<Record<string, unknown>>(path.join(MEDIAHUB_DIR, 'secrets.json')) ?? {};
+  return {
+    peerListenHost: secrets.peerListenHost,
+    peerListenPort: secrets.peerListenPort,
+    peerClientApi: secrets.peerClientApi,
+  };
+}
+
 export function getAgentRemoteToken(): string {
   const envTok = (process.env.MEDIAHUB_MCP_TOKEN || '').trim();
   if (envTok) return envTok;
