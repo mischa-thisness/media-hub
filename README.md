@@ -152,11 +152,13 @@ See [mcp/README.md](mcp/README.md) for full client configs, remote Bearer auth, 
 | Capability | macOS (Apple Silicon) | Windows 10/11 (x64 & ARM64) | Apple TV 4K (`tvOS`) |
 | :--- | :--- | :--- | :--- |
 | **Native Shell** | Swift `WKWebView` (`MediaHubApp.swift` → `/Applications/MediaHub.app`) | C# / .NET 8 WinForms + **Edge WebView2** (`windows/MediaHubApp/` → `MediaHub.exe`) with DWM dark titlebar & system tray | Native SwiftUI **Liquid Glass** app (`tvos/MediaHubTV/`) + Live Top Shelf Extension & 3D parallax icon |
-| **Native Player + Live Sync** | `iina-cli` + Unix-socket mpv IPC two-way sync | `mpv.net` / `mpv` + **Windows Named Pipe** (`\\.\pipe\mediahub-mpv-*`) two-way sync | Native `AVPlayer` over Zero-Transcode fMP4 HLS (`hvc1` / HDR / DV) + in-player Up Next & Audio/Sub bar |
+| **Native Player + Live Sync** | `iina-cli` + Unix-socket mpv IPC two-way sync | `mpv.net` / `mpv` + **Windows Named Pipe** (`\.\pipe\mediahub-mpv-*`) two-way sync | Native `AVPlayer` over Zero-Transcode fMP4 HLS (`hvc1` / HDR / DV) + in-player Up Next & Audio/Sub bar |
 | **Zero-Copy Organizer & Mesh** | APFS clone (`COPYFILE_FICLONE`) + macOS Trash + Peer Mesh (`:8446`) | NTFS hardlink (`fs.linkSync`) + Windows Recycle Bin + Peer Mesh (`:8446`) | Streams from & triggers downloads on either paired Mac or Windows Hub via 1-click switcher |
 | **Discovery & Pairing** | Local daemon `:3100` + TV LAN bridge `:3101` + UDP `:3102` | Local daemon `:3100` + TV LAN bridge `:3101` + UDP `:3102` | Automatic UDP/Bonjour discovery + 6-digit PIN pairing + Tailscale fallback |
 | **Daemon / App Lifecycle** | `launchd` (`com.mediahub.daemon`) | Windows Scheduled Task (`MediaHubDaemon`) or hidden `node.exe` | Wireless `devicectl` deploy + optional 5-day background auto-refresh LaunchAgent |
 | **Local Games & Travel** | `.app` / `.dmg` + Retro ROMs + Android ADB sync | `.exe` / `.lnk` / `.msi` + Steam shelf + Retro ROMs + ADB sync | Living-room Movies, TV, Curated Lists, Trailers, Cast & Filmography |
+| **Game Launching** | Desktop app only: opens `.app` bundles in `~/Media/Games` after a one-time approval per app | Desktop app only: runs `.exe` / `.lnk` / `.url` / `.bat` in `%USERPROFILE%\Media\Games` through ShellExecute after a one-time approval per file | Not available |
+| **Game Downloads** | Staged in `~/Media/Game Downloads` (never launchable; move or install into `Games` yourself) | Staged in `%USERPROFILE%\Media\Game Downloads` (never launchable; move or install into `Games` yourself) | Staged on the target hub, as on desktop |
 
 ---
 

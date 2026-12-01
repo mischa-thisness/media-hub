@@ -36,7 +36,7 @@ import {
   mergeFederatedUpNext,
   searchFederatedLibrary,
 } from '../peerMesh.js';
-import { DOWNLOADS_TOR, IS_WINDOWS, MEDIA_ROOT } from '../platform.js';
+import { DOWNLOADS_TOR, GAME_DOWNLOADS_ROOT, IS_WINDOWS, MEDIA_ROOT } from '../platform.js';
 import { getBookExternalRatings, getExternalRatings } from '../ratings.js';
 import { scanAllLibraries } from '../scanner.js';
 import { fetchEditorialCollections } from '../scout.js';
@@ -1965,7 +1965,9 @@ export function resolveDownloadDir(mediaType: string, platform?: string): string
     music: path.join(MEDIA_ROOT, 'Music'),
     audiobook: path.join(MEDIA_ROOT, 'Audiobooks'),
     book: path.join(MEDIA_ROOT, 'Books'),
-    game: path.join(MEDIA_ROOT, 'Games', platform && ['macOS', 'PC', 'ROMs'].includes(platform) ? platform : 'PC'),
+    // Game torrents never land inside Media/Games (SEC-2): they are staged in Media/Game Downloads, where the
+    // scanner lists executables as quarantined and the desktop shell refuses to launch anything.
+    game: path.join(GAME_DOWNLOADS_ROOT, typeof platform === 'string' && ['macOS', 'PC', 'ROMs'].includes(platform) ? platform : 'PC'),
   };
   return map[mediaType] ?? DOWNLOADS_TOR;
 }

@@ -28,7 +28,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { apiFetch, formatBytes, formatDuration, getPlatformInfo, isAndroidNativeShell, playInExternalPlayer, resolveImgSrc, revealInFileManager } from '../lib/api';
+import { apiFetch, formatBytes, formatDuration, getPlatformInfo, isAndroidNativeShell, launchGameNative, playInExternalPlayer, resolveImgSrc, revealInFileManager } from '../lib/api';
 import type {
   AiModelTier,
   AudioTrack,
@@ -1435,21 +1435,22 @@ export const CinemaModal: React.FC<Props> = ({
 
                   {lItem && !lItem.filesRemoved && lItem.category === 'game' && (
                     <button
-                      onClick={async () => {
+                      onClick={() => {
                         if (lItem.extra?.kind === 'rom' && onOpenEmulator) {
                           onOpenEmulator(lItem);
                           onClose();
-                        } else {
-                          await apiFetch('/api/hub/library/launch-game', {
-                            method: 'POST',
-                            body: JSON.stringify({ filePath: lItem.filePath }),
-                          }).catch(() => {});
-                          onToast(`Launched ${lItem.title}`);
+                        } else if (lItem.isRemote) {
+                          onToast('This game is stored on another hub. Launch it from the MediaHub desktop app on that machine.');
+                        } else if (lItem.extra?.quarantined) {
+                          if (!isAndroidNativeShell()) revealInFileManager(lItem.filePath);
+                          onToast('Downloaded game files are never launched from MediaHub. Review the download, then install it or move it into Media/Games yourself.');
+                        } else if (!launchGameNative(lItem.filePath, lItem.title)) {
+                          onToast('Games can only be launched from the MediaHub desktop app.');
                         }
                       }}
                       className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-400 text-black hover:bg-amber-300 text-xs font-bold cursor-pointer"
                     >
-                      <Play className="w-4 h-4 fill-current" /> {lItem.extra?.kind === 'rom' ? 'Play Retro Inline' : 'Launch Game'}
+                      <Play className="w-4 h-4 fill-current" /> {lItem.extra?.kind === 'rom' ? 'Play Retro Inline' : lItem.extra?.quarantined ? 'Review Download' : 'Launch Game'}
                     </button>
                   )}
 

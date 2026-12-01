@@ -14,6 +14,7 @@ internal sealed class MainForm : Form
     private readonly WebView2 _webView;
     private readonly MpvPlayerBridge _player;
     private readonly DaemonManager _daemon;
+    private readonly GameLauncher _gameLauncher = new();
     private readonly List<PopoutForm> _popouts = new();
     private readonly NotifyIcon _trayIcon;
     private readonly Icon? _appIcon;
@@ -251,6 +252,14 @@ internal sealed class MainForm : Form
 
                 case "openWindow":
                     HandleOpenPopout(root);
+                    break;
+
+                case "launchGame":
+                    {
+                        // Deferred: a modal confirmation must not run inside the WebView2 event handler.
+                        string gamePath = GetString(root, "filePath");
+                        BeginInvoke(() => NotifyToast(_gameLauncher.Launch(this, gamePath)));
+                    }
                     break;
             }
         }

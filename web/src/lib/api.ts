@@ -180,6 +180,22 @@ export function postNative(action: string, payload: Record<string, any> = {}): b
   return false;
 }
 
+/** True inside the macOS (WKWebView) or Windows (WebView2) desktop shell, false in a plain browser or on Android. */
+export function isDesktopNativeShell(): boolean {
+  if (typeof window === 'undefined' || isAndroidNativeShell()) return false;
+  return Boolean(window.webkit?.messageHandlers?.mediahub || window.chrome?.webview?.postMessage);
+}
+
+/**
+ * Ask the desktop shell to launch a game from Media/Games. The daemon has no HTTP route for this any more:
+ * the shell validates the path itself, asks the user to approve each new executable and reports the
+ * outcome through a toast. Returns false when no desktop shell is present.
+ */
+export function launchGameNative(filePath: string, title: string): boolean {
+  if (!isDesktopNativeShell() || !filePath) return false;
+  return postNative('launchGame', { filePath, title });
+}
+
 export function openAndroidMeshSettings(): boolean {
   return postNative('openMeshSettings');
 }

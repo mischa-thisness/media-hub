@@ -48,6 +48,7 @@ import { getRetiredLeftovers, runMediaOrganizer } from './organizer.js';
 import { removeFilesAcrossMesh } from './peerMesh.js';
 import {
   DOWNLOADS_ROOT,
+  GAME_DOWNLOADS_ROOT,
   getDirSizeBytes,
   getDiskUsage,
   getPlatformDescriptor,
@@ -1396,6 +1397,7 @@ export async function executeMcpTool(
             { key: 'audiobooks', label: 'Audiobooks', path: path.join(MEDIA_ROOT, 'Audiobooks') },
             { key: 'books', label: 'eBooks', path: path.join(MEDIA_ROOT, 'Books') },
             { key: 'games', label: 'Games', path: path.join(MEDIA_ROOT, 'Games') },
+            { key: 'game_downloads', label: 'Game Downloads (review)', path: GAME_DOWNLOADS_ROOT },
             { key: 'tor', label: 'Downloads / tor', path: path.join(DOWNLOADS_ROOT, 'tor') },
           ];
           const categories = await Promise.all(

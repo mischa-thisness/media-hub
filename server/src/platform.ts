@@ -33,6 +33,14 @@ export const DOWNLOADS_ROOT = process.env.MEDIAHUB_DOWNLOADS_DIR
   ? path.resolve(process.env.MEDIAHUB_DOWNLOADS_DIR)
   : path.join(HOME, 'Downloads');
 export const DOWNLOADS_TOR = path.join(DOWNLOADS_ROOT, 'tor');
+/** Games the user installed or placed by hand. Only files here are offered for launching by the desktop shell. */
+export const GAMES_ROOT = path.join(MEDIA_ROOT, 'Games');
+/**
+ * Staging folder for game torrents (SEC-2). It is deliberately NOT inside Media/Games: nothing that a
+ * download request (local, peer or MCP) put on disk is ever listed as launchable. The user reviews a
+ * finished download and moves or installs it into Media/Games by hand.
+ */
+export const GAME_DOWNLOADS_ROOT = path.join(MEDIA_ROOT, 'Game Downloads');
 
 export function getProwlarrConfigCandidates(): string[] {
   const candidates: string[] = [];
@@ -509,36 +517,6 @@ export function detectInstalledTorrentClients(): {
   return {
     transmission: { installed: Boolean(transExe), executable: transExe },
   };
-}
-
-export async function launchGamePath(resolvedPath: string): Promise<void> {
-  const ext = path.extname(resolvedPath).toLowerCase();
-  if (IS_MAC) {
-    if (ext === '.app') {
-      await execFileAsync('/usr/bin/open', [resolvedPath]);
-    } else {
-      await execFileAsync('/usr/bin/open', ['-R', resolvedPath]);
-    }
-    return;
-  }
-  if (IS_WINDOWS) {
-    if (['.exe', '.lnk', '.url', '.bat'].includes(ext)) {
-      const child = spawn('cmd.exe', ['/c', 'start', '', resolvedPath], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      child.unref();
-    } else {
-      const child = spawn('explorer.exe', [`/select,${resolvedPath}`], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-    }
-    return;
-  }
-  await execFileAsync('xdg-open', [path.dirname(resolvedPath)]);
 }
 
 export function getStorageDriveLabel(): string {

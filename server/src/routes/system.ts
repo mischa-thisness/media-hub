@@ -35,6 +35,7 @@ import { getRetiredLeftovers, runMediaOrganizer, trashRetiredLeftovers } from '.
 import { getPeerMeshSummary, syncStateWithPeers } from '../peerMesh.js';
 import {
   DOWNLOADS_ROOT,
+  GAME_DOWNLOADS_ROOT,
   getDirSizeBytes,
   getDiskUsage,
   getPlatformDescriptor,
@@ -153,6 +154,7 @@ systemRouter.get('/storage', async (_req, res) => {
       { key: 'audiobooks', label: 'Audiobooks', path: path.join(MEDIA_ROOT, 'Audiobooks') },
       { key: 'books', label: 'eBooks', path: path.join(MEDIA_ROOT, 'Books') },
       { key: 'games', label: 'Games', path: path.join(MEDIA_ROOT, 'Games') },
+    { key: 'game_downloads', label: 'Game Downloads (review)', path: GAME_DOWNLOADS_ROOT },
       { key: 'tor', label: 'Downloads / tor', path: path.join(DOWNLOADS_ROOT, 'tor') },
     ];
 

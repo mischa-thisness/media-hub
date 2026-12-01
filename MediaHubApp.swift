@@ -51,6 +51,8 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var webView: WKWebView!
     private var popouts: [PopoutWindowController] = []
     private let hubOrigin = "http://localhost:3100"
+    private let gameApprovalsPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/MediaHub/game-launch-approvals.json")
+    private var gameLaunchPromptOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ensureDaemonsReady()
@@ -179,6 +181,82 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             return String(arrStr.dropFirst().dropLast())
         }
         return "\"\""
+    }
+
+    // MARK: - Native game launch (the daemon has no HTTP route for this)
+
+    private func gamesRootPath() -> String {
+        let envDir = ProcessInfo.processInfo.environment["MEDIAHUB_MEDIA_DIR"] ?? ""
+        let mediaRoot = envDir.isEmpty ? (NSHomeDirectory() as NSString).appendingPathComponent("Media") : envDir
+        return URL(fileURLWithPath: (mediaRoot as NSString).appendingPathComponent("Games")).standardizedFileURL.path
+    }
+
+    private func loadGameApprovals() -> [String: Double] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: gameApprovalsPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Double] else { return [:] }
+        return dict
+    }
+
+    private func saveGameApprovals(_ approvals: [String: Double]) {
+        // Failing to remember an approval only means the user is asked again next time.
+        guard let data = try? JSONSerialization.data(withJSONObject: approvals) else { return }
+        let url = URL(fileURLWithPath: gameApprovalsPath)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// Opens a game from ~/Media/Games. Only .app bundles are opened, each new or changed bundle needs one
+    /// explicit approval from the user, and everything else is only revealed in Finder.
+    private func handleLaunchGame(_ body: [String: Any]) {
+        guard let fp = body["filePath"] as? String, !fp.isEmpty else { return }
+        let target = URL(fileURLWithPath: fp).standardizedFileURL
+        let root = gamesRootPath()
+        guard target.path.hasPrefix(root + "/") else {
+            notifyToast("Only files inside \(root) can be launched.")
+            return
+        }
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            notifyToast("That game file no longer exists.")
+            return
+        }
+        guard target.pathExtension.lowercased() == "app" else {
+            NSWorkspace.shared.activateFileViewerSelecting([target])
+            notifyToast("Shown in Finder.")
+            return
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: target.path)
+        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let approvalKey = "\(target.path)|\(Int(modified))"
+        var approvals = loadGameApprovals()
+        if approvals[approvalKey] == nil {
+            if gameLaunchPromptOpen {
+                notifyToast("Answer the open launch confirmation first.")
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Run this game?"
+            alert.informativeText = "MediaHub is about to open this app with your macOS account:\n\n\(target.path)\n\nOnly continue if you installed or copied this app yourself. MediaHub will not ask again for this app unless it changes."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Run")
+            gameLaunchPromptOpen = true
+            let response = alert.runModal()
+            gameLaunchPromptOpen = false
+            guard response == .alertSecondButtonReturn else {
+                notifyToast("Launch cancelled.")
+                return
+            }
+            approvals[approvalKey] = Date().timeIntervalSince1970
+            saveGameApprovals(approvals)
+        }
+
+        if NSWorkspace.shared.open(target) {
+            notifyToast("Launched \(target.deletingPathExtension().lastPathComponent)")
+        } else {
+            notifyToast("Could not launch the game.")
+        }
     }
 
     // MARK: - Universal Local-File IINA Playback + Real-Time Two-Way mpv IPC Sync
@@ -432,6 +510,8 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             if let fp = body["filePath"] as? String, !fp.isEmpty, FileManager.default.fileExists(atPath: fp) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: fp)])
             }
+        case "launchGame":
+            handleLaunchGame(body)
         case "openWindow":
             if let uStr = body["url"] as? String,
                let url = URL(string: uStr),

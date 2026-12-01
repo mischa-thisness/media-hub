@@ -30,8 +30,8 @@ import {
 import { exportCuratedPlaylistsForPeer, mergePeerCuratedPlaylists } from './curatedLists.js';
 import { emitHubEvent } from './events.js';
 import { removeLocalMediaFiles, type LocalRemovalResult } from './mediaRemoval.js';
-import { getDiskUsage, IS_WINDOWS, MEDIA_ROOT } from './platform.js';
-import { scanAllLibraries } from './scanner.js';
+import { GAME_DOWNLOADS_ROOT, GAMES_ROOT, getDiskUsage, IS_WINDOWS, isPathInside, MEDIA_ROOT } from './platform.js';
+import { classifyGameFile, scanAllLibraries } from './scanner.js';
 import { getTorrentClientsStatus, getUnifiedDownloads, queueTorrent } from './torrentClient.js';
 import { exportTorrentIndexDelta, isAdultReleaseTitle, mergePeerTorrentIndexRows } from './torrentIndex.js';
 import { getLocalLanIpv4s, getTvLanPort } from './tvPairing.js';
@@ -1945,6 +1945,12 @@ async function startPullTransfer(peerName: string, remoteId: string): Promise<Pu
   } else {
     const folder = categoryFolder[raw.category] || 'Movies';
     destPath = path.join(MEDIA_ROOT, folder, sanitizeRelSubpath(raw.fileName, `${raw.title}.mkv`));
+  }
+
+  // A file fetched from a peer is a download: unless it is a ROM image (emulator data), it must not land
+  // inside Media/Games where the desktop shell offers files for launching (SEC-2). Stage it for review instead.
+  if (isPathInside(destPath, GAMES_ROOT) && classifyGameFile(path.extname(destPath), true)?.kind !== 'rom') {
+    destPath = path.join(GAME_DOWNLOADS_ROOT, path.relative(GAMES_ROOT, destPath));
   }
 
   const jobId = `pull_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;

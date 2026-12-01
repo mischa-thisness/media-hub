@@ -27,13 +27,11 @@ import {
   STREAM_MIME_BY_EXT,
   streamLocalFileWithRange,
 } from '../peerMesh.js';
-import { isPathInside, launchGamePath, MEDIA_ROOT } from '../platform.js';
 import { registerExternalIpcPath } from '../player.js';
 import { getScannerStatus, scanAllLibraries } from '../scanner.js';
 import { THUMBS_DIR } from '../vault.js';
 import { readZipEntryText } from '../zip.js';
 
-const GAMES_ROOT = path.join(MEDIA_ROOT, 'Games');
 
 export const libraryRouter = Router();
 
@@ -261,19 +259,13 @@ libraryRouter.post('/scan', async (_req, res) => {
   res.json({ ok: true, ...result });
 });
 
-libraryRouter.post('/launch-game', async (req, res) => {
-  const filePath = String(req.body?.filePath ?? '').trim();
-  if (!filePath) return res.status(400).json({ error: 'Missing filePath' });
-  const resolved = path.resolve(filePath);
-  if (!fs.existsSync(resolved) || !isPathInside(resolved, GAMES_ROOT)) {
-    return res.status(403).json({ error: 'Invalid game path' });
-  }
-  try {
-    await launchGamePath(resolved);
-    res.json({ ok: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+// Launching a game is no longer an HTTP capability (SEC-2). The daemon never starts executables on behalf of
+// an HTTP caller, whatever its credentials; the desktop shell launches games itself through its native bridge
+// after validating the path and asking the user to approve each new executable.
+libraryRouter.all('/launch-game', (_req, res) => {
+  res.status(410).json({
+    error: 'Launching games over HTTP has been removed. Use the Launch Game button in the MediaHub desktop app.',
+  });
 });
 
 // Built-in Zero-Dependency Pure-Node EPUB Chapter Extractor (cross-platform macOS + Windows + Linux + Peer Mesh)

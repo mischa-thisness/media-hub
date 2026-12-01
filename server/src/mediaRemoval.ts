@@ -16,6 +16,7 @@ import {
 import {
   DOWNLOADS_ROOT,
   DOWNLOADS_TOR,
+  GAME_DOWNLOADS_ROOT,
   getDirSizeBytes,
   IS_MAC,
   IS_WINDOWS,
@@ -48,6 +49,7 @@ function getProtectedDirSet(): Set<string> {
     path.join(MEDIA_ROOT, 'Audiobooks'),
     path.join(MEDIA_ROOT, 'Books'),
     path.join(MEDIA_ROOT, 'Games'),
+    GAME_DOWNLOADS_ROOT,
     path.join(DOWNLOADS_TOR, 'incom'),
     path.join(DOWNLOADS_TOR, 'comp'),
   ];

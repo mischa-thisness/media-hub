@@ -6,6 +6,8 @@ import { promisify } from 'util';
 import { buildCanonicalKey, getDb, getSetting, rehydrateArchivedItemIfPresent } from './db.js';
 import {
   DOWNLOADS_TOR,
+  GAME_DOWNLOADS_ROOT,
+  GAMES_ROOT,
   IS_WINDOWS,
   MEDIA_ROOT,
   resolveFfmpeg,
@@ -56,6 +58,46 @@ function safeStat(filePath: string): fs.Stats | null {
   } catch {
     return null;
   }
+}
+
+export interface GameFileClass {
+  kind: 'native' | 'rom' | 'installer';
+  system: string;
+  core: string | null;
+  /** True for executables / installers that arrived through a download and were never approved by the user. */
+  quarantined: boolean;
+}
+
+/**
+ * Classify a file found under Media/Games (`staged` false) or under the game download staging folder
+ * (`staged` true). Staged content came from a torrent somebody queued, possibly a peer or an agent, so it is
+ * never 'native' (launchable): ROM images stay playable in the sandboxed in-browser emulator, executables and
+ * installers are listed as quarantined so the user can review them, and shortcut / script files are ignored.
+ */
+export function classifyGameFile(ext: string, staged: boolean, isWindows: boolean = IS_WINDOWS): GameFileClass | null {
+  const e = ext.toLowerCase();
+  if (ROM_EXT_CORE[e]) {
+    return { kind: 'rom', system: ROM_EXT_CORE[e].system, core: ROM_EXT_CORE[e].core, quarantined: false };
+  }
+  if (staged) {
+    if (['.app', '.exe', '.msi', '.dmg', '.pkg'].includes(e)) {
+      return { kind: 'installer', system: 'Downloaded - review before installing', core: null, quarantined: true };
+    }
+    return null;
+  }
+  if (e === '.app') return { kind: 'native', system: 'macOS App', core: null, quarantined: false };
+  if (isWindows && ['.exe', '.lnk', '.url', '.bat'].includes(e)) {
+    return { kind: 'native', system: e === '.url' ? 'Steam / PC Shortcut' : 'Windows PC', core: null, quarantined: false };
+  }
+  if (['.dmg', '.pkg', '.exe', '.msi'].includes(e)) {
+    return {
+      kind: 'installer',
+      system: isWindows ? 'Windows Installer' : e === '.exe' ? 'PC (CrossOver)' : 'macOS Installer',
+      core: null,
+      quarantined: false,
+    };
+  }
+  return null;
 }
 
 function walkFiles(dir: string, out: string[] = [], rootDir = dir): string[] {
@@ -837,27 +879,16 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
       }
     }
 
-    // --- 5. GAMES & RETRO ROMS (Media/Games) ---
-    for (const filePath of walkFiles(path.join(MEDIA_ROOT, 'Games'))) {
+    // --- 5. GAMES & RETRO ROMS (Media/Games) + game download staging (Media/Game Downloads) ---
+    const gameFiles: Array<{ filePath: string; staged: boolean }> = [
+      ...walkFiles(GAMES_ROOT).map((filePath) => ({ filePath, staged: false })),
+      ...walkFiles(GAME_DOWNLOADS_ROOT).map((filePath) => ({ filePath, staged: true })),
+    ];
+    for (const { filePath, staged } of gameFiles) {
       const ext = path.extname(filePath).toLowerCase();
-      let kind: 'native' | 'rom' | 'installer' | null = null;
-      let system = '';
-      let core: string | null = null;
-      if (ext === '.app') {
-        kind = 'native';
-        system = 'macOS App';
-      } else if (IS_WINDOWS && ['.exe', '.lnk', '.url', '.bat'].includes(ext)) {
-        kind = 'native';
-        system = ext === '.url' ? 'Steam / PC Shortcut' : 'Windows PC';
-      } else if (ROM_EXT_CORE[ext]) {
-        kind = 'rom';
-        system = ROM_EXT_CORE[ext].system;
-        core = ROM_EXT_CORE[ext].core;
-      } else if (['.dmg', '.pkg', '.exe', '.msi'].includes(ext)) {
-        kind = 'installer';
-        system = IS_WINDOWS ? 'Windows Installer' : ext === '.exe' ? 'PC (CrossOver)' : 'macOS Installer';
-      }
-      if (!kind) continue;
+      const cls = classifyGameFile(ext, staged);
+      if (!cls) continue;
+      const { kind, system, core } = cls;
       const st = safeStat(filePath);
       if (!st) continue;
       seenPaths.add(filePath);
@@ -889,7 +920,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
           system,
           '',
           '[]',
-          JSON.stringify({ kind, system, core }),
+          JSON.stringify(cls.quarantined ? { kind, system, core, quarantined: true } : { kind, system, core }),
           Math.floor(st.mtimeMs),
           Math.floor(st.birthtimeMs || st.mtimeMs),
           1
@@ -928,7 +959,8 @@ export function startLibraryWatcher() {
     path.join(MEDIA_ROOT, 'Music'),
     path.join(MEDIA_ROOT, 'Audiobooks'),
     path.join(MEDIA_ROOT, 'Books'),
-    path.join(MEDIA_ROOT, 'Games'),
+    GAMES_ROOT,
+    GAME_DOWNLOADS_ROOT,
   ];
   for (const d of dirs) {
     fs.mkdirSync(d, { recursive: true });
