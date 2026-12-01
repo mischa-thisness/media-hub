@@ -12,6 +12,8 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,6 +23,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * - Binds strictly to 127.0.0.1 on an ephemeral port (never reachable by external devices).
  * - Keeps the Peer-Mesh Bearer token strictly out of WebView JavaScript/localStorage.
+ * - Serves only the app's own WebView: every request must carry a per-launch random secret (an HttpOnly
+ *   cookie that MainActivity installs in the WebView cookie store), name this proxy in its Host header and,
+ *   when it has an Origin, come from this proxy's own origin. Other apps and browsers on the phone get 403
+ *   and never cause a request that carries the Bearer token.
+ * - Forwards only the paths the SPA uses (/, static assets, /api/hub/...) and passes Origin upstream so the
+ *   hub's own cross-origin check still applies.
  * - Routes requests to Primary hub first and automatically fails over to Failover hub
  *   whenever Primary is offline or returns 5xx on a catalog download request.
  * - Streams direct Peer-to-Pixel byte ranges (206 Partial Content) without double-hop proxying.
@@ -38,6 +46,13 @@ class LocalHubProxyServer(
 
   val baseUrl: String
     get() = "http://127.0.0.1:$port"
+
+  /** 32 random bytes (hex), generated once per app process. Never leaves this process except as the WebView cookie. */
+  private val sessionSecret: String = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    .joinToString("") { "%02x".format(it) }
+
+  /** Set-Cookie value for [baseUrl]; HttpOnly keeps the secret away from page JavaScript. */
+  fun sessionCookie(): String = "$SESSION_COOKIE=$sessionSecret; Path=/; HttpOnly; SameSite=Strict"
 
   fun start(): Int {
     if (running.getAndSet(true)) return port
@@ -87,10 +102,16 @@ class LocalHubProxyServer(
         }
       }
 
-      // Local diagnostic endpoint for Android WebView
-      if (targetPath == "/__android/mesh") {
-        val json = meshManager.state.value.toWebJson().toByteArray(Charsets.UTF_8)
-        writeSimpleResponse(output, 200, "OK", "application/json; charset=utf-8", json)
+      // Gate every request before anything is read further or sent upstream with the Bearer token.
+      val denial = rejectionReason(targetPath, headers)
+      if (denial != null) {
+        writeSimpleResponse(
+          output,
+          403,
+          "Forbidden",
+          "application/json; charset=utf-8",
+          """{"error":"$denial"}""".toByteArray(Charsets.UTF_8),
+        )
         return
       }
 
@@ -204,10 +225,12 @@ class LocalHubProxyServer(
       .url(fullUrl)
       .header("Authorization", "Bearer $token")
 
-    // Forward safe client headers (explicitly omit Host, Origin, Connection, Proxy-*, Content-Length)
+    // Forward safe client headers (explicitly omit Host, Cookie, Connection, Proxy-*, Content-Length).
+    // Origin was already checked against this proxy's own origin and is passed on so the hub can apply
+    // its own cross-origin rule.
     for ((k, v) in headers) {
       when (k) {
-        "range", "if-range", "if-none-match", "if-modified-since", "accept", "accept-language", "user-agent" -> {
+        "range", "if-range", "if-none-match", "if-modified-since", "accept", "accept-language", "user-agent", "origin" -> {
           rb.header(k, v)
         }
       }
@@ -221,6 +244,54 @@ class LocalHubProxyServer(
     }
     rb.method(method, reqBody)
     return rb.build()
+  }
+
+  /** Returns null when the request may be proxied, otherwise a short reason for the 403 body. */
+  private fun rejectionReason(targetPath: String, headers: Map<String, String>): String? {
+    // DNS-rebinding defence: the request must be addressed to this proxy by its loopback name.
+    val host = headers["host"]?.trim()?.lowercase().orEmpty()
+    if (host != "127.0.0.1:$port" && host != "localhost:$port") return "Unexpected Host header"
+
+    // Browsers send Origin on cross-origin and on non-GET requests; only this proxy's own origin is accepted.
+    val origin = headers["origin"]?.trim()?.lowercase()
+    if (origin != null && origin != "http://127.0.0.1:$port" && origin != "http://localhost:$port") {
+      return "Cross-origin request refused"
+    }
+    if (headers["sec-fetch-site"]?.trim()?.lowercase() == "cross-site") return "Cross-site request refused"
+
+    if (!hasValidSessionCookie(headers["cookie"])) return "Missing or invalid MediaHub session"
+    if (!isAllowedPath(targetPath)) return "Path is not available through the MediaHub Android proxy"
+    return null
+  }
+
+  private fun hasValidSessionCookie(cookieHeader: String?): Boolean {
+    if (cookieHeader.isNullOrEmpty()) return false
+    val expected = sessionSecret.toByteArray(Charsets.ISO_8859_1)
+    var ok = false
+    for (part in cookieHeader.split(';')) {
+      val eq = part.indexOf('=')
+      if (eq <= 0) continue
+      if (part.substring(0, eq).trim() != SESSION_COOKIE) continue
+      val presented = part.substring(eq + 1).trim().toByteArray(Charsets.ISO_8859_1)
+      // Constant-time comparison.
+      if (MessageDigest.isEqual(expected, presented)) ok = true
+    }
+    return ok
+  }
+
+  /** Only origin-form targets for the SPA shell, its static assets and the hub client API are proxied. */
+  private fun isAllowedPath(targetPath: String): Boolean {
+    // Must be an origin-form path: an absolute URI or "@host" would redirect the Bearer token elsewhere.
+    if (!targetPath.startsWith("/") || targetPath.startsWith("//")) return false
+    if (targetPath.any { it.code < 0x21 || it.code == 0x7f || it == '\\' }) return false
+    val pathOnly = targetPath.substringBefore('?').substringBefore('#')
+    if (pathOnly.contains("/../") || pathOnly.endsWith("/..")) return false
+    return pathOnly == "/" ||
+      pathOnly == "/index.html" ||
+      pathOnly == "/emulator.html" ||
+      pathOnly == "/favicon.ico" ||
+      pathOnly.startsWith("/assets/") ||
+      pathOnly.startsWith("/api/hub/")
   }
 
   private fun pipeUpstreamResponse(resp: Response, output: OutputStream, failoverNotice: String?) {
@@ -362,6 +433,7 @@ class LocalHubProxyServer(
   }
 
   companion object {
+    private const val SESSION_COOKIE = "mh_proxy"
     private val PEER_STREAM_RE = Regex("""^/api/hub/peer/stream/([^/?]+)/([^/?]+)(\?.*)?$""")
     private val PEER_SUB_RE = Regex("""^/api/hub/peer/sub/([^/?]+)/([^/?]+)/([^/?]+)""")
     private val PEER_THUMB_RE = Regex("""^/api/hub/peer/thumb/([^/?]+)/([^/?]+)""")

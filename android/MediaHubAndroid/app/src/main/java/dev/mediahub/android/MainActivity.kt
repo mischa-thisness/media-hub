@@ -7,10 +7,12 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -192,9 +195,23 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  /**
+   * Gives the WebView the per-launch secret that the loopback proxy requires on every request.
+   * The cookie lives in this app's private WebView cookie store, so other apps and browsers cannot present it.
+   */
+  private fun installProxySessionCookie() {
+    val cookies = CookieManager.getInstance()
+    cookies.setAcceptCookie(true)
+    cookies.setCookie(app.localProxy.baseUrl, app.localProxy.sessionCookie())
+  }
+
+  private fun isLoopbackHost(host: String): Boolean =
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+
   private fun reloadHubInWebView() {
     webViewRef?.post {
       val url = "${app.localProxy.baseUrl}/"
+      installProxySessionCookie()
       if (webViewRef?.url.isNullOrBlank() || webLoadError.value != null) {
         webViewRef?.loadUrl(url)
       } else {
@@ -338,14 +355,33 @@ class MainActivity : ComponentActivity() {
               val uri = request?.url ?: return false
               val host = uri.host?.lowercase().orEmpty()
               val scheme = uri.scheme?.lowercase().orEmpty()
-              if (host == "127.0.0.1" || host == "localhost") {
-                return false
+              if (isLoopbackHost(host)) {
+                // Stay in the WebView only for the proxy itself; never navigate to another local server.
+                return uri.port != app.localProxy.port
               }
               if (scheme == "http" || scheme == "https") {
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 return true
               }
               return true
+            }
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+              // Cookies are not port-scoped: block requests to any other loopback server so the proxy
+              // session cookie can never be sent to another app listening on this phone.
+              val uri = request?.url ?: return null
+              val host = uri.host?.lowercase().orEmpty()
+              if (isLoopbackHost(host) && uri.port != app.localProxy.port) {
+                return WebResourceResponse(
+                  "text/plain",
+                  "utf-8",
+                  403,
+                  "Forbidden",
+                  emptyMap(),
+                  ByteArrayInputStream(ByteArray(0)),
+                )
+              }
+              return null
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -383,6 +419,7 @@ class MainActivity : ComponentActivity() {
               hideCustomView()
             }
           }
+          installProxySessionCookie()
           loadUrl(proxyUrl)
         }
         val fs = FrameLayout(ctx).apply {

@@ -445,5 +445,13 @@ describe('MediaHub socket-based locality & dedicated peer listener (SEC-1)', () 
       headers: { ...hdr, ...bearer, Origin: 'https://evil.example' },
     });
     assert.equal(badOrigin.status, 403);
+
+    // The Android app's loopback proxy forwards its WebView's own Origin (SEC-4); the hub must accept it.
+    const proxyOrigin = await rawReq({
+      port: peerClientPort,
+      reqPath: '/api/hub/library?tab=video',
+      headers: { ...hdr, ...bearer, Origin: 'http://127.0.0.1:45678' },
+    });
+    assert.equal(proxyOrigin.status, 200);
   });
 });
