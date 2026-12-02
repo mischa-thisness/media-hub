@@ -148,8 +148,11 @@ export function createApp() {
     // Locality comes from the socket (loopback, no proxy forwarding headers), never from the Host header.
     const peerSurface = getPeerSurface(req);
     const local = isLocalRequest(req);
-    const agentRoute = isAgentRoutePath(req.path);
-    const peerRemoteRoute = isPeerRemoteRoutePath(req.path);
+    // Express routes case-insensitively, so route classes are decided on the lower-cased path
+    // (otherwise /API/V1/... or /API/HUB/PEER/REMOTE/... would be routed normally but classified as client API).
+    const routePath = req.path.toLowerCase();
+    const agentRoute = isAgentRoutePath(routePath);
+    const peerRemoteRoute = isPeerRemoteRoutePath(routePath);
     const clientRoute = !peerRemoteRoute && !agentRoute;
     // Per-device / per-peer token (or the reduced-scope legacy shared token); null when absent or unknown.
     // A PIN-paired Apple TV token is admitted below, on the client API only, as TV_DEVICE_IDENTITY.
@@ -187,15 +190,15 @@ export function createApp() {
         !hasForwardingHeaders(req.headers) &&
         isPrivateLanHostHeader(req.headers.host) &&
         !isLocalHostHeader(req.headers.host);
-      const tvPairClaimRoute = req.method === 'POST' && req.path === '/api/hub/tv/pair/claim' && fromPrivateLan;
+      const tvPairClaimRoute = req.method === 'POST' && routePath === '/api/hub/tv/pair/claim' && fromPrivateLan;
       const tvTopShelfRoute =
         req.method === 'GET' &&
-        req.path === '/api/hub/tv/topshelf' &&
+        routePath === '/api/hub/tv/topshelf' &&
         fromPrivateLan &&
         listPairedTvDevices().length > 0;
       // The unauthenticated health probe exists only for direct private-LAN callers (Apple TV discovery);
       // a tailnet Host header alone no longer grants it.
-      const lanHealthProbe = req.method === 'GET' && req.path === '/api/hub/health' && fromPrivateLan;
+      const lanHealthProbe = req.method === 'GET' && routePath === '/api/hub/health' && fromPrivateLan;
       if (!authedRemoteAgent && !tvPairClaimRoute && !tvTopShelfRoute && !lanHealthProbe) {
         // Peer API with a peer-scoped token, or the non-agent client API with a client-scoped token:
         // over tailnet-only .ts.net HTTPS (the Android app's device token, a paired Apple TV), or on the
@@ -302,7 +305,7 @@ export function createApp() {
   app.use((req, res, next) => {
     // The caller the access gate authenticated: a per-device / per-peer token, or a paired Apple TV token.
     const identity = ((req as any)[GATE_CALLER] as AccessIdentity | null | undefined) ?? resolveRequestIdentity(req);
-    const peerRemoteRoute = isPeerRemoteRoutePath(req.path);
+    const peerRemoteRoute = isPeerRemoteRoutePath(req.path.toLowerCase());
     if (!identity || (isLocalRequest(req) && !peerRemoteRoute)) return next();
 
     // A signed request must verify (fresh timestamp, unused nonce, HMAC over method + path + body).

@@ -430,6 +430,12 @@ describe('MediaHub socket-based locality & dedicated peer listener (SEC-1)', () 
       const res = await rawReq({ port: peerClientPort, reqPath, headers: { ...hdr, ...bearer } });
       assert.equal(res.status, 403, reqPath);
     }
+    // Express routes case-insensitively, so the gate must classify mixed-case spellings the same way.
+    for (const reqPath of ['/API/V1/status', '/Api/V1/Tool/mediahub_status', '/OpenAPI.json', '/MCP']) {
+      const res = await rawReq({ port: peerClientPort, reqPath, headers: { ...hdr, ...bearer } });
+      assert.equal(res.status, 403, reqPath);
+      assert.match(res.body, /not available on the MediaHub peer listener/, reqPath);
+    }
     const mcp = await rawReq({
       port: peerClientPort,
       method: 'POST',
