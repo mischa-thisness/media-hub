@@ -144,7 +144,7 @@ if [[ "$REGISTER_DAEMON" -eq 1 ]]; then
     echo "ERROR: launchctl bootstrap gui/$UID_NUM $PLIST failed. Check: launchctl print gui/$UID_NUM/$LABEL" >&2
     exit 1
   fi
-  echo "    $LABEL is running on http://127.0.0.1:3100 (logs: $LOG_DIR/daemon.log)"
+  echo "    $LABEL is loaded; the daemon serves http://127.0.0.1:3100 once it has started (logs: $LOG_DIR/daemon.log)"
 fi
 
 echo ""

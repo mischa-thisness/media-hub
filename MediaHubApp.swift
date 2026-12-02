@@ -129,7 +129,8 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             p.arguments = ["kickstart", "-k", "gui/\(getuid())/com.mediahub.daemon"]
             if (try? p.run()) != nil {
                 p.waitUntilExit()
-                if waitForDaemon(seconds: 6.0) { return }
+                // A non-zero exit means the agent is not loaded (e.g. booted out); go straight to the fallback.
+                if p.terminationStatus == 0, waitForDaemon(seconds: 6.0) { return }
             }
         }
 
