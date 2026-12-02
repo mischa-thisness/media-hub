@@ -7,6 +7,9 @@ import {
   buildArchivedSnapshotFromItem,
   buildCanonicalKey,
   countPendingPeerRemovalRequests,
+  ensureCanonicalKeys,
+  findLocalIdByCanonicalKey,
+  findPlayableLocalByCanonicalKey,
   getCanonicalKeyForLocalItem,
   getDb,
   getLocalTmdbMetaMap,
@@ -575,6 +578,7 @@ export async function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCach
       rawByRemoteId: rawMap,
     };
     peerCache.set(peer.name, entry);
+    markPeerCacheChanged();
     return entry;
   } catch (err: any) {
     const entry: PeerCacheEntry = {
@@ -594,6 +598,7 @@ export async function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCach
       rawByRemoteId: prev?.rawByRemoteId ?? new Map(),
     };
     peerCache.set(peer.name, entry);
+    markPeerCacheChanged();
     return entry;
   }
 }
@@ -627,36 +632,19 @@ function buildLocalSyncPayload() {
   const db = getDb();
   const playbackMap = new Map<string, SyncPlaybackRecord>();
 
-  // 1. Local media items with playback_state (excluding adult)
+  // 1. Local media items with playback_state (excluding adult), keyed by the stored canonical_key (PERF-17)
+  ensureCanonicalKeys();
   const localRows = db
     .prepare(
-      `SELECT m.id, m.category, m.parent_id, m.title, m.year, m.tmdb_id, m.season_num, m.episode_num,
-              p.position_sec, p.duration_sec, p.completed, p.play_count, p.last_played_at
+      `SELECT m.canonical_key, p.position_sec, p.duration_sec, p.completed, p.play_count, p.last_played_at
        FROM media_items m
        INNER JOIN playback_state p ON p.item_id = m.id
-       WHERE m.category != 'adult'`
+       WHERE m.category != 'adult' AND m.canonical_key IS NOT NULL`
     )
     .all() as any[];
 
-  const parentMap = new Map<string, { tmdb_id: number | null; title: string; year: string }>();
-  const showRows = db
-    .prepare(`SELECT id, tmdb_id, title, year FROM media_items WHERE category IN ('tv_show', 'music_album')`)
-    .all() as any[];
-  for (const s of showRows) parentMap.set(s.id, s);
-
   for (const r of localRows) {
-    const parent = r.parent_id ? parentMap.get(r.parent_id) : null;
-    const key = buildCanonicalKey({
-      category: r.category,
-      tmdbId: r.tmdb_id,
-      parentTmdbId: parent?.tmdb_id ?? null,
-      title: r.title,
-      parentTitle: parent?.title ?? '',
-      year: r.year,
-      parentYear: parent?.year ?? '',
-      seasonNum: r.season_num,
-      episodeNum: r.episode_num,
-    });
+    const key = String(r.canonical_key);
     const rec: SyncPlaybackRecord = {
       canonicalKey: key,
       positionSec: Number(r.position_sec ?? 0),
@@ -718,58 +706,13 @@ interface SyncSenderContext {
 
 const MAX_TOMBSTONES_PER_SYNC = 1000;
 
-/** canonicalKey -> local (non-adult) media item id. */
-type LocalCanonicalIndex = Map<string, string>;
+/** canonicalKey -> local (non-adult) media item id; an indexed lookup on media_items.canonical_key (PERF-17). */
+type LocalCanonicalLookup = (canonicalKey: string) => string | null;
 
-function buildLocalCanonicalIndex(): LocalCanonicalIndex {
-  const allLocal = getDb()
-    .prepare(
-      `SELECT id, category, parent_id, title, year, tmdb_id, season_num, episode_num
-       FROM media_items
-       WHERE category != 'adult'`
-    )
-    .all() as any[];
-  const parentById = new Map<string, any>();
-  for (const r of allLocal) {
-    if (r.category === 'tv_show' || r.category === 'music_album') parentById.set(r.id, r);
-  }
-  const index: LocalCanonicalIndex = new Map();
-  for (const r of allLocal) {
-    const parent = r.parent_id ? parentById.get(r.parent_id) : null;
-    const key = buildCanonicalKey({
-      category: r.category,
-      tmdbId: r.tmdb_id,
-      parentTmdbId: parent?.tmdb_id ?? null,
-      title: r.title,
-      parentTitle: parent?.title ?? '',
-      year: r.year,
-      parentYear: parent?.year ?? '',
-      seasonNum: r.season_num,
-      episodeNum: r.episode_num,
-    });
-    index.set(key, String(r.id));
-  }
-  return index;
-}
-
-// The lightweight /remote/playback endpoint reuses one index for a while instead of scanning media_items on
-// every push; a key it does not know triggers a rebuild (rate-limited) so freshly scanned items still match.
-const CANONICAL_INDEX_TTL_MS = 5 * 60_000;
-const CANONICAL_INDEX_MISS_REBUILD_MS = 30_000;
-let cachedCanonicalIndex: { index: LocalCanonicalIndex; builtAt: number } | null = null;
-
-function getCachedLocalCanonicalIndex(keys: string[]): LocalCanonicalIndex {
-  const now = Date.now();
-  const age = cachedCanonicalIndex ? now - cachedCanonicalIndex.builtAt : Infinity;
-  const missing = cachedCanonicalIndex ? keys.some((k) => !cachedCanonicalIndex!.index.has(k)) : true;
-  if (age > CANONICAL_INDEX_TTL_MS || (missing && age > CANONICAL_INDEX_MISS_REBUILD_MS)) {
-    cachedCanonicalIndex = { index: buildLocalCanonicalIndex(), builtAt: now };
-  }
-  return cachedCanonicalIndex!.index;
-}
+const lookupLocalByCanonicalKey: LocalCanonicalLookup = (key) => findLocalIdByCanonicalKey(key);
 
 /** Last-Write-Wins merge of incoming playback records into peer_progress and matching local items. */
-function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonical: LocalCanonicalIndex): number {
+function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonical: LocalCanonicalLookup): number {
   const db = getDb();
   let merged = 0;
   for (const rec of Array.isArray(records) ? (records as any[]) : []) {
@@ -804,7 +747,7 @@ function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonic
       merged++;
     }
 
-    const localId = localByCanonical.get(key);
+    const localId = localByCanonical(key);
     if (!localId) continue;
     const cur = db.prepare(`SELECT last_played_at FROM playback_state WHERE item_id = ?`).get(localId) as
       | { last_played_at?: number }
@@ -850,8 +793,7 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
   let archivedMerged = 0;
 
   // 1. Merge playback records (Last-Write-Wins on lastPlayedAt)
-  const localByCanonical = buildLocalCanonicalIndex();
-  playbackMerged = mergePlaybackRecords(payload?.playback, fromNode, localByCanonical);
+  playbackMerged = mergePlaybackRecords(payload?.playback, fromNode, lookupLocalByCanonicalKey);
 
   // 2. Merge watchlist (additive by key)
   for (const w of Array.isArray(payload?.watchlist) ? payload.watchlist : []) {
@@ -1360,18 +1302,7 @@ const LEGACY_PLAYBACK_RECHECK_MS = 6 * 60 * 60_000;
 export function pushLocalProgressToPeers(item: any, opts: { immediate?: boolean } = {}): void {
   const peers = getVault().peers;
   if (peers.length === 0 || !item || item.category === 'adult') return;
-  const parent = item.parentId ? getMediaById(item.parentId) : null;
-  const canonicalKey = buildCanonicalKey({
-    category: item.category,
-    tmdbId: item.tmdbId,
-    parentTmdbId: parent?.tmdbId ?? null,
-    title: item.title,
-    parentTitle: parent?.title ?? '',
-    year: item.year,
-    parentYear: parent?.year ?? '',
-    seasonNum: item.seasonNum,
-    episodeNum: item.episodeNum,
-  });
+  const canonicalKey = getCanonicalKeyForLocalItem(item);
   const record: SyncPlaybackRecord = {
     canonicalKey,
     positionSec: item.positionSec,
@@ -1457,13 +1388,62 @@ export function getAllCachedPeerItems(): any[] {
   return out;
 }
 
+// PERF-17: lookups into the cached peer items (by canonical key, id, parent and show identity) are built once
+// per change of peerCache instead of scanning every cached item per show / per request.
+interface PeerItemIndex {
+  byKey: Map<string, any[]>;
+  byId: Map<string, any>;
+  childrenByParent: Map<string, any[]>;
+  showsByTmdb: Map<number, any[]>;
+  showsByTitle: Map<string, any[]>;
+}
+let peerCacheVersion = 0;
+let peerItemIndex: { version: number; index: PeerItemIndex } | null = null;
+
+/** Call after replacing a peerCache entry or changing which items it holds. */
+function markPeerCacheChanged(): void {
+  peerCacheVersion++;
+}
+
+function pushToMapList<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+function getPeerItemIndex(): PeerItemIndex {
+  if (peerItemIndex && peerItemIndex.version === peerCacheVersion) return peerItemIndex.index;
+  const index: PeerItemIndex = {
+    byKey: new Map(),
+    byId: new Map(),
+    childrenByParent: new Map(),
+    showsByTmdb: new Map(),
+    showsByTitle: new Map(),
+  };
+  for (const entry of peerCache.values()) {
+    if (!entry.online && entry.items.length === 0) continue;
+    for (const it of entry.items) {
+      pushToMapList(index.byKey, buildCanonicalKey(it), it);
+      if (!index.byId.has(it.id)) index.byId.set(it.id, it);
+      if (it.parentId) pushToMapList(index.childrenByParent, String(it.parentId), it);
+      if (it.category === 'tv_show') {
+        if (it.tmdbId) pushToMapList(index.showsByTmdb, Number(it.tmdbId), it);
+        const norm = normalizeTitleKey(it.title);
+        if (norm) pushToMapList(index.showsByTitle, norm, it);
+      }
+    }
+  }
+  peerItemIndex = { version: peerCacheVersion, index };
+  return index;
+}
+
 function getLocalLabel(): string {
   return getVault().nodeLabel || getVault().nodeName || 'This Device';
 }
 
-function buildRemoteShowWatchStats(allPeerItems: any[], showItem: any) {
-  const eps = allPeerItems
-    .filter((x) => x.category === 'tv_episode' && x.parentId === showItem.id)
+function buildRemoteShowWatchStats(index: PeerItemIndex, showItem: any) {
+  const eps = (index.childrenByParent.get(String(showItem.id)) ?? [])
+    .filter((x) => x.category === 'tv_episode')
     .sort((a, b) => (a.seasonNum ?? 0) - (b.seasonNum ?? 0) || (a.episodeNum ?? 0) - (b.episodeNum ?? 0));
   const playableEps = eps.filter((e) => !e.filesRemoved);
   const watched = eps.filter((e) => e.completed).length;
@@ -1515,6 +1495,7 @@ export function mergeFederatedLibraryByCategories(localItems: any[], categories:
   const peerMatches = allPeerItems.filter((it) => catSet.has(it.category));
 
   const byCanonical = new Map<string, any>();
+  const positionByKey = new Map<string, number>();
   const result: any[] = [];
 
   for (const loc of localItems) {
@@ -1533,6 +1514,7 @@ export function mergeFederatedLibraryByCategories(localItems: any[], categories:
     };
     const key = buildCanonicalKey(loc);
     byCanonical.set(key, annotated);
+    positionByKey.set(key, result.length);
     result.push(annotated);
   }
 
@@ -1557,8 +1539,8 @@ export function mergeFederatedLibraryByCategories(localItems: any[], categories:
           progressPct: existing.completed || remote.completed ? 100 : remote.progressPct,
           playCount: existing.playCount,
         };
-        const idx = result.indexOf(existing);
-        if (idx >= 0) result[idx] = promoted;
+        const idx = positionByKey.get(key);
+        if (idx !== undefined) result[idx] = promoted;
         byCanonical.set(key, promoted);
         continue;
       }
@@ -1624,6 +1606,7 @@ export function mergeFederatedLibraryByCategories(localItems: any[], categories:
         copy.isRemote = !copy.filesRemoved;
       }
       byCanonical.set(key, copy);
+      positionByKey.set(key, result.length);
       result.push(copy);
     }
   }
@@ -1691,7 +1674,8 @@ export function getFederatedShowEpisodes(showId: string, tmdbId?: number | null,
     });
   }
 
-  const allPeerItems = getAllCachedPeerItems();
+  getAllCachedPeerItems(); // kicks the background catalog refresh like every federated read
+  const peerIndex = getPeerItemIndex();
   const normShow = normalizeTitleKey(showTitle || '');
 
   // Find matching remote show(s)
@@ -1699,14 +1683,19 @@ export function getFederatedShowEpisodes(showId: string, tmdbId?: number | null,
   if (parsed) {
     matchingPeerShowIds.add(showId);
   }
-  for (const it of allPeerItems) {
-    if (it.category !== 'tv_show') continue;
-    if (tmdbId && it.tmdbId === tmdbId) matchingPeerShowIds.add(it.id);
-    else if (normShow && normalizeTitleKey(it.title) === normShow) matchingPeerShowIds.add(it.id);
+  if (tmdbId) {
+    for (const it of peerIndex.showsByTmdb.get(Number(tmdbId)) ?? []) matchingPeerShowIds.add(it.id);
+  }
+  if (normShow) {
+    for (const it of peerIndex.showsByTitle.get(normShow) ?? []) matchingPeerShowIds.add(it.id);
   }
 
-  for (const ep of allPeerItems) {
-    if (ep.category !== 'tv_episode' || !ep.parentId || !matchingPeerShowIds.has(ep.parentId)) continue;
+  const peerEpisodes: any[] = [];
+  for (const sid of matchingPeerShowIds) {
+    for (const ep of peerIndex.childrenByParent.get(sid) ?? []) peerEpisodes.push(ep);
+  }
+  for (const ep of peerEpisodes) {
+    if (ep.category !== 'tv_episode') continue;
     const seKey =
       ep.seasonNum != null && ep.episodeNum != null
         ? `s${ep.seasonNum}e${ep.episodeNum}`
@@ -1750,7 +1739,8 @@ export function getFederatedItemAndChildren(id: string): { item: any; children: 
   const parsed = parsePeerItemId(id);
   const localLabel = getLocalLabel();
   const localNode = getVault().nodeName;
-  const allPeerItems = getAllCachedPeerItems();
+  getAllCachedPeerItems(); // kicks the background catalog refresh like every federated read
+  const peerIndex = getPeerItemIndex();
 
   if (!parsed) {
     const loc = getMediaById(id);
@@ -1771,27 +1761,25 @@ export function getFederatedItemAndChildren(id: string): { item: any; children: 
     // Merge matching peer copies so UI shows full cross-mesh availability & size breakdown
     const locKey = getCanonicalKeyForLocalItem(loc);
     if (String(loc.category) !== 'adult') {
-      for (const p of allPeerItems) {
+      for (const p of peerIndex.byKey.get(locKey) ?? []) {
         if (p.category !== loc.category || p.filesRemoved) continue;
-        if (buildCanonicalKey(p) === locKey) {
-          if (!annotated.availableOn.includes(p.sourceLabel)) annotated.availableOn.push(p.sourceLabel);
-          if (Array.isArray(p.availableOnNodes)) {
-            for (const rn of p.availableOnNodes) {
-              if (!annotated.availableOnNodes.some((x: any) => x.nodeName === rn.nodeName)) {
-                annotated.availableOnNodes.push(rn);
-              }
+        if (!annotated.availableOn.includes(p.sourceLabel)) annotated.availableOn.push(p.sourceLabel);
+        if (Array.isArray(p.availableOnNodes)) {
+          for (const rn of p.availableOnNodes) {
+            if (!annotated.availableOnNodes.some((x: any) => x.nodeName === rn.nodeName)) {
+              annotated.availableOnNodes.push(rn);
             }
           }
-          if (annotated.filesRemoved && loc.category !== 'tv_show') {
-            annotated.filesRemoved = false;
-            annotated.isRemote = true;
-            annotated.filePath = p.filePath;
-            annotated.streamUrl = p.streamUrl;
-            annotated.subtitleUrls = p.subtitleUrls;
-            annotated.sourceNode = p.sourceNode;
-            annotated.sourceLabel = p.sourceLabel;
-            annotated.sizeBytes = p.sizeBytes;
-          }
+        }
+        if (annotated.filesRemoved && loc.category !== 'tv_show') {
+          annotated.filesRemoved = false;
+          annotated.isRemote = true;
+          annotated.filePath = p.filePath;
+          annotated.streamUrl = p.streamUrl;
+          annotated.subtitleUrls = p.subtitleUrls;
+          annotated.sourceNode = p.sourceNode;
+          annotated.sourceLabel = p.sourceLabel;
+          annotated.sizeBytes = p.sizeBytes;
         }
       }
     }
@@ -1812,7 +1800,7 @@ export function getFederatedItemAndChildren(id: string): { item: any; children: 
     return { item: annotated, children };
   }
 
-  const rawItem = allPeerItems.find((x) => x.id === id);
+  const rawItem = peerIndex.byId.get(id);
   if (!rawItem) return null;
   const item = {
     ...rawItem,
@@ -1820,22 +1808,18 @@ export function getFederatedItemAndChildren(id: string): { item: any; children: 
     availableOnNodes: [...(rawItem.availableOnNodes || [])],
   };
 
-  // Also check if we have a matching local copy of this peer item
-  const itemKey = buildCanonicalKey(item);
-  for (const loc of listMediaByCategories([item.category as any], 400).filter((x): x is NonNullable<typeof x> => Boolean(x))) {
-    if (loc.filesRemoved) continue;
-    if (getCanonicalKeyForLocalItem(loc) === itemKey) {
-      if (!item.availableOn.includes(localLabel)) item.availableOn.unshift(localLabel);
-      if (!item.availableOnNodes.some((x: any) => x.nodeName === localNode)) {
-        item.availableOnNodes.unshift({
-          nodeName: localNode,
-          label: localLabel,
-          isLocal: true,
-          sizeBytes: Number(loc.sizeBytes ?? 0),
-          itemId: loc.id,
-        });
-      }
-      break;
+  // Also check if we have a matching (playable) local copy of this peer item: an indexed canonical_key lookup
+  const loc = item.category === 'adult' ? null : findPlayableLocalByCanonicalKey(buildCanonicalKey(item), String(item.category));
+  if (loc) {
+    if (!item.availableOn.includes(localLabel)) item.availableOn.unshift(localLabel);
+    if (!item.availableOnNodes.some((x: any) => x.nodeName === localNode)) {
+      item.availableOnNodes.unshift({
+        nodeName: localNode,
+        label: localLabel,
+        isLocal: true,
+        sizeBytes: Number(loc.sizeBytes ?? 0),
+        itemId: loc.id,
+      });
     }
   }
 
@@ -1843,7 +1827,7 @@ export function getFederatedItemAndChildren(id: string): { item: any; children: 
     item.category === 'tv_show'
       ? getFederatedShowEpisodes(item.id, item.tmdbId, item.title)
       : item.category === 'music_album'
-      ? allPeerItems.filter((x) => x.parentId === item.id)
+      ? [...(peerIndex.childrenByParent.get(String(item.id)) ?? [])]
       : [];
   if (item.category === 'tv_show') {
     const nodeInfo = summarizeNodesForEpisodes(children);
@@ -1890,7 +1874,7 @@ export function getFederatedTmdbMap(localMap: Record<string, string>): {
     let itRemoved = Boolean(it.filesRemoved);
     let itCompleted = Boolean(it.completed);
     if (it.category === 'tv_show') {
-      const st = buildRemoteShowWatchStats(allPeer, it);
+      const st = buildRemoteShowWatchStats(getPeerItemIndex(), it);
       if (st.totalEpisodes > 0) {
         itRemoved = st.onDiskEpisodes === 0;
         itCompleted = st.watchedEpisodes >= st.totalEpisodes;
@@ -2039,8 +2023,9 @@ export function mergeFederatedUpNext(localUpNext: any[], limit = 14): any[] {
   }
 
   // Also include next unwatched playable episode on peer shows where >= 1 episode is watched
+  const peerIndex = getPeerItemIndex();
   for (const show of allPeer.filter((x) => x.category === 'tv_show')) {
-    const st = buildRemoteShowWatchStats(allPeer, show);
+    const st = buildRemoteShowWatchStats(peerIndex, show);
     if (st.watchedEpisodes === 0 || !st.nextEpisode || st.nextEpisode.filesRemoved) continue;
     const k = buildCanonicalKey(st.nextEpisode);
     if (seenKeys.has(k)) continue;
@@ -2651,6 +2636,7 @@ export async function removeFilesAcrossMesh(opts: {
       entry.items = entry.items.filter((it) => !affectedKeys.has(buildCanonicalKey(it)));
     }
   }
+  markPeerCacheChanged();
   refreshAllPeersCatalog().catch(() => {});
 
   const totalFreedBytes =
@@ -3091,8 +3077,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
       ensurePeerTables();
       const playback = Array.isArray(req.body?.playback) ? req.body.playback.slice(0, 200) : [];
       const fromNode = String(req.body?.nodeName || 'peer');
-      const keys = playback.map((r: any) => String(r?.canonicalKey || '').trim()).filter(Boolean);
-      const merged = keys.length ? mergePlaybackRecords(playback, fromNode, getCachedLocalCanonicalIndex(keys)) : 0;
+      const merged = playback.length ? mergePlaybackRecords(playback, fromNode, lookupLocalByCanonicalKey) : 0;
       if (merged > 0) emitHubEvent('playback', { action: 'peer_sync', fromNode, merged });
       res.json({ ok: true, merged });
     } catch (err: any) {
@@ -3319,6 +3304,7 @@ export function startPeerMeshSyncLoop(): void {
 
 export function resetPeerMeshStateForTests(): void {
   peerCache.clear();
+  markPeerCacheChanged();
   pullJobs.clear();
   peerTableReady = false;
   lastRefreshKick = 0;

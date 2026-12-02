@@ -4,6 +4,7 @@ import {
   archiveMediaItem,
   buildArchivedSnapshotFromItem,
   buildCanonicalKey,
+  ensureCanonicalKeys,
   getCanonicalKeyForLocalItem,
   getDb,
   getMediaById,
@@ -184,30 +185,8 @@ export function findLocalItemsMatchingRequest(req: LocalRemovalRequest): any[] {
     return it ? [it] : [];
   }
 
-  const db = getDb();
   const targetKey = (req.canonicalKey || '').trim();
   const cat = (req.category || '').trim();
-  const rows = (
-    cat
-      ? db
-          .prepare(
-            `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
-             FROM media_items m
-             LEFT JOIN playback_state p ON p.item_id = m.id
-             WHERE m.category = ?`
-          )
-          .all(cat)
-      : db
-          .prepare(
-            `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
-             FROM media_items m
-             LEFT JOIN playback_state p ON p.item_id = m.id`
-          )
-          .all()
-  ) as any[];
-
-  const hydrated = rows.map(hydrateItem).filter((x): x is NonNullable<typeof x> => Boolean(x));
-  const matches: any[] = [];
 
   // Precompute fallback key if caller sent fields without canonicalKey
   const computedKey =
@@ -224,14 +203,31 @@ export function findLocalItemsMatchingRequest(req: LocalRemovalRequest): any[] {
           episodeNum: req.episodeNum,
         })
       : '');
+  const tmdbId = req.tmdbId ? Number(req.tmdbId) : null;
+  if (!computedKey && !tmdbId) return [];
 
-  for (const item of hydrated) {
-    const k = getCanonicalKeyForLocalItem(item);
-    if (computedKey && k === computedKey) {
+  // PERF-17: only the rows that can match (stored canonical_key or tmdb_id, both indexed) are read and hydrated,
+  // instead of the whole category with a parent lookup per row.
+  ensureCanonicalKeys();
+  const rows = getDb()
+    .prepare(
+      `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
+       FROM media_items m
+       LEFT JOIN playback_state p ON p.item_id = m.id
+       WHERE (m.canonical_key = ? OR m.tmdb_id = ?)${cat ? ' AND m.category = ?' : ''}
+       ORDER BY m.rowid ASC`
+    )
+    .all(...(cat ? [computedKey, tmdbId, cat] : [computedKey, tmdbId])) as any[];
+
+  const matches: any[] = [];
+  for (const r of rows) {
+    const item = hydrateItem(r);
+    if (!item) continue;
+    if (computedKey && String(r.canonical_key ?? '') === computedKey) {
       matches.push(item);
       continue;
     }
-    if (req.tmdbId && item.tmdbId === req.tmdbId && (!cat || item.category === cat)) {
+    if (tmdbId && item.tmdbId === req.tmdbId && (!cat || item.category === cat)) {
       if (item.category === 'tv_episode') {
         if (item.seasonNum === req.seasonNum && item.episodeNum === req.episodeNum) {
           matches.push(item);

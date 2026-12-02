@@ -369,6 +369,57 @@ db.exec(`
   if (!cols.some((c) => c.name === 'enrich_attempted_at')) {
     db.exec(`ALTER TABLE media_items ADD COLUMN enrich_attempted_at INTEGER DEFAULT 0`);
   }
+  // PERF-17: the peer-mesh identity of a row (see buildCanonicalKey), stored and indexed so matching a key is a
+  // lookup instead of hydrating a whole category and recomputing keys in JS. NULL means "not computed yet":
+  // ensureCanonicalKeys() fills those in, and the triggers below reset a row (and its children, whose key
+  // depends on the parent's tmdb id / title / year) whenever an input of the key changes.
+  if (!cols.some((c) => c.name === 'canonical_key')) {
+    db.exec(`ALTER TABLE media_items ADD COLUMN canonical_key TEXT`);
+  }
+}
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_media_canonical ON media_items(canonical_key);
+
+  CREATE TRIGGER IF NOT EXISTS trg_media_ckey_ai AFTER INSERT ON media_items BEGIN
+    UPDATE media_items SET canonical_key = NULL WHERE parent_id = NEW.id AND canonical_key IS NOT NULL;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_media_ckey_ad AFTER DELETE ON media_items BEGIN
+    UPDATE media_items SET canonical_key = NULL WHERE parent_id = OLD.id AND canonical_key IS NOT NULL;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_media_ckey_au AFTER UPDATE ON media_items
+  WHEN OLD.id IS NOT NEW.id OR OLD.category IS NOT NEW.category OR OLD.parent_id IS NOT NEW.parent_id
+    OR OLD.title IS NOT NEW.title OR OLD.subtitle IS NOT NEW.subtitle OR OLD.year IS NOT NEW.year
+    OR OLD.tmdb_id IS NOT NEW.tmdb_id OR OLD.season_num IS NOT NEW.season_num OR OLD.episode_num IS NOT NEW.episode_num
+  BEGIN
+    UPDATE media_items SET canonical_key = NULL WHERE id = NEW.id OR parent_id = NEW.id OR parent_id = OLD.id;
+  END;
+`);
+
+/**
+ * Runs fn inside one SQLite transaction (one fsync instead of one per statement). When a transaction is
+ * already open, fn simply joins it.
+ */
+export function withTransaction<T>(fn: () => T): T {
+  let began = false;
+  try {
+    db.exec('BEGIN');
+    began = true;
+  } catch {
+    // already inside a transaction
+  }
+  try {
+    const out = fn();
+    if (began) db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    if (began) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+    }
+    throw err;
+  }
 }
 
 // SEC-6: earlier builds stored Prowlarr's proxied links with `?apikey=<key>` and synced them to peers.
@@ -430,6 +481,75 @@ export function buildCanonicalKey(item: {
     return `title:tv:${showKey}:s${s}e${e}`;
   }
   return `title:${item.category}:${normalizeTitleKey(item.title)}:${item.year || ''}`;
+}
+
+const pendingCanonicalKeysStmt = db.prepare(
+  `SELECT m.id, m.category, m.title, m.subtitle, m.year, m.tmdb_id, m.season_num, m.episode_num,
+          par.id AS par_id, par.tmdb_id AS par_tmdb_id, par.title AS par_title, par.year AS par_year
+   FROM media_items m
+   LEFT JOIN media_items par ON par.id = m.parent_id
+   WHERE m.canonical_key IS NULL`
+);
+const setCanonicalKeyStmt = db.prepare(`UPDATE media_items SET canonical_key = ? WHERE id = ?`);
+
+/**
+ * Computes the stored canonical_key for every row that does not have one yet (new rows, rows whose key inputs
+ * changed, and every row once after the column was added). Same rules as getCanonicalKeyForLocalItem. When
+ * nothing is pending this is a single indexed query that returns no rows, so lookups call it first.
+ */
+export function ensureCanonicalKeys(): number {
+  const rows = pendingCanonicalKeysStmt.all() as any[];
+  if (rows.length === 0) return 0;
+  withTransaction(() => {
+    for (const r of rows) {
+      const hasParent = r.par_id != null;
+      const key = buildCanonicalKey({
+        category: String(r.category),
+        tmdbId: r.tmdb_id ?? null,
+        parentTmdbId: hasParent ? r.par_tmdb_id ?? null : null,
+        title: String(r.title ?? ''),
+        parentTitle: hasParent ? String(r.par_title ?? '') : String(r.subtitle ?? ''),
+        year: String(r.year ?? ''),
+        parentYear: hasParent ? String(r.par_year ?? '') : '',
+        seasonNum: r.season_num ?? null,
+        episodeNum: r.episode_num ?? null,
+      });
+      setCanonicalKeyStmt.run(key, r.id);
+    }
+  });
+  return rows.length;
+}
+
+const localIdByCanonicalKeyStmt = db.prepare(
+  `SELECT id FROM media_items
+   WHERE canonical_key = ? AND category != 'adult'
+   ORDER BY CASE WHEN COALESCE(archived_at, 0) > 0 OR file_path LIKE 'archived://%' THEN 1 ELSE 0 END ASC, added_at DESC
+   LIMIT 1`
+);
+
+/** The (non-adult) local item with this canonical key, preferring a playable row over an archived stub. */
+export function findLocalIdByCanonicalKey(canonicalKey: string): string | null {
+  if (!canonicalKey) return null;
+  ensureCanonicalKeys();
+  const row = localIdByCanonicalKeyStmt.get(canonicalKey) as { id: string } | undefined;
+  return row ? String(row.id) : null;
+}
+
+const playableLocalByCanonicalKeyStmt = db.prepare(
+  `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
+   FROM media_items m
+   LEFT JOIN playback_state p ON p.item_id = m.id
+   WHERE m.canonical_key = ? AND m.category = ?
+     AND COALESCE(m.archived_at, 0) = 0 AND m.file_path NOT LIKE 'archived://%'
+   ORDER BY m.added_at DESC
+   LIMIT 1`
+);
+
+/** A playable (files on disk) local item of this category and canonical key, hydrated, or null. */
+export function findPlayableLocalByCanonicalKey(canonicalKey: string, category: string) {
+  if (!canonicalKey || !category) return null;
+  ensureCanonicalKeys();
+  return hydrateItem(playableLocalByCanonicalKeyStmt.get(canonicalKey, category));
 }
 
 export function getDb(): DatabaseSync {
@@ -1558,6 +1678,13 @@ export function archiveMediaItem(
   return { item: getMediaById(itemId), canonicalKey };
 }
 
+const upsertArchivedMatchStmt = db.prepare(
+  `SELECT id, category, file_path, archived_at FROM media_items
+   WHERE canonical_key = ? AND category = ?
+   ORDER BY CASE WHEN COALESCE(archived_at, 0) > 0 OR file_path LIKE 'archived://%' THEN 1 ELSE 0 END ASC, rowid ASC
+   LIMIT 1`
+);
+
 /**
  * Ensures an archived watched library record exists locally from a metadata snapshot
  * (e.g. after deleting a remote peer's files or receiving CRDT archive sync).
@@ -1568,57 +1695,23 @@ export function upsertArchivedMediaItem(snapshot: ArchivedItemSnapshot, source =
   const now = snapshot.archivedAt || Date.now();
 
   // Check if an active playable local row already matches this item; if so, only sync watched state, do NOT archive it!
-  const allOfCat = db
-    .prepare(`SELECT id, category, parent_id, title, year, tmdb_id, season_num, episode_num, file_path, archived_at FROM media_items WHERE category = ?`)
-    .all(snapshot.category) as any[];
-  const parentLookup = new Map<string, any>();
-  if (snapshot.category === 'tv_episode' || snapshot.category === 'music_track') {
-    for (const p of db.prepare(`SELECT id, tmdb_id, title, year FROM media_items WHERE category IN ('tv_show', 'music_album')`).all() as any[]) {
-      parentLookup.set(p.id, p);
+  // (PERF-17: an indexed lookup on the stored canonical_key; a playable row wins over an archived stub.)
+  ensureCanonicalKeys();
+  const match = upsertArchivedMatchStmt.get(snapshot.canonicalKey, snapshot.category) as { id: string } | undefined;
+  if (match) {
+    // A playable local file only gets the watched flag merged (never archived); an existing archived stub
+    // gets the same watched-state merge.
+    if (snapshot.completed) {
+      db.prepare(
+        `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
+         VALUES (?, ?, ?, 1, ?, ?)
+         ON CONFLICT(item_id) DO UPDATE SET
+           completed = 1,
+           play_count = MAX(playback_state.play_count, excluded.play_count),
+           last_played_at = MAX(playback_state.last_played_at, excluded.last_played_at)`
+      ).run(match.id, snapshot.durationSec || 0, snapshot.durationSec || 0, Math.max(1, snapshot.playCount || 1), snapshot.lastPlayedAt || now);
     }
-  }
-  for (const r of allOfCat) {
-    const parent = r.parent_id ? parentLookup.get(r.parent_id) : null;
-    const k = buildCanonicalKey({
-      category: r.category,
-      tmdbId: r.tmdb_id,
-      parentTmdbId: parent?.tmdb_id ?? null,
-      title: r.title,
-      parentTitle: parent?.title ?? '',
-      year: r.year,
-      parentYear: parent?.year ?? '',
-      seasonNum: r.season_num,
-      episodeNum: r.episode_num,
-    });
-    if (k === snapshot.canonicalKey) {
-      const isArchived = Number(r.archived_at ?? 0) > 0 || String(r.file_path || '').startsWith('archived://');
-      if (!isArchived && r.category !== 'tv_show' && r.category !== 'music_album') {
-        // Playable local file exists — just merge watched flag if newer
-        if (snapshot.completed) {
-          db.prepare(
-            `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
-             VALUES (?, ?, ?, 1, ?, ?)
-             ON CONFLICT(item_id) DO UPDATE SET
-               completed = 1,
-               play_count = MAX(playback_state.play_count, excluded.play_count),
-               last_played_at = MAX(playback_state.last_played_at, excluded.last_played_at)`
-          ).run(r.id, snapshot.durationSec || 0, snapshot.durationSec || 0, Math.max(1, snapshot.playCount || 1), snapshot.lastPlayedAt || now);
-        }
-        return getMediaById(r.id);
-      }
-      // Update existing archived stub metadata/watched state
-      if (snapshot.completed) {
-        db.prepare(
-          `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
-           VALUES (?, ?, ?, 1, ?, ?)
-           ON CONFLICT(item_id) DO UPDATE SET
-             completed = 1,
-             play_count = MAX(playback_state.play_count, excluded.play_count),
-             last_played_at = MAX(playback_state.last_played_at, excluded.last_played_at)`
-        ).run(r.id, snapshot.durationSec || 0, snapshot.durationSec || 0, Math.max(1, snapshot.playCount || 1), snapshot.lastPlayedAt || now);
-      }
-      return getMediaById(r.id);
-    }
+    return getMediaById(match.id);
   }
 
   let parentId: string | null = null;
