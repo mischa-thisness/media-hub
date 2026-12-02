@@ -25,6 +25,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# $ErrorActionPreference does not react to a native command's exit code
+# (and $PSNativeCommandUseErrorActionPreference needs pwsh 7.4+), so every
+# npm/node/dotnet call goes through this helper. Without it a failed tsc or
+# vite build would continue and install stale server/web output.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$Description,
+        [Parameter(Mandatory = $true)][scriptblock]$Command
+    )
+    $global:LASTEXITCODE = 0
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "$Description failed with exit code $LASTEXITCODE" }
+}
+
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($Arch)) {
     $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
@@ -53,8 +67,8 @@ Write-Host "    .NET SDK: $dotnetVer"
 Write-Host "==> Building MediaHub server..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "server")
 try {
-    npm install --no-audit --no-fund
-    npm run build
+    Invoke-Native "server npm install" { npm install --no-audit --no-fund }
+    Invoke-Native "server build (npm run build)" { npm run build }
 } finally {
     Pop-Location
 }
@@ -62,15 +76,15 @@ try {
 Write-Host "==> Building MediaHub web UI..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "web")
 try {
-    npm install --no-audit --no-fund
-    npm run build
+    Invoke-Native "web UI npm install" { npm install --no-audit --no-fund }
+    Invoke-Native "web UI build (npm run build)" { npm run build }
 } finally {
     Pop-Location
 }
 
 Write-Host "==> Generating native multi-resolution Windows icon (MediaHub.ico)..." -ForegroundColor Cyan
 $IconPath = Join-Path $Root "windows\MediaHubApp\MediaHub.ico"
-node (Join-Path $Root "scripts\make-icon.mjs") $IconPath
+Invoke-Native "icon generation (make-icon.mjs)" { node (Join-Path $Root "scripts\make-icon.mjs") $IconPath }
 
 Write-Host "==> Stopping any running MediaHub daemon & UI instances..." -ForegroundColor Cyan
 if (-not $SkipInstall) {
@@ -102,8 +116,7 @@ if ($SelfContained) {
 } else {
     $pubArgs += @("--no-self-contained")
 }
-& dotnet @pubArgs
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+Invoke-Native "dotnet publish" { & dotnet @pubArgs }
 
 Write-Host "==> Staging server & web assets alongside MediaHub.exe..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -124,9 +137,18 @@ Copy-Item -Path (Join-Path $Root "web\dist\*") -Destination $DestWebDist -Recurs
 Write-Host "==> Installing production server dependencies in $DestServer..." -ForegroundColor Cyan
 Push-Location $DestServer
 try {
-    npm ci --omit=dev --no-audit --no-fund 2>$null
+    # Try the lockfile-exact install first and fall back to npm install.
+    # The local "Continue" keeps Windows PowerShell 5.1 from turning npm's
+    # stderr (redirected to $null) into a terminating error, which would
+    # otherwise skip the fallback.
+    $global:LASTEXITCODE = 0
+    & {
+        $ErrorActionPreference = "Continue"
+        npm ci --omit=dev --no-audit --no-fund 2>$null
+    }
     if ($LASTEXITCODE -ne 0) {
-        npm install --omit=dev --no-audit --no-fund
+        Write-Host "    npm ci failed (exit $LASTEXITCODE); falling back to npm install..." -ForegroundColor Yellow
+        Invoke-Native "production npm install" { npm install --omit=dev --no-audit --no-fund }
     }
 } finally {
     Pop-Location
