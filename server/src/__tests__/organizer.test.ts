@@ -53,12 +53,20 @@ describe('Media organizer', () => {
   let mockServer: http.Server;
   let mode: TransmissionMode = 'ok';
   let mockTorrents: any[] = [];
+  let requiredAuth = '';
+  let seenAuth: string[] = [];
 
   before(async () => {
     mockServer = http.createServer((req, res) => {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
+        seenAuth.push(String(req.headers.authorization || ''));
+        if (requiredAuth && req.headers.authorization !== requiredAuth) {
+          res.writeHead(401, { 'Content-Type': 'text/plain' });
+          res.end('Unauthorized');
+          return;
+        }
         if (mode === 'http500') {
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end('boom');
@@ -89,6 +97,10 @@ describe('Media organizer', () => {
   beforeEach(() => {
     mode = 'ok';
     mockTorrents = [];
+    requiredAuth = '';
+    seenAuth = [];
+    delete process.env.TRANSMISSION_RPC_USERNAME;
+    delete process.env.TRANSMISSION_RPC_PASSWORD;
     resetTree();
   });
 
@@ -180,6 +192,22 @@ describe('Media organizer', () => {
       assert.equal(state.downloading.has(path.resolve(TOR_DIR, 'Single.File.mkv')), true);
       assert.equal(state.roots.has(path.resolve(MOVIES_DIR, 'Paused.Movie.2020')), true);
       assert.equal(state.roots.has(path.resolve(TOR_DIR, 'Single.File.mkv')), true);
+    });
+
+    it('sends Basic auth when an RPC login is configured and reports a 401 as unknown state', async () => {
+      // Placeholder credentials for the mock server only.
+      requiredAuth = `Basic ${Buffer.from('test-user:test-pass-placeholder').toString('base64')}`;
+
+      const denied = await torrentMod.getActiveTorrentFiles();
+      assert.equal(denied.ok, false);
+      assert.match(String(denied.error), /401/);
+      assert.equal(seenAuth.every((h) => h === ''), true);
+
+      process.env.TRANSMISSION_RPC_USERNAME = 'test-user';
+      process.env.TRANSMISSION_RPC_PASSWORD = 'test-pass-placeholder';
+      const allowed = await torrentMod.getActiveTorrentFiles();
+      assert.equal(allowed.ok, true);
+      assert.equal(seenAuth[seenAuth.length - 1], requiredAuth);
     });
   });
 

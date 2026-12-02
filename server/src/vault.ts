@@ -52,6 +52,9 @@ export interface VaultSecrets {
   nodeLabel: string;
   peers: PeerNodeConfig[];
   transmissionRpcUrl: string;
+  /** Transmission RPC auth (rpc-authentication-required). Empty username = no Authorization header. */
+  transmissionRpcUsername: string;
+  transmissionRpcPassword: string;
 }
 
 let cachedVault: VaultSecrets | null = null;
@@ -110,6 +113,8 @@ export function getVault(): VaultSecrets {
       nodeLabel?: string;
       peers?: PeerNodeConfig[];
       transmissionRpcUrl?: string;
+      transmissionRpcUsername?: string;
+      transmissionRpcPassword?: string;
     }>(path.join(MEDIAHUB_DIR, 'secrets.json')) ?? {};
 
   const envPeers = parsePeersEnv();
@@ -149,8 +154,21 @@ export function getVault(): VaultSecrets {
       secrets.transmissionRpcUrl ||
       'http://127.0.0.1:9091/transmission/rpc'
     ).trim(),
+    transmissionRpcUsername: String(process.env.TRANSMISSION_RPC_USERNAME || secrets.transmissionRpcUsername || ''),
+    transmissionRpcPassword: String(process.env.TRANSMISSION_RPC_PASSWORD || secrets.transmissionRpcPassword || ''),
   };
   return cachedVault;
+}
+
+/** Basic auth header for Transmission's RPC, or null when no RPC username is configured. */
+export function transmissionAuthHeader(): string | null {
+  const envUser = process.env.TRANSMISSION_RPC_USERNAME;
+  const vault = getVault();
+  const user = envUser != null && envUser !== '' ? envUser : vault.transmissionRpcUsername;
+  if (!user) return null;
+  const envPass = process.env.TRANSMISSION_RPC_PASSWORD;
+  const pass = envPass != null && envPass !== '' ? envPass : vault.transmissionRpcPassword;
+  return `Basic ${Buffer.from(`${user}:${pass || ''}`, 'utf8').toString('base64')}`;
 }
 
 /**
@@ -189,11 +207,14 @@ let cachedTransmissionSid = '';
 export async function transmissionRpc(method: string, args: Record<string, any> = {}): Promise<any> {
   const url = process.env.TRANSMISSION_RPC_URL || getVault().transmissionRpcUrl || 'http://127.0.0.1:9091/transmission/rpc';
   const payload = JSON.stringify({ method, arguments: args });
+  // Credentials go in a header: undici rejects user:pass@ URLs, and the RPC URL is shown to agents.
+  const auth = transmissionAuthHeader();
   const callOnce = async (sid: string) =>
     fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(auth ? { Authorization: auth } : {}),
         ...(sid ? { 'X-Transmission-Session-Id': sid } : {}),
       },
       body: payload,
@@ -204,6 +225,13 @@ export async function transmissionRpc(method: string, args: Record<string, any> 
   if (resp.status === 409) {
     cachedTransmissionSid = resp.headers.get('x-transmission-session-id') ?? '';
     resp = await callOnce(cachedTransmissionSid);
+  }
+  if (resp.status === 401) {
+    throw new Error(
+      auth
+        ? 'Transmission RPC 401: rejected transmissionRpcUsername/transmissionRpcPassword'
+        : 'Transmission RPC 401: authentication required; set transmissionRpcUsername and transmissionRpcPassword in secrets.json'
+    );
   }
   if (!resp.ok) throw new Error(`Transmission RPC ${resp.status}`);
   return resp.json();
