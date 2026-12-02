@@ -32,7 +32,7 @@ import {
 import { emitHubEvent } from '../events.js';
 import { applySonosCinemaMode, getHardwareStatus, pushItemToPixel } from '../hardware.js';
 import { getRetiredLeftovers, runMediaOrganizer, trashRetiredLeftovers } from '../organizer.js';
-import { getPeerMeshSummary, syncStateWithPeers } from '../peerMesh.js';
+import { getPeerMeshSummary, schedulePeerStateSync } from '../peerMesh.js';
 import {
   DOWNLOADS_ROOT,
   GAME_DOWNLOADS_ROOT,
@@ -114,7 +114,7 @@ systemRouter.post('/watchlist/toggle', (req, res) => {
     payload: payload ?? {},
   });
   emitHubEvent('watchlist', { action: saved ? 'added' : 'removed', key: String(key), title: String(title) });
-  syncStateWithPeers().catch(() => {});
+  schedulePeerStateSync();
   res.json({ ok: true, saved });
 });
 
@@ -630,7 +630,7 @@ systemRouter.post('/ratings', (req, res) => {
     stars: Number(stars ?? 0),
     note: typeof note === 'string' ? note : '',
   });
-  syncStateWithPeers().catch(() => {});
+  schedulePeerStateSync();
   res.json({ ok: true, rating: saved });
 });
 

@@ -396,6 +396,56 @@ db.exec(`
   END;
 `);
 
+// PERF-3: a counter that moves whenever anything the peer catalog exports changes (library rows or playback
+// state), so /remote/catalog can answer 304 Not Modified instead of re-sending the whole catalog. The epoch is
+// random per database, so a replaced or reset database never reuses an old tag.
+db.exec(`
+  INSERT OR IGNORE INTO kv_meta (key, value) VALUES ('library_generation', '0');
+  CREATE TRIGGER IF NOT EXISTS trg_media_gen_ai AFTER INSERT ON media_items BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_media_gen_ad AFTER DELETE ON media_items BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_media_gen_au AFTER UPDATE OF
+    id, category, parent_id, title, sort_title, subtitle, year, overview, rating, genres_json, cast_json,
+    season_num, episode_num, tmdb_id, poster_url, backdrop_url, file_path, size_bytes, duration_sec,
+    video_codec, video_res, audio_codec, subtitles_json, extra_json, mtime_ms, added_at, enriched, archived_at
+  ON media_items BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_playback_gen_ai AFTER INSERT ON playback_state BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_playback_gen_ad AFTER DELETE ON playback_state BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_playback_gen_au AFTER UPDATE ON playback_state BEGIN
+    UPDATE kv_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'library_generation';
+  END;
+`);
+{
+  const epoch = db.prepare(`SELECT value FROM kv_meta WHERE key = 'library_epoch'`).get() as { value?: string } | undefined;
+  if (!epoch?.value) {
+    db.prepare(`INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('library_epoch', ?)`).run(crypto.randomBytes(6).toString('hex'));
+  }
+}
+const libraryGenerationStmt = db.prepare(
+  `SELECT (SELECT value FROM kv_meta WHERE key = 'library_epoch') AS epoch,
+          (SELECT value FROM kv_meta WHERE key = 'library_generation') AS gen`
+);
+
+/** "<epoch>-<generation>": changes whenever media_items or playback_state change (PERF-3). */
+export function getLibraryGenerationTag(): string {
+  const r = libraryGenerationStmt.get() as { epoch?: string; gen?: string } | undefined;
+  return `${r?.epoch || '0'}-${r?.gen || '0'}`;
+}
+
+/** Random id of this database, stable across restarts (PERF-3: lets peers notice a replaced database). */
+export function getLibraryEpoch(): string {
+  return getLibraryGenerationTag().split('-')[0];
+}
+
 /**
  * Runs fn inside one SQLite transaction (one fsync instead of one per statement). When a transaction is
  * already open, fn simply joins it.

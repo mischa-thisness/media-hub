@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -78,6 +79,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
   let mockPeerCatalogItems: any[] = [];
   let mockPeerPlaybackCalls: Array<{ path: string; body: any }> = [];
   let mockPeerIsLegacy = false;
+  let mockCatalogRequests: Array<{ ifNoneMatch: string; status: number }> = [];
 
   before(async () => {
     mockTorrents = [
@@ -152,7 +154,17 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
           return;
         }
         if (u === '/api/hub/peer/remote/catalog') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          // Behaves like a current hub: ETag on the catalog, 304 when the requester already has it.
+          const etag = `"mock-${crypto.createHash('sha1').update(JSON.stringify(mockPeerCatalogItems)).digest('hex')}"`;
+          const ifNoneMatch = String(req.headers['if-none-match'] || '');
+          if (ifNoneMatch === etag) {
+            mockCatalogRequests.push({ ifNoneMatch, status: 304 });
+            res.writeHead(304, { ETag: etag });
+            res.end();
+            return;
+          }
+          mockCatalogRequests.push({ ifNoneMatch, status: 200 });
+          res.writeHead(200, { 'Content-Type': 'application/json', ETag: etag });
           res.end(
             JSON.stringify({
               ok: true,
@@ -926,5 +938,137 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(JSON.parse(stale.body).merged, 0);
     const afterStale = db.prepare(`SELECT position_sec FROM playback_state WHERE item_id = 'mov_push_1'`).get() as any;
     assert.equal(Number(afterStale.position_sec), 2222);
+  });
+
+  it('PERF-3: serves the catalog with an ETag and revalidates cached peer catalogs with If-None-Match', async () => {
+    const db = dbMod.getDb();
+    const authHeaders = { Authorization: `Bearer ${PEER_TOKEN}` };
+    const first = await rawReq({ port: mainPort, reqPath: '/api/hub/peer/remote/catalog', headers: authHeaders });
+    assert.equal(first.status, 200);
+    const etag = String(first.headers.etag || '');
+    assert.match(etag, /^"catalog-v1-/);
+
+    const unchanged = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/catalog',
+      headers: { ...authHeaders, 'If-None-Match': etag },
+    });
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.body, '');
+
+    // Any playback write changes the tag, so the next request gets the full catalog again.
+    db.prepare(
+      `INSERT OR REPLACE INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
+       VALUES ('mov_peer_1', 77, 7200, 0, 1, ?)`
+    ).run(Date.now());
+    const changed = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/catalog',
+      headers: { ...authHeaders, 'If-None-Match': etag },
+    });
+    assert.equal(changed.status, 200);
+    assert.notEqual(changed.headers.etag, etag);
+    assert.ok(JSON.parse(changed.body).items.length > 0);
+
+    // The requesting side sends If-None-Match and keeps its cached items on a 304.
+    mockCatalogRequests = [];
+    await peerMod.refreshAllPeersCatalog();
+    await peerMod.refreshAllPeersCatalog();
+    assert.equal(mockCatalogRequests.length, 2);
+    assert.equal(mockCatalogRequests[1].status, 304);
+    assert.ok(mockCatalogRequests[1].ifNoneMatch.startsWith('"mock-'));
+    const summary = peerMod.getPeerMeshSummary() as any;
+    const mac = (summary.peers || []).find((p: any) => p.name === 'remote-mac');
+    assert.ok(mac?.online);
+    assert.ok(peerMod.getAllCachedPeerItems().some((x) => String(x.id).startsWith('peer:remote-mac:')));
+
+    // Concurrent refreshes of the same peer share one request.
+    mockCatalogRequests = [];
+    await Promise.all([peerMod.refreshAllPeersCatalog(), peerMod.refreshAllPeersCatalog(), peerMod.refreshAllPeersCatalog()]);
+    assert.equal(mockCatalogRequests.length, 1);
+  });
+
+  it('PERF-3: /remote/sync answers syncVersion 2 requesters with deltas since the acked cursor', async () => {
+    const db = dbMod.getDb();
+    db.prepare(
+      `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at)
+       VALUES ('mov_delta_1', 'movie', 'Delta Film', 'delta film', '2026', 880011, ?, 10, 6000, 1000)`
+    ).run(path.join(MEDIA_DIR, 'Movies', 'Delta Film (2026).mkv'));
+    dbMod.upsertPlaybackProgress('mov_delta_1', 300, 6000, false, 'test');
+
+    const post = async (body: Record<string, unknown>) => {
+      const r = await rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: '/api/hub/peer/remote/sync',
+        headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodeName: 'delta-peer', playback: [], watchlist: [], ratings: [], ...body }),
+      });
+      assert.equal(r.status, 200);
+      return JSON.parse(r.body);
+    };
+
+    // Older hubs (no syncVersion) still get the full state and no cursor.
+    const legacy = await post({});
+    assert.equal(legacy.cursor, undefined);
+    assert.ok(legacy.playback.some((p: any) => p.canonicalKey === 'tmdb:movie:880011'));
+
+    // First v2 exchange: everything, plus a cursor.
+    const full = await post({ syncVersion: 2, ack: '' });
+    assert.equal(full.syncVersion, 2);
+    assert.equal(full.delta, false);
+    assert.ok(full.cursor);
+    assert.ok(full.playback.some((p: any) => p.canonicalKey === 'tmdb:movie:880011'));
+
+    // Acked and nothing changed: empty lists.
+    const idle = await post({ syncVersion: 2, ack: full.cursor });
+    assert.equal(idle.delta, true);
+    for (const section of ['playback', 'watchlist', 'ratings', 'archivedItems', 'tombstones']) {
+      assert.equal(idle[section].length, 0, section);
+    }
+
+    // One record changes: only that record is sent.
+    dbMod.upsertPlaybackProgress('mov_delta_1', 900, 6000, false, 'test');
+    const one = await post({ syncVersion: 2, ack: idle.cursor });
+    assert.equal(one.delta, true);
+    assert.equal(one.playback.length, 1);
+    assert.equal(one.playback[0].canonicalKey, 'tmdb:movie:880011');
+    assert.equal(one.playback[0].positionSec, 900);
+
+    // An unknown ack (requester restarted or lost a response) gets everything again.
+    const reset = await post({ syncVersion: 2, ack: 'not-a-cursor' });
+    assert.equal(reset.delta, false);
+    assert.ok(reset.playback.some((p: any) => p.canonicalKey === 'tmdb:movie:880011'));
+  });
+
+  it('PERF-3: outbound syncs send only changed records and coalesce concurrent rounds', async () => {
+    mockPeerPlaybackCalls = [];
+    // Three rounds: the first is a full send; the test hub also lists itself as "self-peer", so the first
+    // round's merge of its own state rewrites a few records (requestedBy, max timestamps) that the second
+    // round carries. After that the state is stable and a round carries nothing.
+    await peerMod.syncStateWithPeers();
+    await peerMod.syncStateWithPeers();
+    await peerMod.syncStateWithPeers();
+    const toMock = mockPeerPlaybackCalls.filter((c) => c.path === '/api/hub/peer/remote/sync');
+    assert.equal(toMock.length, 3);
+    assert.equal(toMock[0].body.syncVersion, 2);
+    assert.ok(toMock[0].body.playback.length > 0);
+    assert.ok(toMock[1].body.playback.length < toMock[0].body.playback.length);
+    // The mock peer answered 2xx each time, so the last round only carries what changed in between: nothing.
+    for (const section of ['playback', 'watchlist', 'ratings', 'archivedItems', 'tombstones']) {
+      assert.equal(toMock[2].body[section].length, 0, section);
+    }
+
+    dbMod.upsertPlaybackProgress('mov_delta_1', 1200, 6000, false, 'test');
+    mockPeerPlaybackCalls = [];
+    // Three overlapping calls: one running round plus one shared follow-up.
+    await Promise.all([peerMod.syncStateWithPeers(), peerMod.syncStateWithPeers(), peerMod.syncStateWithPeers()]);
+    const rounds = mockPeerPlaybackCalls.filter((c) => c.path === '/api/hub/peer/remote/sync');
+    assert.equal(rounds.length, 2);
+    assert.deepEqual(
+      rounds[0].body.playback.map((p: any) => p.canonicalKey),
+      ['tmdb:movie:880011']
+    );
+    assert.equal(rounds[1].body.playback.length, 0);
   });
 });

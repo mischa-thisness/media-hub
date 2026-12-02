@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { Router, type Request, type Response } from 'express';
+import type { StatementSync } from 'node:sqlite';
 import {
   buildArchivedSnapshotFromItem,
   buildCanonicalKey,
@@ -12,6 +13,8 @@ import {
   findPlayableLocalByCanonicalKey,
   getCanonicalKeyForLocalItem,
   getDb,
+  getLibraryEpoch,
+  getLibraryGenerationTag,
   getLocalTmdbMetaMap,
   getMediaById,
   getShowWatchStats,
@@ -28,6 +31,7 @@ import {
   upsertPeerTombstone,
   upsertPlaybackProgress,
   upsertUserRating,
+  withTransaction,
   type ArchivedItemSnapshot,
   type PeerTombstoneRecord,
 } from './db.js';
@@ -148,6 +152,10 @@ interface PeerCacheEntry {
   diskAvailBytes: number;
   items: any[]; // hydrated with peer:<peerName>:<remoteId> ids
   rawByRemoteId: Map<string, PeerRemoteItem>;
+  /** ETag of the catalog the items came from (PERF-3: sent back as If-None-Match). */
+  etag: string;
+  /** When the items were last downloaded in full (a 304 does not move it). */
+  lastFullFetchAt: number;
 }
 
 export interface PullTransferJob {
@@ -189,6 +197,17 @@ function ensurePeerTables(): void {
   } catch {
     // ignore if db not ready
   }
+}
+
+// PERF-3: hot-path statements are prepared once and reused instead of once per record or per item.
+const statementCache = new Map<string, StatementSync>();
+function cachedStmt(sql: string): StatementSync {
+  let st = statementCache.get(sql);
+  if (!st) {
+    st = getDb().prepare(sql);
+    statementCache.set(sql, st);
+  }
+  return st;
 }
 
 function getLocalPort(): number {
@@ -436,17 +455,32 @@ function exportLocalCatalogForPeers(): PeerRemoteItem[] {
   });
 }
 
-function hydratePeerRemoteItem(peer: PeerNodeConfig, raw: PeerRemoteItem): any {
+type PeerProgressRow = { position_sec: number; duration_sec: number; completed: number; play_count: number; last_played_at: number };
+
+/** Every peer_progress row by canonical key, read with one query for a whole catalog (PERF-3). */
+function loadPeerProgressMap(): Map<string, PeerProgressRow> {
   ensurePeerTables();
+  const map = new Map<string, PeerProgressRow>();
+  const rows = cachedStmt(
+    `SELECT canonical_key, position_sec, duration_sec, completed, play_count, last_played_at FROM peer_progress`
+  ).all() as any[];
+  for (const r of rows) map.set(String(r.canonical_key), r);
+  return map;
+}
+
+function hydratePeerRemoteItems(peer: PeerNodeConfig, raws: PeerRemoteItem[]): any[] {
+  const progress = loadPeerProgressMap();
+  return raws.map((r) => hydratePeerRemoteItem(peer, r, progress));
+}
+
+function hydratePeerRemoteItem(peer: PeerNodeConfig, raw: PeerRemoteItem, progress: Map<string, PeerProgressRow>): any {
   const port = getLocalPort();
   const base = `http://127.0.0.1:${port}`;
   const encodedPeer = encodeURIComponent(peer.name);
   const encodedId = encodeURIComponent(raw.id);
 
   const canonicalKey = buildCanonicalKey(raw);
-  const localPeerProg = getDb()
-    .prepare(`SELECT position_sec, duration_sec, completed, play_count, last_played_at FROM peer_progress WHERE canonical_key = ?`)
-    .get(canonicalKey) as any;
+  const localPeerProg = progress.get(canonicalKey);
 
   let pos = Number(raw.positionSec ?? 0);
   let dur = Number(raw.durationSec ?? 0);
@@ -550,22 +584,55 @@ function hydratePeerRemoteItem(peer: PeerNodeConfig, raw: PeerRemoteItem): any {
 // Background Peer Catalog Refresh & CRDT State Sync
 // ============================================================
 
-export async function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
+/** A cached catalog is re-validated with If-None-Match; it is downloaded in full at least this often. */
+const CATALOG_FULL_REFRESH_MS = 30 * 60_000;
+const catalogRefreshInFlight = new Map<string, Promise<PeerCacheEntry>>();
+
+/** Refreshes one peer's cached catalog; concurrent calls for the same peer share one request (PERF-3). */
+export function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
+  const running = catalogRefreshInFlight.get(peer.name);
+  if (running) return running;
+  const p = fetchPeerCatalog(peer).finally(() => catalogRefreshInFlight.delete(peer.name));
+  catalogRefreshInFlight.set(peer.name, p);
+  return p;
+}
+
+async function fetchPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
   const prev = peerCache.get(peer.name);
   try {
-    const resp = await peerFetch(peer, '/api/hub/peer/remote/catalog', { method: 'GET' }, 8000);
+    const now = Date.now();
+    const canRevalidate = Boolean(prev && prev.online && prev.etag && now - prev.lastFullFetchAt < CATALOG_FULL_REFRESH_MS);
+    const headers: Record<string, string> = {};
+    if (canRevalidate) headers['If-None-Match'] = prev!.etag;
+    const resp = await peerFetch(peer, '/api/hub/peer/remote/catalog', { method: 'GET', headers }, 8000);
+    if (resp.status === 304 && prev && canRevalidate) {
+      await discardBody(resp);
+      // Unchanged on the peer: keep its items, but re-apply local peer_progress (it may have moved here).
+      const entry: PeerCacheEntry = {
+        ...prev,
+        peer,
+        online: true,
+        lastCheckedAt: now,
+        lastSuccessAt: now,
+        error: null,
+        items: hydratePeerRemoteItems(peer, Array.from(prev.rawByRemoteId.values())),
+      };
+      peerCache.set(peer.name, entry);
+      markPeerCacheChanged();
+      return entry;
+    }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = (await resp.json()) as any;
     const rawItems: PeerRemoteItem[] = Array.isArray(data.items) ? data.items : [];
     const rawMap = new Map<string, PeerRemoteItem>();
     for (const r of rawItems) rawMap.set(r.id, r);
-    const hydrated = rawItems.map((r) => hydratePeerRemoteItem(peer, r));
+    const hydrated = hydratePeerRemoteItems(peer, rawItems);
 
     const entry: PeerCacheEntry = {
       peer,
       online: true,
-      lastCheckedAt: Date.now(),
-      lastSuccessAt: Date.now(),
+      lastCheckedAt: now,
+      lastSuccessAt: now,
       lastSyncAt: prev?.lastSyncAt ?? 0,
       error: null,
       nodeName: String(data.nodeName || peer.name),
@@ -576,6 +643,8 @@ export async function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCach
       diskAvailBytes: Number(data.diskAvailBytes ?? 0),
       items: hydrated,
       rawByRemoteId: rawMap,
+      etag: String(resp.headers.get('etag') || ''),
+      lastFullFetchAt: now,
     };
     peerCache.set(peer.name, entry);
     markPeerCacheChanged();
@@ -596,6 +665,8 @@ export async function refreshPeerCatalog(peer: PeerNodeConfig): Promise<PeerCach
       diskAvailBytes: prev?.diskAvailBytes ?? 0,
       items: prev?.items ?? [],
       rawByRemoteId: prev?.rawByRemoteId ?? new Map(),
+      etag: '',
+      lastFullFetchAt: prev?.lastFullFetchAt ?? 0,
     };
     peerCache.set(peer.name, entry);
     markPeerCacheChanged();
@@ -713,19 +784,25 @@ const lookupLocalByCanonicalKey: LocalCanonicalLookup = (key) => findLocalIdByCa
 
 /** Last-Write-Wins merge of incoming playback records into peer_progress and matching local items. */
 function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonical: LocalCanonicalLookup): number {
-  const db = getDb();
+  ensurePeerTables();
+  const list = Array.isArray(records) ? (records as any[]) : [];
+  if (list.length === 0) return 0;
+  return withTransaction(() => mergePlaybackRecordsInTx(list, fromNode, localByCanonical));
+}
+
+function mergePlaybackRecordsInTx(list: any[], fromNode: string, localByCanonical: LocalCanonicalLookup): number {
   let merged = 0;
-  for (const rec of Array.isArray(records) ? (records as any[]) : []) {
+  for (const rec of list) {
     const key = String(rec?.canonicalKey || '').trim();
     const ts = Number(rec?.lastPlayedAt ?? 0);
     if (!key || ts <= 0) continue;
 
-    const curPeer = db
-      .prepare(`SELECT last_played_at FROM peer_progress WHERE canonical_key = ?`)
-      .get(key) as { last_played_at?: number } | undefined;
+    const curPeer = cachedStmt(`SELECT last_played_at FROM peer_progress WHERE canonical_key = ?`).get(key) as
+      | { last_played_at?: number }
+      | undefined;
 
     if (!curPeer || ts > Number(curPeer.last_played_at ?? 0)) {
-      db.prepare(
+      cachedStmt(
         `INSERT INTO peer_progress (canonical_key, position_sec, duration_sec, completed, play_count, last_played_at, source_node)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(canonical_key) DO UPDATE SET
@@ -749,11 +826,11 @@ function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonic
 
     const localId = localByCanonical(key);
     if (!localId) continue;
-    const cur = db.prepare(`SELECT last_played_at FROM playback_state WHERE item_id = ?`).get(localId) as
+    const cur = cachedStmt(`SELECT last_played_at FROM playback_state WHERE item_id = ?`).get(localId) as
       | { last_played_at?: number }
       | undefined;
     if (ts > Number(cur?.last_played_at ?? 0)) {
-      db.prepare(
+      cachedStmt(
         `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(item_id) DO UPDATE SET
@@ -795,53 +872,55 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
   // 1. Merge playback records (Last-Write-Wins on lastPlayedAt)
   playbackMerged = mergePlaybackRecords(payload?.playback, fromNode, lookupLocalByCanonicalKey);
 
-  // 2. Merge watchlist (additive by key)
-  for (const w of Array.isArray(payload?.watchlist) ? payload.watchlist : []) {
-    const key = String(w?.key || '').trim();
-    const title = String(w?.title || '').trim();
-    if (!key || !title || w.mediaType === 'adult') continue;
-    const exists = db.prepare(`SELECT 1 FROM watchlist WHERE key = ?`).get(key);
-    if (!exists) {
-      const { key: _k, mediaType, title: _t, subtitle, year, poster, backdrop, rating, addedAt, ...rest } = w;
-      db.prepare(
-        `INSERT OR IGNORE INTO watchlist (key, media_type, title, subtitle, year, poster_url, backdrop_url, rating, payload_json, added_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        key,
-        String(mediaType || 'movie'),
-        title,
-        String(subtitle || ''),
-        String(year || ''),
-        poster ?? null,
-        backdrop ?? null,
-        rating ?? null,
-        JSON.stringify(rest || {}),
-        Number(addedAt || Date.now())
-      );
-      watchlistMerged++;
+  // 2. Merge watchlist (additive by key) and 3. user ratings, in one transaction (PERF-3)
+  withTransaction(() => {
+    for (const w of Array.isArray(payload?.watchlist) ? payload.watchlist : []) {
+      const key = String(w?.key || '').trim();
+      const title = String(w?.title || '').trim();
+      if (!key || !title || w.mediaType === 'adult') continue;
+      const exists = db.prepare(`SELECT 1 FROM watchlist WHERE key = ?`).get(key);
+      if (!exists) {
+        const { key: _k, mediaType, title: _t, subtitle, year, poster, backdrop, rating, addedAt, ...rest } = w;
+        db.prepare(
+          `INSERT OR IGNORE INTO watchlist (key, media_type, title, subtitle, year, poster_url, backdrop_url, rating, payload_json, added_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          key,
+          String(mediaType || 'movie'),
+          title,
+          String(subtitle || ''),
+          String(year || ''),
+          poster ?? null,
+          backdrop ?? null,
+          rating ?? null,
+          JSON.stringify(rest || {}),
+          Number(addedAt || Date.now())
+        );
+        watchlistMerged++;
+      }
     }
-  }
 
-  // 3. Merge user ratings (Last-Write-Wins on updatedAt)
-  for (const r of Array.isArray(payload?.ratings) ? payload.ratings : []) {
-    const key = String(r?.key || '').trim();
-    const title = String(r?.title || '').trim();
-    const stars = Number(r?.stars ?? 0);
-    const updatedAt = Number(r?.updatedAt ?? 0);
-    if (!key || !title || stars <= 0 || r.mediaType === 'adult') continue;
-    const cur = db.prepare(`SELECT updated_at FROM user_ratings WHERE key = ?`).get(key) as { updated_at?: number } | undefined;
-    if (!cur || updatedAt > Number(cur.updated_at ?? 0)) {
-      upsertUserRating({
-        key,
-        mediaType: String(r.mediaType || 'movie'),
-        title,
-        stars,
-        note: typeof r.note === 'string' ? r.note : '',
-      });
-      db.prepare(`UPDATE user_ratings SET updated_at = ? WHERE key = ?`).run(updatedAt || Date.now(), key);
-      ratingsMerged++;
+    // 3. Merge user ratings (Last-Write-Wins on updatedAt)
+    for (const r of Array.isArray(payload?.ratings) ? payload.ratings : []) {
+      const key = String(r?.key || '').trim();
+      const title = String(r?.title || '').trim();
+      const stars = Number(r?.stars ?? 0);
+      const updatedAt = Number(r?.updatedAt ?? 0);
+      if (!key || !title || stars <= 0 || r.mediaType === 'adult') continue;
+      const cur = db.prepare(`SELECT updated_at FROM user_ratings WHERE key = ?`).get(key) as { updated_at?: number } | undefined;
+      if (!cur || updatedAt > Number(cur.updated_at ?? 0)) {
+        upsertUserRating({
+          key,
+          mediaType: String(r.mediaType || 'movie'),
+          title,
+          stars,
+          note: typeof r.note === 'string' ? r.note : '',
+        });
+        db.prepare(`UPDATE user_ratings SET updated_at = ? WHERE key = ?`).run(updatedAt || Date.now(), key);
+        ratingsMerged++;
+      }
     }
-  }
+  });
 
   // 4. File-removal tombstones. They never trash anything by themselves: each one becomes a removal request
   // that waits for local approval (unless the sender is explicitly trusted with unattended removals).
@@ -914,11 +993,13 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
   }
 
   // 5. Merge watched-archived library snapshots so both peers keep identical watched libraries
-  for (const snap of Array.isArray(payload?.archivedItems) ? payload.archivedItems : []) {
-    if (!snap || !snap.canonicalKey || snap.category === 'adult') continue;
-    const up = upsertArchivedMediaItem(snap as ArchivedItemSnapshot, `peer-sync:${fromNode}`);
-    if (up) archivedMerged++;
-  }
+  withTransaction(() => {
+    for (const snap of Array.isArray(payload?.archivedItems) ? payload.archivedItems : []) {
+      if (!snap || !snap.canonicalKey || snap.category === 'adult') continue;
+      const up = upsertArchivedMediaItem(snap as ArchivedItemSnapshot, `peer-sync:${fromNode}`);
+      if (up) archivedMerged++;
+    }
+  });
 
   return { playbackMerged, watchlistMerged, ratingsMerged, tombstonesApplied, tombstonesQueued, archivedMerged };
 }
@@ -1106,7 +1187,106 @@ export async function pushSharedIndexesToPeers(opts: {
   return { pushedPeers, rowsPushed };
 }
 
-export async function syncStateWithPeers(): Promise<{
+// --- Delta state sync (PERF-3) ---
+// Hubs used to exchange their whole state (all playback, watchlist, ratings, archived snapshots, tombstones)
+// on every sync in both directions. Now each side remembers, per record, a fingerprint of what the other side
+// has confirmed and only sends records that are new or changed, so an idle mesh exchanges empty lists.
+//  - Outbound (our POST body): fingerprints are committed once the peer answered 2xx (it merged the body).
+//  - Inbound (the peer's response): the response carries a cursor; our next request acks it, and only then
+//    does the serving hub treat that response as delivered. A missing/unknown ack means "send everything".
+// Every merge is idempotent (last-write-wins or additive), so a hub that predates this (no syncVersion) still
+// works both ways: it merges our delta and answers with its full state, which we merge as before.
+
+const STATE_SYNC_VERSION = 2;
+/** Both directions start over with a full exchange at least this often, as a safety net. */
+const STATE_SYNC_FULL_RESEND_MS = 6 * 60 * 60_000;
+const MAX_SERVED_SYNC_STATES = 64;
+
+type SyncSection = 'playback' | 'watchlist' | 'ratings' | 'archivedItems' | 'tombstones';
+const SYNC_SECTIONS: SyncSection[] = ['playback', 'watchlist', 'ratings', 'archivedItems', 'tombstones'];
+type SyncFingerprints = Record<SyncSection, Map<string, string>>;
+type LocalSyncPayload = ReturnType<typeof buildLocalSyncPayload>;
+
+function syncRecordId(section: SyncSection, rec: any): string {
+  return section === 'watchlist' || section === 'ratings' ? String(rec?.key ?? '') : String(rec?.canonicalKey ?? '');
+}
+
+function fingerprintSyncPayload(payload: LocalSyncPayload): SyncFingerprints {
+  const out = {} as SyncFingerprints;
+  for (const section of SYNC_SECTIONS) {
+    const map = new Map<string, string>();
+    for (const rec of (payload as any)[section] as any[]) {
+      // A receiver ignores a tombstone's requestedBy / appliedLocallyAt (it records its own), so changes to
+      // those local bookkeeping fields alone are not worth resending.
+      const material = section === 'tombstones' ? { ...rec, requestedBy: undefined, appliedLocallyAt: undefined } : rec;
+      map.set(syncRecordId(section, rec), crypto.createHash('sha1').update(JSON.stringify(material)).digest('base64'));
+    }
+    out[section] = map;
+  }
+  return out;
+}
+
+/** The payload minus every record whose fingerprint the other side already confirmed. */
+function diffSyncPayload(payload: LocalSyncPayload, current: SyncFingerprints, confirmed: SyncFingerprints | null): LocalSyncPayload {
+  if (!confirmed) return payload;
+  const out: any = { ...payload };
+  for (const section of SYNC_SECTIONS) {
+    out[section] = ((payload as any)[section] as any[]).filter((rec) => {
+      const id = syncRecordId(section, rec);
+      return confirmed[section].get(id) !== current[section].get(id);
+    });
+  }
+  return out as LocalSyncPayload;
+}
+
+/** What we last delivered to each configured peer (our POST bodies). */
+const outboundSyncState = new Map<string, { fingerprints: SyncFingerprints; peerEpoch: string; fullAt: number }>();
+/** Cursor of each configured peer's last response we merged (acked in the next request). */
+const inboundSyncAck = new Map<string, { cursor: string; fullAt: number }>();
+/** Per requesting hub (token id + node name): what its acked responses gave it, and the unacked last one. */
+const servedSyncState = new Map<
+  string,
+  { base: { cursor: string; fingerprints: SyncFingerprints } | null; pending: { cursor: string; fingerprints: SyncFingerprints } | null }
+>();
+
+/** Builds the /remote/sync response for a requester: the full state for old hubs, a delta for new ones. */
+function buildSyncResponseFor(requesterKey: string, body: any): Record<string, any> {
+  const localPayload = buildLocalSyncPayload();
+  if (Number(body?.syncVersion ?? 0) < STATE_SYNC_VERSION) return localPayload;
+
+  const ack = String(body?.ack || '');
+  let state = servedSyncState.get(requesterKey);
+  if (!state) {
+    state = { base: null, pending: null };
+  } else {
+    servedSyncState.delete(requesterKey); // re-inserted below, which keeps the map in least-recently-used order
+  }
+  if (!ack) {
+    state.base = null;
+  } else if (state.pending && ack === state.pending.cursor) {
+    state.base = state.pending;
+  } else if (!state.base || ack !== state.base.cursor) {
+    state.base = null;
+  }
+  const fingerprints = fingerprintSyncPayload(localPayload);
+  const cursor = crypto.randomBytes(9).toString('base64url');
+  state.pending = { cursor, fingerprints };
+  servedSyncState.set(requesterKey, state);
+  while (servedSyncState.size > MAX_SERVED_SYNC_STATES) {
+    const oldest = servedSyncState.keys().next().value;
+    if (oldest === undefined) break;
+    servedSyncState.delete(oldest);
+  }
+  return {
+    ...diffSyncPayload(localPayload, fingerprints, state.base?.fingerprints ?? null),
+    syncVersion: STATE_SYNC_VERSION,
+    cursor,
+    epoch: getLibraryEpoch(),
+    delta: Boolean(state.base),
+  };
+}
+
+type StateSyncResult = {
   syncedPeers: number;
   playbackMerged: number;
   watchlistMerged: number;
@@ -1116,7 +1296,46 @@ export async function syncStateWithPeers(): Promise<{
   torrentRowsMerged: number;
   playlistsMerged: number;
   playlistsDeleted: number;
-}> {
+};
+
+let stateSyncInFlight: Promise<StateSyncResult> | null = null;
+let stateSyncQueued: Promise<StateSyncResult> | null = null;
+let stateSyncTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Full sync round with every peer. Calls made while one runs share a single follow-up round (so a burst of
+ * changes costs at most one extra round), and the caller's changes are always included in what it awaits.
+ */
+export function syncStateWithPeers(): Promise<StateSyncResult> {
+  if (!stateSyncInFlight) {
+    stateSyncInFlight = runStateSyncWithPeers().finally(() => {
+      stateSyncInFlight = null;
+    });
+    return stateSyncInFlight;
+  }
+  if (!stateSyncQueued) {
+    stateSyncQueued = stateSyncInFlight
+      .catch(() => undefined)
+      .then(() => {
+        stateSyncQueued = null;
+        return syncStateWithPeers();
+      });
+  }
+  return stateSyncQueued;
+}
+
+/** Trailing-debounced sync for fire-and-forget callers (watchlist and rating edits). */
+export function schedulePeerStateSync(delayMs = 3000): void {
+  if (getVault().peers.length === 0) return;
+  if (stateSyncTimer) clearTimeout(stateSyncTimer);
+  stateSyncTimer = setTimeout(() => {
+    stateSyncTimer = null;
+    syncStateWithPeers().catch(() => {});
+  }, delayMs);
+  stateSyncTimer.unref?.();
+}
+
+async function runStateSyncWithPeers(): Promise<StateSyncResult> {
   const peers = getVault().peers;
   if (peers.length === 0) {
     return {
@@ -1132,6 +1351,7 @@ export async function syncStateWithPeers(): Promise<{
     };
   }
   const localPayload = buildLocalSyncPayload();
+  const localFingerprints = fingerprintSyncPayload(localPayload);
   let syncedPeers = 0;
   let playbackMerged = 0;
   let watchlistMerged = 0;
@@ -1142,18 +1362,44 @@ export async function syncStateWithPeers(): Promise<{
   await Promise.all(
     peers.map(async (peer) => {
       try {
+        const now = Date.now();
+        let sent = outboundSyncState.get(peer.name);
+        if (sent && now - sent.fullAt > STATE_SYNC_FULL_RESEND_MS) {
+          outboundSyncState.delete(peer.name);
+          sent = undefined;
+        }
+        let ack = inboundSyncAck.get(peer.name);
+        if (ack && now - ack.fullAt > STATE_SYNC_FULL_RESEND_MS) {
+          inboundSyncAck.delete(peer.name);
+          ack = undefined;
+        }
+        const body = {
+          ...diffSyncPayload(localPayload, localFingerprints, sent?.fingerprints ?? null),
+          syncVersion: STATE_SYNC_VERSION,
+          ack: ack?.cursor ?? '',
+        };
         const resp = await peerFetch(
           peer,
           '/api/hub/peer/remote/sync',
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(localPayload),
+            body: JSON.stringify(body),
           },
           15000
         );
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          await discardBody(resp);
+          return;
+        }
         const remoteState = (await resp.json()) as any;
+        // The peer merged our body. Remember what it now holds, unless its database changed identity.
+        const peerEpoch = String(remoteState?.epoch || '');
+        if (sent && sent.peerEpoch && peerEpoch && sent.peerEpoch !== peerEpoch) {
+          outboundSyncState.delete(peer.name);
+        } else {
+          outboundSyncState.set(peer.name, { fingerprints: localFingerprints, peerEpoch, fullAt: sent?.fullAt ?? now });
+        }
         // The response is data from another machine: its tombstones are queued for approval like any
         // other removal request unless this peer entry opts in with "autoApplyRemovals": true.
         const merged = await applyIncomingSyncPayload(remoteState, peer.name, {
@@ -1161,6 +1407,14 @@ export async function syncStateWithPeers(): Promise<{
           identityLabel: `peer:${peer.name}`,
           removalMode: peer.autoApplyRemovals ? 'auto' : 'queue',
         });
+        if (Number(remoteState?.syncVersion ?? 0) >= STATE_SYNC_VERSION && remoteState?.cursor) {
+          inboundSyncAck.set(peer.name, {
+            cursor: String(remoteState.cursor),
+            fullAt: remoteState.delta && ack ? ack.fullAt : now,
+          });
+        } else {
+          inboundSyncAck.delete(peer.name);
+        }
         playbackMerged += merged.playbackMerged;
         watchlistMerged += merged.watchlistMerged;
         ratingsMerged += merged.ratingsMerged;
@@ -1183,7 +1437,7 @@ export async function syncStateWithPeers(): Promise<{
     playlistsDeleted: 0,
   }));
 
-  // Refresh catalogs so hydrated progress & removals reflect newly synced state
+  // Refresh catalogs so hydrated progress & removals reflect newly synced state (a 304 when unchanged)
   await refreshAllPeersCatalog();
   return {
     syncedPeers,
@@ -2931,7 +3185,16 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     }
   });
 
-  router.get('/remote/catalog', requirePeerAuth, (_req, res) => {
+  router.get('/remote/catalog', requirePeerAuth, (req, res) => {
+    // PERF-3: the tag moves with every library or playback write, so an unchanged catalog costs a 304.
+    // (Disk space in the body may then be up to CATALOG_FULL_REFRESH_MS old on the requesting hub.)
+    const etag = `"catalog-v1-${getLibraryGenerationTag()}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    const inm = String(req.headers['if-none-match'] || '');
+    if (inm && inm.split(',').some((t) => t.trim() === etag)) {
+      return res.status(304).end();
+    }
     const vault = getVault();
     const disk = getDiskUsage(MEDIA_ROOT);
     const items = exportLocalCatalogForPeers();
@@ -3094,7 +3357,8 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
         identityLabel: describeIdentity(identity),
         removalMode: removalModeForIdentity(identity),
       });
-      const localSnapshot = buildLocalSyncPayload();
+      // Hubs that send syncVersion >= 2 get only what changed since the response they acked (PERF-3).
+      const localSnapshot = buildSyncResponseFor(`${identity.id}|${fromNode}`, req.body);
       res.json({ ok: true, merged, ...localSnapshot });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message });
@@ -3288,6 +3552,17 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
   return router;
 }
 
+/**
+ * Background sync period (PERF-3). Interactive changes are pushed as they happen (playback pushes, debounced
+ * watchlist/rating syncs, removal requests), so this loop is only a safety net: 5 minutes by default,
+ * MEDIAHUB_PEER_SYNC_INTERVAL_MS (milliseconds, at least 30 s) to change it.
+ */
+export function resolvePeerSyncIntervalMs(): number {
+  const n = Number(process.env.MEDIAHUB_PEER_SYNC_INTERVAL_MS);
+  if (!Number.isFinite(n) || n <= 0) return 5 * 60_000;
+  return Math.max(30_000, Math.floor(n));
+}
+
 export function startPeerMeshSyncLoop(): void {
   if (getVault().peers.length === 0) return;
   // Initial catalog + state sync shortly after startup
@@ -3295,16 +3570,21 @@ export function startPeerMeshSyncLoop(): void {
     syncStateWithPeers().catch(() => {});
   }, 2500);
 
-  // Refresh catalogs & CRDT state every 60s
   const timer = setInterval(() => {
     syncStateWithPeers().catch(() => {});
-  }, 60_000);
+  }, resolvePeerSyncIntervalMs());
   timer.unref?.();
 }
 
 export function resetPeerMeshStateForTests(): void {
   peerCache.clear();
   markPeerCacheChanged();
+  catalogRefreshInFlight.clear();
+  outboundSyncState.clear();
+  inboundSyncAck.clear();
+  servedSyncState.clear();
+  if (stateSyncTimer) clearTimeout(stateSyncTimer);
+  stateSyncTimer = null;
   pullJobs.clear();
   peerTableReady = false;
   lastRefreshKick = 0;
