@@ -46,6 +46,7 @@ MediaHub is engineered as a **strictly local-first** daemon (`127.0.0.1:3100`) w
 4. **SFW-Only Enforcement & Secret Isolation**
    - MediaHub is strictly SFW-only: adult/XXX torrent categories (`6000–6999`), indexers, and titles are stripped unconditionally across discovery, local FTS5 indexing, Peer Mesh sync, and AI agent routes.
    - `mediahub://config`, `GET /api/v1/config`, and `mediahub_config` automatically redact `tmdbApiKey`, `prowlarrApiKey`, and `agentRemoteToken` — raw `secrets.json` values are never exposed.
+   - **Prowlarr links carry no key.** Prowlarr's proxied release links (`/<indexerId>/download?apikey=...`) are stripped of `apikey` / `api_key` before they are returned by search (REST, MCP, the web UI), stored in the torrent index or curated playlists, or synced to peers; rows written by older builds are scrubbed when the daemon starts, and rows from older peers are scrubbed on import. The daemon re-attaches the key only when it fetches the `.torrent` itself, and only for the download route on the configured Prowlarr origin. If you ran an earlier build with peers or agents, **rotate the Prowlarr API key** (Prowlarr → Settings → General → API Key), since earlier syncs may have copied it.
 5. **Filesystem & Network Safety**
    - Path containment (`isPathInside`) resolves symlinks (`fs.realpathSync`) and blocks traversal outside `MEDIA_ROOT` / `DOWNLOADS_ROOT`.
    - Subtitle downloads enforce a strict host allowlist (`strem.io`, `opensubtitles.org`) and 4 MB size cap.

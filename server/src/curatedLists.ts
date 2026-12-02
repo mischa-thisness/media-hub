@@ -3,6 +3,7 @@ import { getDb, getLocalTmdbMap, normalizeTitleKey, upsertPeerTombstone } from '
 import { emitHubEvent } from './events.js';
 import { getFederatedTmdbMap } from './peerMesh.js';
 import { lookupLocalImdbRating } from './ratings.js';
+import { redactSecretUrl } from './secretUrl.js';
 import { validateDownloadUrl } from './torrentClient.js';
 import {
   findBestIndexedTorrent,
@@ -1505,7 +1506,7 @@ export async function matchPlaylistTorrents(
           leechers: Number(p.leechers ?? 0) || 0,
           source: `prowlarr:${String(p.indexer || 'indexer').slice(0, 40)}`,
           magnetUrl: String(p.magnetUrl || ''),
-          torrentUrl: String(p.downloadUrl || ''),
+          torrentUrl: redactSecretUrl(String(p.downloadUrl || '')),
         })),
       ];
 
@@ -1596,7 +1597,7 @@ export function getCuratedPlaylistDetail(
       bestSizeHuman: formatBytes(Number(r.best_size_bytes ?? 0)),
       bestSource: String(r.best_source || ''),
       bestMagnet: rawMagnet.startsWith('magnet:') ? enrichMagnetWithTrackers(rawMagnet) : '',
-      bestTorrentUrl: String(r.best_torrent_url || ''),
+      bestTorrentUrl: redactSecretUrl(String(r.best_torrent_url || '')),
       torrentCount: Number(r.torrent_count ?? 0),
       matchedAt: Number(r.matched_at ?? 0),
       localItemId,
@@ -1753,7 +1754,7 @@ export function exportCuratedPlaylistsForPeer(since = 0): {
       bestSizeBytes: Number(r.best_size_bytes ?? 0),
       bestSource: String(r.best_source || ''),
       bestMagnet: String(r.best_magnet || '').split('&tr=')[0],
-      bestTorrentUrl: String(r.best_torrent_url || ''),
+      bestTorrentUrl: redactSecretUrl(String(r.best_torrent_url || '')),
       torrentCount: Number(r.torrent_count ?? 0),
       matchedAt: Number(r.matched_at ?? 0),
     }));
@@ -1938,7 +1939,7 @@ export function mergePeerCuratedPlaylists(
           Number(it.bestSizeBytes ?? 0),
           String(it.bestSource || ''),
           String(it.bestMagnet || '').split('&tr=')[0],
-          String(it.bestTorrentUrl || ''),
+          redactSecretUrl(String(it.bestTorrentUrl || '')),
           Number(it.torrentCount ?? 0),
           Number(it.matchedAt ?? 0)
         );

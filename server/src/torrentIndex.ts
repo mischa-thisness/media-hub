@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { getCustomSourceById, listCustomSources, type CustomSource } from './customSources.js';
 import { getDb, normalizeTitleKey } from './db.js';
 import { emitHubEvent } from './events.js';
+import { redactSecretUrl } from './secretUrl.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 import { enrichMagnetWithTrackers, fetchJson, formatBytes, getVault } from './vault.js';
 
@@ -435,7 +436,10 @@ export function upsertIndexedTorrents(items: IndexedTorrentInput[]): { upserted:
         : String(raw.magnetUrl || '').trim().startsWith('magnet:')
         ? String(raw.magnetUrl || '').trim().split('&tr=')[0]
         : '';
-      const torrentUrl = /^https?:\/\//i.test(String(raw.torrentUrl || '').trim()) ? String(raw.torrentUrl || '').trim() : '';
+      // SEC-6: never persist API keys (e.g. Prowlarr's ?apikey=) — rows are synced to peers and returned to agents.
+      const torrentUrl = /^https?:\/\//i.test(String(raw.torrentUrl || '').trim())
+        ? redactSecretUrl(String(raw.torrentUrl || '').trim())
+        : '';
       if (!magnetUrl && !torrentUrl) continue;
 
       stmt.run(
@@ -504,7 +508,7 @@ export function harvestProwlarrReleases(releases: any[], categoryHint?: string):
         leechers: Number(r.leechers ?? 0) || 0,
         source: `prowlarr:${String(r.indexer || 'indexer').slice(0, 40)}`,
         magnetUrl: String(r.magnetUrl || ''),
-        torrentUrl: String(r.downloadUrl || ''),
+        torrentUrl: redactSecretUrl(String(r.downloadUrl || '')),
         publishedAt: r.publishDate ? Date.parse(String(r.publishDate)) || 0 : 0,
       });
     }
@@ -1191,7 +1195,7 @@ function hydrateIndexRow(r: any, enrichMagnet = true): IndexedTorrentRow {
     leechers: Number(r.leechers ?? 0),
     source: String(r.source || ''),
     magnetUrl,
-    torrentUrl: String(r.torrent_url || ''),
+    torrentUrl: redactSecretUrl(String(r.torrent_url || '')),
     posterUrl: String(r.poster_url || ''),
     imdbRating: r.imdb_rating != null ? Number(r.imdb_rating) : null,
     imdbVotes: Number(r.imdb_votes ?? 0),
@@ -1830,7 +1834,7 @@ export function exportTorrentIndexDelta(opts: {
       leechers: Number(r.leechers ?? 0),
       source: String(r.source || ''),
       magnetUrl: String(r.magnet_url || '').split('&tr=')[0],
-      torrentUrl: String(r.torrent_url || ''),
+      torrentUrl: redactSecretUrl(String(r.torrent_url || '')),
       posterUrl: String(r.poster_url || ''),
       imdbRating: r.imdb_rating != null ? Number(r.imdb_rating) : null,
       imdbVotes: Number(r.imdb_votes ?? 0),

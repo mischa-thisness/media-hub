@@ -40,6 +40,7 @@ import { DOWNLOADS_TOR, GAME_DOWNLOADS_ROOT, IS_WINDOWS, MEDIA_ROOT } from '../p
 import { getBookExternalRatings, getExternalRatings } from '../ratings.js';
 import { scanAllLibraries } from '../scanner.js';
 import { fetchEditorialCollections } from '../scout.js';
+import { redactSecretUrl } from '../secretUrl.js';
 import { queueTorrent, type TorrentEngine } from '../torrentClient.js';
 import {
   findBestIndexedTorrent,
@@ -1126,7 +1127,7 @@ discoverRouter.get('/books', async (req, res) => {
             size: r.size ?? 0,
             indexer: r.indexer ?? '',
             magnetUrl: r.magnetUrl || '',
-            downloadUrl: r.downloadUrl || '',
+            downloadUrl: redactSecretUrl(r.downloadUrl || ''),
             poster: null,
           }));
         return res.json({ items, page: 1, totalPages: 1 });
@@ -1179,7 +1180,7 @@ discoverRouter.get('/books', async (req, res) => {
           size: r.size ?? 0,
           indexer: r.indexer ?? '',
           magnetUrl: r.magnetUrl || '',
-          downloadUrl: r.downloadUrl || '',
+          downloadUrl: redactSecretUrl(r.downloadUrl || ''),
           poster: null,
         }));
       return res.json({ items, page: 1, totalPages: 1 });
@@ -1888,7 +1889,8 @@ export async function searchProwlarrTorrents(
       if (!key) continue;
       const prev = dedup.get(key);
       if (!prev || (r.seeders ?? 0) > (prev.seeders ?? 0)) {
-        dedup.set(key, r);
+        // SEC-6: never let Prowlarr's apikey leave this function (index, peers, REST, MCP); queueTorrent re-adds it.
+        dedup.set(key, { ...r, downloadUrl: redactSecretUrl(String(r.downloadUrl || '')) });
       }
     }
 

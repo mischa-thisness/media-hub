@@ -20,6 +20,9 @@ process.env.MEDIAHUB_DATA_DIR = DATA_DIR;
 process.env.MEDIAHUB_MEDIA_DIR = MEDIA_DIR;
 process.env.MEDIAHUB_DOWNLOADS_DIR = DOWNLOADS_DIR;
 process.env.NODE_ENV = 'test';
+// Obvious placeholder, never a real key: used to prove the key never leaves the hub (SEC-6).
+const TEST_PROWLARR_KEY = 'placeholder-prowlarr-key';
+process.env.PROWLARR_API_KEY = TEST_PROWLARR_KEY;
 
 function rawReq(opts: {
   port: number;
@@ -74,6 +77,25 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
       prowlarrRequests.push(reqUrl);
       const isUncat = !reqUrl.includes('categories=');
       const isAdult = reqUrl.includes('categories=6000');
+      if (reqUrl.includes('query=keyed')) {
+        // Prowlarr's real proxied link format embeds the API key (SEC-6)
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              guid: 'keyed-1',
+              title: 'Keyed Open Movie 2019 1080p',
+              indexer: 'Internet Archive',
+              size: 700_000_000,
+              seeders: 12,
+              leechers: 1,
+              downloadUrl: `http://127.0.0.1:${mockProwlarrPort}/7/download?apikey=${TEST_PROWLARR_KEY}&link=b64link&file=Keyed+Open+Movie`,
+              categories: [{ id: 2000, name: 'Movies' }],
+            },
+          ])
+        );
+        return;
+      }
       const payload = isAdult
         ? [
             {
@@ -269,6 +291,72 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
     const adultResults = await discoverMod.searchProwlarrTorrents('scene', 'adult');
     assert.equal(prowlarrRequests.length, 0);
     assert.equal(adultResults.length, 0);
+  });
+
+  it('SEC-6: Prowlarr apikey never reaches search results, the torrent index, peer deltas, or MCP output', async () => {
+    const secretMod = await import('../secretUrl.js');
+    const indexTorrentMod = await import('../torrentIndex.js');
+    const mcpMod = await import('../mcp.js');
+
+    // Pure helpers
+    assert.equal(
+      secretMod.redactSecretUrl('http://127.0.0.1:9696/1/download?apikey=k&link=a%2Bb==&file=x'),
+      'http://127.0.0.1:9696/1/download?link=a%2Bb==&file=x'
+    );
+    assert.equal(secretMod.redactSecretUrl('http://h/x?API_KEY=k'), 'http://h/x');
+    assert.equal(secretMod.redactSecretUrl('http://h/x?a=1&X-Api-Key=k#f'), 'http://h/x?a=1#f');
+    assert.equal(secretMod.redactSecretUrl('https://archive.org/download/a/a.torrent'), 'https://archive.org/download/a/a.torrent');
+    assert.equal(
+      secretMod.withProwlarrApiKey('http://127.0.0.1:9696/1/download?link=a', 'http://127.0.0.1:9696', 'k'),
+      'http://127.0.0.1:9696/1/download?link=a&apikey=k'
+    );
+    // Only Prowlarr's download route on the Prowlarr origin may get the key
+    assert.equal(
+      secretMod.withProwlarrApiKey('http://127.0.0.1:9696/api/v1/system/status', 'http://127.0.0.1:9696', 'k'),
+      'http://127.0.0.1:9696/api/v1/system/status'
+    );
+    assert.equal(
+      secretMod.withProwlarrApiKey('https://evil.example/1/download?link=a', 'http://127.0.0.1:9696', 'k'),
+      'https://evil.example/1/download?link=a'
+    );
+
+    // Live search output (REST /api/hub/discover/torrents + MCP share this function)
+    const rels = await discoverMod.searchProwlarrTorrents('keyed', 'movies');
+    assert.equal(rels.length, 1);
+    assert.match(rels[0].downloadUrl, /\/7\/download\?link=b64link&file=Keyed\+Open\+Movie$/);
+    assert.equal(JSON.stringify(rels).includes(TEST_PROWLARR_KEY), false);
+
+    // Harvested torrent_index rows and the peer delta export
+    const stored = dbMod
+      .getDb()
+      .prepare(`SELECT torrent_url FROM torrent_index WHERE title = ?`)
+      .all('Keyed Open Movie 2019 1080p') as Array<{ torrent_url: string }>;
+    assert.equal(stored.length, 1);
+    assert.equal(/apikey=/i.test(stored[0].torrent_url), false);
+    const delta = indexTorrentMod.exportTorrentIndexDelta({ since: 0, limit: 800 });
+    assert.equal(JSON.stringify(delta).includes(TEST_PROWLARR_KEY), false);
+    assert.equal(/apikey=/i.test(JSON.stringify(delta)), false);
+
+    // Rows from older peers / older builds that still carry a key are scrubbed on merge
+    indexTorrentMod.mergePeerTorrentIndexRows([
+      {
+        ...delta.rows[0],
+        infoHash: `ext:${'e'.repeat(40)}`,
+        title: 'Legacy Keyed Row 2001 720p',
+        torrentUrl: `http://127.0.0.1:9696/3/download?apikey=${TEST_PROWLARR_KEY}&link=zz`,
+      },
+    ]);
+    const legacy = dbMod
+      .getDb()
+      .prepare(`SELECT torrent_url FROM torrent_index WHERE title = ?`)
+      .get('Legacy Keyed Row 2001 720p') as { torrent_url: string } | undefined;
+    assert.equal(legacy?.torrent_url, 'http://127.0.0.1:9696/3/download?link=zz');
+
+    // MCP tool output
+    const mcpOut = await mcpMod.executeMcpTool('mediahub_discover', { source: 'torrents', query: 'keyed', limit: 5 });
+    assert.equal(mcpOut.ok, true);
+    assert.equal(JSON.stringify(mcpOut.payload).includes(TEST_PROWLARR_KEY), false);
+    assert.equal(/apikey=/i.test(JSON.stringify(mcpOut.payload)), false);
   });
 
   it('torznab renderRss supports HTTPS .torrent enclosures, dual magneturl attrs, and BEP 52 64-hex infohashes', () => {

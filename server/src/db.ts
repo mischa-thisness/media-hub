@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
+import { redactSecretUrl } from './secretUrl.js';
 import { MEDIAHUB_DIR } from './vault.js';
 
 export type MediaCategory =
@@ -362,6 +363,30 @@ db.exec(`
   const cols = db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === 'archived_at')) {
     db.exec(`ALTER TABLE media_items ADD COLUMN archived_at INTEGER DEFAULT 0`);
+  }
+}
+
+// SEC-6: earlier builds stored Prowlarr's proxied links with `?apikey=<key>` and synced them to peers.
+// Strip API keys from already-stored torrent links once per start (cheap: only rows that still match are touched).
+{
+  const targets: Array<[string, string]> = [
+    ['torrent_index', 'torrent_url'],
+    ['curated_playlist_items', 'best_torrent_url'],
+  ];
+  for (const [table, col] of targets) {
+    try {
+      const rows = db
+        .prepare(`SELECT rowid AS rid, ${col} AS url FROM ${table} WHERE ${col} LIKE '%api%key%'`)
+        .all() as Array<{ rid: number; url: string }>;
+      if (rows.length === 0) continue;
+      const upd = db.prepare(`UPDATE ${table} SET ${col} = ? WHERE rowid = ?`);
+      for (const r of rows) {
+        const clean = redactSecretUrl(String(r.url || ''));
+        if (clean !== r.url) upd.run(clean, r.rid);
+      }
+    } catch {
+      // never block startup on the scrub
+    }
   }
 }
 
