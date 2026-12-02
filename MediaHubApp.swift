@@ -342,6 +342,14 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             var connectedOnce = false
             var consecutiveMisses = 0
             var consecutiveDisconnects = 0
+            var wasPaused = false
+            var completedPosted = false
+            var postedPos: Double = -1
+            var lastPostAt = Date.distantPast
+            // Read mpv every 3s, but only post to the hub on pause, seek, completion, stop, or every 15s
+            // while the position moves: each post is fanned out to the Peer Mesh by the hub.
+            let postInterval: TimeInterval = 15
+            let seekJumpSec: Double = 10
 
             for _ in 0..<25 {
                 if FileManager.default.fileExists(atPath: sockPath) { break }
@@ -352,9 +360,11 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                 let probe = self.queryMpvNumber(socketPath: sockPath, prop: "time-pos")
                 switch probe {
                 case .value(let pos):
+                    let firstRead = !connectedOnce
                     connectedOnce = true
                     consecutiveMisses = 0
                     consecutiveDisconnects = 0
+                    let prevPos = lastPos
                     lastPos = pos
                     if case .value(let d) = self.queryMpvNumber(socketPath: sockPath, prop: "duration"), d > 0 {
                         lastDur = d
@@ -363,7 +373,22 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                         reachedEof = true
                     }
                     let doneNow = reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur)
-                    self.postLibraryProgress(itemId: itemId, pos: lastPos, dur: lastDur, completed: doneNow ? true : nil, ipcPath: sockPath)
+                    let paused = self.queryMpvBool(socketPath: sockPath, prop: "pause") ?? false
+                    var event: String? = nil
+                    if paused && !wasPaused {
+                        event = "pause"
+                    } else if !firstRead && (pos < prevPos - 1 || pos > prevPos + seekJumpSec) {
+                        event = "seek"
+                    }
+                    wasPaused = paused
+                    let due = !paused && abs(pos - postedPos) >= 1 && Date().timeIntervalSince(lastPostAt) >= postInterval
+                    let newlyCompleted = doneNow && !completedPosted
+                    if firstRead || event != nil || due || newlyCompleted {
+                        self.postLibraryProgress(itemId: itemId, pos: lastPos, dur: lastDur, completed: doneNow ? true : nil, ipcPath: sockPath, event: event)
+                        if doneNow { completedPosted = true }
+                        postedPos = pos
+                        lastPostAt = Date()
+                    }
                 case .transientMiss:
                     // Seek / buffer / async event burst — do NOT abort progress tracking on a transient hiccup!
                     if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof {
@@ -386,7 +411,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             if connectedOnce && (lastPos > 2 || reachedEof) {
                 let finalCompleted = reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur)
                 let finalPos = finalCompleted && lastDur > 0 ? max(lastPos, lastDur) : lastPos
-                self.postLibraryProgress(itemId: itemId, pos: finalPos, dur: lastDur, completed: finalCompleted ? true : nil, ipcPath: sockPath)
+                self.postLibraryProgress(itemId: itemId, pos: finalPos, dur: lastDur, completed: finalCompleted ? true : nil, ipcPath: sockPath, event: "stop")
                 DispatchQueue.main.async { [weak self] in
                     self?.webView?.evaluateJavaScript("window.__mediahubProgressUpdated && window.__mediahubProgressUpdated();", completionHandler: nil)
                 }
@@ -478,7 +503,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return nil
     }
 
-    private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String) {
+    private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String, event: String? = nil) {
         guard let url = URL(string: "http://127.0.0.1:3100/api/hub/library/progress") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -492,6 +517,10 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         ]
         if let c = completed {
             payload["completed"] = c
+        }
+        // "pause" | "seek" | "stop": the hub pushes tagged posts to peers at once and coalesces plain ticks.
+        if let event = event {
+            payload["event"] = event
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req).resume()

@@ -227,52 +227,77 @@ internal sealed class MpvPlayerBridge
         _ = Task.Run(async () =>
         {
             using (proc)
+            using (var ipc = new MpvIpcConnection(pipeName))
             {
                 double lastPos = req.ResumeSec;
                 double lastDur = 0;
                 bool reachedEof = false;
                 bool connectedOnce = false;
                 int consecutiveMisses = 0;
+                bool wasPaused = false;
+                bool completedPosted = false;
+                double postedPos = -1;
+                var sincePost = Stopwatch.StartNew();
 
                 // Wait up to ~9s for mpv to spin up the named pipe
                 for (int i = 0; i < 25; i++)
                 {
                     if (proc.HasExited) break;
-                    double? probe = await QueryMpvNumberAsync(pipeName, "time-pos");
+                    double? probe = await ipc.GetNumberAsync("time-pos");
                     if (probe.HasValue)
                     {
                         connectedOnce = true;
                         lastPos = probe.Value;
-                        double? dur = await QueryMpvNumberAsync(pipeName, "duration");
+                        double? dur = await ipc.GetNumberAsync("duration");
                         if (dur.HasValue && dur.Value > 0) lastDur = dur.Value;
-                        await PostProgressAsync(req.ItemId, lastPos, lastDur, null, fullPipePath);
+                        await PostProgressAsync(req.ItemId, lastPos, lastDur, null, fullPipePath, null);
+                        postedPos = lastPos;
+                        sincePost.Restart();
                         break;
                     }
                     await Task.Delay(350);
                 }
 
-                // Poll every 3 seconds while player is open
+                // Read mpv every 3 seconds over one IPC connection, but only post to the hub on pause, seek,
+                // completion, stop, or every ProgressPostInterval while the position moves (the hub fans posts
+                // out to peers).
                 while (!proc.HasExited)
                 {
                     await Task.Delay(3000);
                     if (proc.HasExited) break;
 
-                    double? pos = await QueryMpvNumberAsync(pipeName, "time-pos");
+                    double? pos = await ipc.GetNumberAsync("time-pos");
                     if (pos.HasValue)
                     {
                         connectedOnce = true;
                         consecutiveMisses = 0;
+                        double prevPos = lastPos;
                         lastPos = pos.Value;
-                        double? dur = await QueryMpvNumberAsync(pipeName, "duration");
+                        double? dur = await ipc.GetNumberAsync("duration");
                         if (dur.HasValue && dur.Value > 0) lastDur = dur.Value;
-                        bool? eof = await QueryMpvBoolAsync(pipeName, "eof-reached");
+                        bool? eof = await ipc.GetBoolAsync("eof-reached");
                         if (eof == true) reachedEof = true;
                         bool doneNow = reachedEof || IsNearCompletion(lastPos, lastDur);
-                        await PostProgressAsync(req.ItemId, lastPos, lastDur, doneNow ? true : null, fullPipePath);
+                        bool paused = await ipc.GetBoolAsync("pause") == true;
+
+                        string? evt = null;
+                        if (paused && !wasPaused) evt = "pause";
+                        else if (lastPos < prevPos - 1 || lastPos > prevPos + SeekJumpSec) evt = "seek";
+                        wasPaused = paused;
+
+                        bool due = !paused && Math.Abs(lastPos - postedPos) >= 1 && sincePost.Elapsed >= ProgressPostInterval;
+                        bool newlyCompleted = doneNow && !completedPosted;
+                        if (evt != null || due || newlyCompleted)
+                        {
+                            await PostProgressAsync(req.ItemId, lastPos, lastDur, doneNow ? true : null, fullPipePath, evt);
+                            if (doneNow) completedPosted = true;
+                            postedPos = lastPos;
+                            sincePost.Restart();
+                        }
                     }
                     else
                     {
-                        bool? eof = await QueryMpvBoolAsync(pipeName, "eof-reached");
+                        bool? eof = await ipc.GetBoolAsync("eof-reached");
                         if (eof == true) reachedEof = true;
                         consecutiveMisses++;
                         // Tolerate transient seek/buffer/event hiccups while the player process is still running.
@@ -285,7 +310,7 @@ internal sealed class MpvPlayerBridge
                 {
                     bool finalCompleted = reachedEof || IsNearCompletion(lastPos, lastDur);
                     double finalPos = finalCompleted && lastDur > 0 ? Math.Max(lastPos, lastDur) : lastPos;
-                    await PostProgressAsync(req.ItemId, finalPos, lastDur, finalCompleted ? true : null, fullPipePath);
+                    await PostProgressAsync(req.ItemId, finalPos, lastDur, finalCompleted ? true : null, fullPipePath, "stop");
                     notifyProgressUpdated();
                 }
             }
@@ -300,127 +325,118 @@ internal sealed class MpvPlayerBridge
         return false;
     }
 
-    private static async Task<double?> QueryMpvNumberAsync(string pipeName, string property)
+    private static readonly TimeSpan ProgressPostInterval = TimeSpan.FromSeconds(15);
+    // Normal playback moves at most ~3 s per poll (6 s at 2x speed); a larger jump is a seek.
+    private const double SeekJumpSec = 10;
+
+    /// <summary>
+    /// One persistent JSON IPC connection to mpv's named pipe. Replies are matched by request_id so
+    /// unsolicited mpv events on the same pipe are skipped. Any failure drops the connection and the next
+    /// call reconnects, which keeps mpv.net's single-instance pipe hand-off working.
+    /// </summary>
+    private sealed class MpvIpcConnection : IDisposable
     {
-        try
+        private readonly string _pipeName;
+        private NamedPipeClientStream? _pipe;
+        private StreamReader? _reader;
+        private int _nextRequestId = 1;
+
+        public MpvIpcConnection(string pipeName) => _pipeName = pipeName;
+
+        public async Task<double?> GetNumberAsync(string property)
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(800, cts.Token);
+            JsonElement? data = await GetPropertyAsync(property);
+            return data is { ValueKind: JsonValueKind.Number } el && el.TryGetDouble(out double val) ? val : null;
+        }
 
-            int reqId = Random.Shared.Next(1000, 999999);
-            string cmd = $"{{\"command\":[\"get_property\",\"{property}\"],\"request_id\":{reqId}}}\n";
-            byte[] cmdBytes = Encoding.UTF8.GetBytes(cmd);
-            await pipe.WriteAsync(cmdBytes, cts.Token);
-            await pipe.FlushAsync(cts.Token);
-
-            using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-            for (int i = 0; i < 16; i++)
+        public async Task<bool?> GetBoolAsync(string property)
+        {
+            JsonElement? data = await GetPropertyAsync(property);
+            if (data is not { } el) return null;
+            return el.ValueKind switch
             {
-                string? line = await reader.ReadLineAsync(cts.Token);
-                if (line == null) break;
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                try
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null
+            };
+        }
+
+        private async Task<JsonElement?> GetPropertyAsync(string property)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
+                if (_pipe == null || _reader == null || !_pipe.IsConnected)
                 {
-                    using var doc = JsonDocument.Parse(line);
-                    if (doc.RootElement.TryGetProperty("event", out _) &&
-                        !doc.RootElement.TryGetProperty("request_id", out _))
+                    Reset();
+                    var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                    try
                     {
-                        continue;
+                        await pipe.ConnectAsync(800, cts.Token);
                     }
-                    if (doc.RootElement.TryGetProperty("request_id", out var ridProp) &&
-                        ridProp.ValueKind == JsonValueKind.Number &&
-                        ridProp.TryGetInt32(out int rid) &&
-                        rid != reqId)
+                    catch
                     {
-                        continue;
+                        pipe.Dispose();
+                        throw;
                     }
-                    if (doc.RootElement.TryGetProperty("data", out var dataProp) &&
-                        dataProp.ValueKind == JsonValueKind.Number &&
-                        dataProp.TryGetDouble(out double val))
-                    {
-                        return val;
-                    }
-                    // If mpv replied with error for this command (not an async event), stop waiting
-                    if (doc.RootElement.TryGetProperty("error", out var errProp) &&
-                        errProp.GetString() != "success")
-                    {
-                        return null;
-                    }
+                    _pipe = pipe;
+                    _reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
                 }
-                catch
+
+                int requestId = _nextRequestId++;
+                string cmd = $"{{\"command\":[\"get_property\",\"{property}\"],\"request_id\":{requestId}}}\n";
+                byte[] cmdBytes = Encoding.UTF8.GetBytes(cmd);
+                await _pipe.WriteAsync(cmdBytes, cts.Token);
+                await _pipe.FlushAsync(cts.Token);
+
+                for (int i = 0; i < 64; i++)
                 {
-                    // Skip malformed or unrelated event lines
+                    string? line = await _reader.ReadLineAsync(cts.Token);
+                    if (line == null) break;
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        var root = doc.RootElement;
+                        // Skip async events and replies to earlier requests that timed out
+                        if (!root.TryGetProperty("request_id", out var rid) ||
+                            rid.ValueKind != JsonValueKind.Number ||
+                            !rid.TryGetInt32(out int gotId) || gotId != requestId)
+                        {
+                            continue;
+                        }
+                        if (root.TryGetProperty("error", out var errProp) && errProp.GetString() != "success")
+                        {
+                            return null; // e.g. property unavailable before the file has loaded
+                        }
+                        return root.TryGetProperty("data", out var dataProp) ? dataProp.Clone() : null;
+                    }
+                    catch (JsonException)
+                    {
+                        // Skip malformed lines
+                    }
                 }
             }
-        }
-        catch
-        {
-            // Pipe closed, busy, or timed out
-        }
-        return null;
-    }
-
-    private static async Task<bool?> QueryMpvBoolAsync(string pipeName, string property)
-    {
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(900));
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(650, cts.Token);
-
-            int reqId = Random.Shared.Next(1000, 999999);
-            string cmd = $"{{\"command\":[\"get_property\",\"{property}\"],\"request_id\":{reqId}}}\n";
-            byte[] cmdBytes = Encoding.UTF8.GetBytes(cmd);
-            await pipe.WriteAsync(cmdBytes, cts.Token);
-            await pipe.FlushAsync(cts.Token);
-
-            using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-            for (int i = 0; i < 12; i++)
+            catch
             {
-                string? line = await reader.ReadLineAsync(cts.Token);
-                if (line == null) break;
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                try
-                {
-                    using var doc = JsonDocument.Parse(line);
-                    if (doc.RootElement.TryGetProperty("event", out _) &&
-                        !doc.RootElement.TryGetProperty("request_id", out _))
-                    {
-                        continue;
-                    }
-                    if (doc.RootElement.TryGetProperty("request_id", out var ridProp) &&
-                        ridProp.ValueKind == JsonValueKind.Number &&
-                        ridProp.TryGetInt32(out int rid) &&
-                        rid != reqId)
-                    {
-                        continue;
-                    }
-                    if (doc.RootElement.TryGetProperty("data", out var dataProp) &&
-                        (dataProp.ValueKind == JsonValueKind.True || dataProp.ValueKind == JsonValueKind.False))
-                    {
-                        return dataProp.GetBoolean();
-                    }
-                    if (doc.RootElement.TryGetProperty("error", out var errProp) &&
-                        errProp.GetString() != "success")
-                    {
-                        return null;
-                    }
-                }
-                catch
-                {
-                    // Skip malformed or unrelated event lines
-                }
+                // Pipe closed, busy, or timed out
             }
+            Reset();
+            return null;
         }
-        catch
+
+        private void Reset()
         {
-            // Pipe closed, busy, or timed out
+            _reader?.Dispose();
+            _reader = null;
+            _pipe?.Dispose();
+            _pipe = null;
         }
-        return null;
+
+        public void Dispose() => Reset();
     }
 
-    private async Task PostProgressAsync(string itemId, double pos, double dur, bool? completed, string ipcPath)
+    private async Task PostProgressAsync(string itemId, double pos, double dur, bool? completed, string ipcPath, string? evt)
     {
         try
         {
@@ -433,6 +449,8 @@ internal sealed class MpvPlayerBridge
                 ["ipcPath"] = ipcPath
             };
             if (completed.HasValue) payload["completed"] = completed.Value;
+            // "pause" | "seek" | "stop": the hub pushes tagged posts to peers at once and coalesces plain ticks.
+            if (evt != null) payload["event"] = evt;
             string body = JsonSerializer.Serialize(payload);
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{_apiBase}/api/hub/library/progress")
             {

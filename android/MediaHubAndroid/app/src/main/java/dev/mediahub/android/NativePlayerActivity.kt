@@ -264,13 +264,14 @@ class NativePlayerActivity : ComponentActivity() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           if (!isPlaying) {
-            pushProgressNow()
+            // Buffering also stops playback; only a user pause (playWhenReady off) is reported as one.
+            pushProgressNow(event = if (player?.playWhenReady == false) "pause" else null)
           }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
           if (playbackState == Player.STATE_ENDED) {
-            pushProgressNow(forceCompleted = true)
+            pushProgressNow(forceCompleted = true, event = "stop")
           }
         }
       },
@@ -293,7 +294,8 @@ class NativePlayerActivity : ComponentActivity() {
     progressSyncJob?.cancel()
     progressSyncJob = lifecycleScope.launch {
       while (isActive) {
-        delay(3000L)
+        // Each post is fanned out to the Peer Mesh by the hub; pauses, stops and the end post at once.
+        delay(PROGRESS_SYNC_INTERVAL_MS)
         val p = player ?: continue
         if (p.isPlaying) {
           pushProgressNow()
@@ -302,7 +304,7 @@ class NativePlayerActivity : ComponentActivity() {
     }
   }
 
-  private fun pushProgressNow(forceCompleted: Boolean = false) {
+  private fun pushProgressNow(forceCompleted: Boolean = false, event: String? = null) {
     if (itemId.isBlank() || progressHubUrl.isBlank()) return
     val p = player ?: return
     val posSec = (p.currentPosition / 1000L).coerceAtLeast(0L)
@@ -318,6 +320,7 @@ class NativePlayerActivity : ComponentActivity() {
       put("positionSec", if (forceCompleted && durSec > 0) durSec else posSec)
       put("durationSec", durSec)
       if (forceCompleted) put("completed", true)
+      if (event != null) put("event", event)
       put("source", "pixel-exo")
     }.toString()
 
@@ -389,14 +392,14 @@ class NativePlayerActivity : ComponentActivity() {
 
   override fun onPause() {
     super.onPause()
-    pushProgressNow()
+    pushProgressNow(event = if (isInPictureInPictureMode) null else "pause")
     if (!isInPictureInPictureMode) {
       player?.pause()
     }
   }
 
   override fun onDestroy() {
-    pushProgressNow()
+    pushProgressNow(event = "stop")
     progressSyncJob?.cancel()
     mediaSession?.release()
     mediaSession = null
@@ -427,6 +430,7 @@ class NativePlayerActivity : ComponentActivity() {
   }
 
   companion object {
+    private const val PROGRESS_SYNC_INTERVAL_MS = 15_000L
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     const val EXTRA_ITEM_ID = "item_id"
     const val EXTRA_TITLE = "title"

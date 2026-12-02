@@ -11,6 +11,8 @@ interface Props {
 }
 
 const RATES = [1, 1.25, 1.5, 1.75, 2];
+// Progress is reported at most this often while playing; pause and track end are reported at once.
+const PROGRESS_SYNC_INTERVAL_MS = 15000;
 
 export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, onClose }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -45,7 +47,7 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
 
   if (!track) return null;
 
-  const syncProgress = (pos: number, dur: number, completed?: boolean) => {
+  const syncProgress = (pos: number, dur: number, completed?: boolean, event?: 'pause' | 'stop') => {
     if (!track.itemId) return;
     apiFetch('/api/hub/library/progress', {
       method: 'POST',
@@ -54,6 +56,7 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
         positionSec: Math.floor(pos),
         durationSec: Math.floor(dur),
         ...(typeof completed === 'boolean' ? { completed } : {}),
+        ...(event ? { event } : {}),
         source: 'web',
       }),
     }).catch(() => {});
@@ -79,7 +82,7 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
           const t = e.currentTarget.currentTime;
           const d = e.currentTarget.duration || duration;
           setCurrentTime(t);
-          if (Date.now() - lastSyncRef.current > 10000 && t > 5) {
+          if (!e.currentTarget.paused && Date.now() - lastSyncRef.current > PROGRESS_SYNC_INTERVAL_MS && t > 5) {
             lastSyncRef.current = Date.now();
             syncProgress(t, d);
           }
@@ -88,14 +91,16 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
         onPlay={() => setPlaying(true)}
         onPause={(e) => {
           setPlaying(false);
-          syncProgress(e.currentTarget.currentTime, e.currentTarget.duration || duration);
+          if (e.currentTarget.ended) return; // onEnded reports the finished track
+          lastSyncRef.current = Date.now();
+          syncProgress(e.currentTarget.currentTime, e.currentTarget.duration || duration, undefined, 'pause');
         }}
         onEnded={(e) => {
           const d = e.currentTarget.duration || duration;
+          syncProgress(d, d, true, 'stop');
           if (index < queue.length - 1) {
             onSelectIndex(index + 1);
           } else {
-            syncProgress(d, d, true);
             setPlaying(false);
           }
         }}
