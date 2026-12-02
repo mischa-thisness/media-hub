@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  MediaHub daemon LaunchAgent template.
+  scripts/setup-macos.sh copies this file to ~/Library/LaunchAgents/com.mediahub.daemon.plist, fills the
+  @PLACEHOLDER@ values with absolute paths through plutil, and loads it with `launchctl bootstrap gui/<uid>`.
+  Do not install this template by hand.
+
+  KeepAlive restarts node after a crash or any non-zero exit (for example when another daemon already holds
+  the data-directory lock), at most once every ThrottleInterval seconds. A clean exit is not restarted.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mediahub.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@NODE_BIN@</string>
+    <string>@SERVER_ENTRY@</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@SERVER_DIR@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>@PATH@</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG_FILE@</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_FILE@</string>
+</dict>
+</plist>

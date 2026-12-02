@@ -208,7 +208,8 @@ media-hub/
 │   └── media-hub/SKILL.md          # Portable cross-agent skill definition
 ├── windows/MediaHubApp/            # Native C# / .NET 8 WinForms + Edge WebView2 shell
 ├── MediaHubApp.swift               # Native macOS Swift WKWebView shell
-├── scripts/                        # build-app.sh, build-windows.ps1, build-tvos.sh, install-tvos-autorefresh.sh, make_tvos_assets.swift, setup-windows.ps1
+├── macos/com.mediahub.daemon.plist # LaunchAgent template installed by scripts/setup-macos.sh
+├── scripts/                        # build-app.sh, setup-macos.sh, build-windows.ps1, build-tvos.sh, install-tvos-autorefresh.sh, make_tvos_assets.swift, setup-windows.ps1
 ├── config/secrets.example.json     # Runtime secrets template (stored outside Git)
 ├── llms.txt                        # Machine-readable AI discovery index
 ├── AGENTS.md                       # Coding-agent quick workspace context
@@ -231,9 +232,16 @@ media-hub/
 ```bash
 git clone https://github.com/mischa-thisness/media-hub.git
 cd media-hub
-chmod +x scripts/build-app.sh
+chmod +x scripts/build-app.sh scripts/setup-macos.sh
 ./scripts/build-app.sh
+# Then add your free TMDB API key to ~/Library/Application Support/MediaHub/secrets.json
 ```
+
+`build-app.sh` builds the server, web UI and `/Applications/MediaHub.app`, then runs `scripts/setup-macos.sh --register-daemon`. That creates the data and `~/Media` folders and a `secrets.json` template (an existing one is kept). It also installs the `com.mediahub.daemon` LaunchAgent from [`macos/com.mediahub.daemon.plist`](macos/com.mediahub.daemon.plist) and starts it. The agent runs `node server/dist/index.js` from this checkout at login, restarts it after a crash and logs to `~/Library/Logs/MediaHub/daemon.log`. A LaunchAgent you installed earlier is replaced and kept as `com.mediahub.daemon.plist.bak`. Moving the checkout or switching Node versions means running `scripts/setup-macos.sh --register-daemon` again.
+
+- Set `MEDIAHUB_SKIP_LAUNCHAGENT=1` when running `build-app.sh` to manage the daemon yourself.
+- If nothing answers on `:3100` when MediaHub.app opens, the app restarts the LaunchAgent. If there is no LaunchAgent, or it does not come up, the app starts `node` from this checkout itself and stops it again when you quit.
+- To remove the daemon: `launchctl bootout gui/$(id -u)/com.mediahub.daemon && rm ~/Library/LaunchAgents/com.mediahub.daemon.plist`.
 
 ### Windows 10 / 11 (x64 & ARM64)
 ```powershell

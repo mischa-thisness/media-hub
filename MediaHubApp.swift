@@ -51,8 +51,18 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var webView: WKWebView!
     private var popouts: [PopoutWindowController] = []
     private let hubOrigin = "http://localhost:3100"
-    private let gameApprovalsPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/MediaHub/game-launch-approvals.json")
+    /// Same rule as the server (platform.ts): MEDIAHUB_DATA_DIR wins, else ~/Library/Application Support/MediaHub.
+    private let dataDir: String = {
+        let env = ProcessInfo.processInfo.environment["MEDIAHUB_DATA_DIR"] ?? ""
+        if !env.isEmpty {
+            return URL(fileURLWithPath: env).standardizedFileURL.path
+        }
+        return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/MediaHub")
+    }()
+    private var gameApprovalsPath: String { (dataDir as NSString).appendingPathComponent("game-launch-approvals.json") }
     private var gameLaunchPromptOpen = false
+    /// node started by this app when no daemon answered (no LaunchAgent, or it failed); stopped on quit.
+    private var ownedDaemon: Process?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ensureDaemonsReady()
@@ -74,28 +84,127 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return true
     }
 
-    private func ensureDaemonsReady() {
-        let sem = DispatchSemaphore(value: 0)
-        var healthy = false
-        if let url = URL(string: "http://127.0.0.1:3100/api/hub/health") {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 1.0
-            URLSession.shared.dataTask(with: req) { _, resp, _ in
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                    healthy = true
-                }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 1.2)
+    func applicationWillTerminate(_ notification: Notification) {
+        if let proc = ownedDaemon, proc.isRunning {
+            proc.terminate()
         }
-        if !healthy {
+    }
+
+    private func isDaemonHealthy() -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/health") else { return false }
+        final class Flag { var value = false }
+        let healthy = Flag()
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.0
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                healthy.value = true
+            }
+            sem.signal()
+        }.resume()
+        // Read the flag only after the handler signalled; a timed-out wait reports "not healthy".
+        return sem.wait(timeout: .now() + 1.2) == .success && healthy.value
+    }
+
+    private func waitForDaemon(seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if isDaemonHealthy() { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return isDaemonHealthy()
+    }
+
+    /// Makes sure something answers on :3100 before the window loads, like DaemonManager.EnsureDaemonReady on
+    /// Windows: (1) a daemon is already up, (2) restart the com.mediahub.daemon LaunchAgent if it is installed,
+    /// (3) otherwise start `node server/dist/index.js` from this checkout and stop it again when the app quits.
+    private func ensureDaemonsReady() {
+        if isDaemonHealthy() { return }
+
+        let agentPlist = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.mediahub.daemon.plist")
+        if FileManager.default.fileExists(atPath: agentPlist) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             p.arguments = ["kickstart", "-k", "gui/\(getuid())/com.mediahub.daemon"]
-            try? p.run()
-            p.waitUntilExit()
-            Thread.sleep(forTimeInterval: 1.0)
+            if (try? p.run()) != nil {
+                p.waitUntilExit()
+                if waitForDaemon(seconds: 6.0) { return }
+            }
         }
+
+        startOwnedDaemon()
+    }
+
+    private func locateServerEntry() -> String? {
+        var dirs: [String] = []
+        if let env = ProcessInfo.processInfo.environment["MEDIAHUB_SERVER_DIR"], !env.isEmpty {
+            dirs.append(env)
+        }
+        if let recorded = Bundle.main.object(forInfoDictionaryKey: "MediaHubServerDir") as? String, !recorded.isEmpty {
+            dirs.append(recorded)
+        }
+        if let resources = Bundle.main.resourcePath {
+            dirs.append((resources as NSString).appendingPathComponent("server"))
+        }
+        for dir in dirs {
+            let entry = ((dir as NSString).appendingPathComponent("dist") as NSString).appendingPathComponent("index.js")
+            if FileManager.default.fileExists(atPath: entry) { return entry }
+        }
+        return nil
+    }
+
+    private func locateNode() -> String? {
+        var candidates: [String] = []
+        if let env = ProcessInfo.processInfo.environment["MEDIAHUB_NODE"], !env.isEmpty {
+            candidates.append(env)
+        }
+        if let recorded = Bundle.main.object(forInfoDictionaryKey: "MediaHubNodePath") as? String, !recorded.isEmpty {
+            candidates.append(recorded)
+        }
+        // Apps opened from Finder get launchd's bare PATH, so also try the usual install locations.
+        candidates.append(contentsOf: ["/opt/homebrew/bin/node", "/usr/local/bin/node"])
+        for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+            candidates.append((String(dir) as NSString).appendingPathComponent("node"))
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private func startOwnedDaemon() {
+        guard let entry = locateServerEntry(), let node = locateNode() else {
+            NSLog("MediaHub: no daemon on :3100 and no server/dist/index.js or node to start one. Run scripts/build-app.sh.")
+            return
+        }
+        let serverDir = ((entry as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/MediaHub")
+        let logPath = (logDir as NSString).appendingPathComponent("daemon.log")
+        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: node)
+        proc.arguments = [entry]
+        proc.currentDirectoryURL = URL(fileURLWithPath: serverDir)
+        var env = ProcessInfo.processInfo.environment
+        let nodeDir = (node as NSString).deletingLastPathComponent
+        env["PATH"] = "\(nodeDir):/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        if let log = FileHandle(forWritingAtPath: logPath) {
+            log.seekToEndOfFile()
+            proc.standardOutput = log
+            proc.standardError = log
+        }
+        do {
+            try proc.run()
+            ownedDaemon = proc
+        } catch {
+            NSLog("MediaHub: could not start \(node) \(entry): \(error.localizedDescription)")
+            return
+        }
+        _ = waitForDaemon(seconds: 10.0)
     }
 
     private func setupMenuBar() {

@@ -59,6 +59,14 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
+# Tell the app where this checkout's server and node live, so it can start the daemon itself when the
+# LaunchAgent is missing or does not come up (see ensureDaemonsReady in MediaHubApp.swift).
+plutil -replace MediaHubServerDir -string "$ROOT/server" "$APP_BUNDLE/Contents/Info.plist"
+NODE_PATH_FOR_APP="$(command -v node || true)"
+if [[ -n "$NODE_PATH_FOR_APP" ]]; then
+  plutil -replace MediaHubNodePath -string "$NODE_PATH_FOR_APP" "$APP_BUNDLE/Contents/Info.plist"
+fi
+
 TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/MediaHubApp.XXXXXX")"
 trap 'rm -f "$TMP_BIN"' EXIT
 swiftc -O -target arm64-apple-macosx14.0 \
@@ -73,12 +81,14 @@ chmod 755 "$APP_BUNDLE/Contents/MacOS/MediaHubApp"
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> Restarting com.mediahub.daemon..."
-UID_NUM="$(id -u)"
-if [[ -f "$PLIST" ]]; then
-  launchctl bootout "gui/$UID_NUM/com.mediahub.daemon" 2>/dev/null || true
-  sleep 0.4
-  launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+# Install (or refresh) the com.mediahub.daemon LaunchAgent from macos/com.mediahub.daemon.plist and restart it.
+# Set MEDIAHUB_SKIP_LAUNCHAGENT=1 to manage the daemon yourself; the app then starts node on its own when
+# nothing answers on :3100.
+if [[ "${MEDIAHUB_SKIP_LAUNCHAGENT:-0}" == "1" ]]; then
+  echo "==> MEDIAHUB_SKIP_LAUNCHAGENT=1: leaving $PLIST alone."
+else
+  echo "==> Installing and restarting com.mediahub.daemon..."
+  bash "$ROOT/scripts/setup-macos.sh" --register-daemon --server-dir "$ROOT/server"
 fi
 
 echo "==> Done! Launch /Applications/MediaHub.app or press ⌘R."

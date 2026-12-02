@@ -73,6 +73,41 @@ jobs:
           print('PII audit passed: 0 leaks.')
           PY
 
+  macos-native:
+    name: macOS Shell, LaunchAgent & Server Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Runs the IS_MAC branches of the server (Trash, IINA arguments, APFS clone) that Ubuntu skips.
+      - name: Install, build & test server on macOS
+        working-directory: server
+        run: |
+          npm ci
+          npm test
+
+      - name: Type-check Swift shell and icon generator
+        run: |
+          swiftc -typecheck MediaHubApp.swift
+          swiftc -typecheck make_icon.swift
+
+      # /bin/bash is the bash 3.2 that ships with macOS; build-app.sh and setup-macos.sh must parse with it.
+      - name: Check macOS scripts with the system bash
+        run: |
+          /bin/bash -n scripts/build-app.sh
+          /bin/bash -n scripts/setup-macos.sh
+
+      - name: Render and lint the LaunchAgent plist
+        run: |
+          /bin/bash scripts/setup-macos.sh --render-plist "$RUNNER_TEMP/com.mediahub.daemon.plist"
+          plutil -lint "$RUNNER_TEMP/com.mediahub.daemon.plist"
+          test "$(plutil -extract Label raw "$RUNNER_TEMP/com.mediahub.daemon.plist")" = "com.mediahub.daemon"
+          test "$(plutil -extract ProgramArguments.1 raw "$RUNNER_TEMP/com.mediahub.daemon.plist")" = "$GITHUB_WORKSPACE/server/dist/index.js"
+
   windows-native:
     name: Windows Native Desktop Shell (x64 & ARM64)
     runs-on: windows-latest
