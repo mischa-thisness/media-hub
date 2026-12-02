@@ -1286,6 +1286,82 @@ function diffSyncPayload(payload: LocalSyncPayload, current: SyncFingerprints, c
   return out as LocalSyncPayload;
 }
 
+// --- Sync batching (COR-24) ---
+// Receivers parse /remote/sync bodies with express.json({ limit: '2mb' }), so a large state (first sync, the
+// periodic full resend, a peer that was offline for long) is split into several exchanges instead of one body
+// that would be answered with 413. Responses are paged the same way: a response with more: true is followed
+// by another request that acks it. Only records that were actually delivered are marked as confirmed.
+
+/** Upper bound for one sync body; leaves headroom under the receiver's 2 MB JSON limit. */
+const SYNC_BATCH_MAX_BYTES = 1_500_000;
+/** Also keeps a batch's tombstones under the receiver's MAX_TOMBSTONES_PER_SYNC. */
+const SYNC_BATCH_MAX_RECORDS = 1000;
+/** Requests one peer gets per sync round at most; whatever is left goes out in the next round. */
+const MAX_SYNC_EXCHANGES_PER_ROUND = 200;
+/** Batches follow the order applyIncomingSyncPayload merges sections in. */
+const SYNC_BATCH_ORDER: SyncSection[] = ['playback', 'watchlist', 'ratings', 'tombstones', 'archivedItems'];
+
+/** Batch size in bytes: SYNC_BATCH_MAX_BYTES, or lower via MEDIAHUB_PEER_SYNC_BATCH_BYTES (at least 1 KiB). */
+function resolveSyncBatchBytes(): number {
+  const n = Number(process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES);
+  if (!Number.isFinite(n) || n <= 0) return SYNC_BATCH_MAX_BYTES;
+  return Math.max(1024, Math.min(SYNC_BATCH_MAX_BYTES, Math.floor(n)));
+}
+
+function emptySyncSections(payload: LocalSyncPayload): LocalSyncPayload {
+  const out: any = { ...payload };
+  for (const section of SYNC_SECTIONS) out[section] = [];
+  return out as LocalSyncPayload;
+}
+
+/** Splits a payload into batches whose JSON stays under maxBytes (a single larger record travels alone). */
+function splitSyncPayload(payload: LocalSyncPayload, maxBytes: number): LocalSyncPayload[] {
+  const overhead =
+    Buffer.byteLength(JSON.stringify({ ...emptySyncSections(payload), syncVersion: STATE_SYNC_VERSION, ack: '' })) + 256;
+  const batches: LocalSyncPayload[] = [];
+  let cur = emptySyncSections(payload);
+  let bytes = overhead;
+  let count = 0;
+  for (const section of SYNC_BATCH_ORDER) {
+    for (const rec of (payload as any)[section] as any[]) {
+      const size = Buffer.byteLength(JSON.stringify(rec)) + 1;
+      if (count > 0 && (bytes + size > maxBytes || count >= SYNC_BATCH_MAX_RECORDS)) {
+        batches.push(cur);
+        cur = emptySyncSections(payload);
+        bytes = overhead;
+        count = 0;
+      }
+      ((cur as any)[section] as any[]).push(rec);
+      bytes += size;
+      count++;
+    }
+  }
+  batches.push(cur);
+  return batches;
+}
+
+/** A copy of `confirmed` (or empty maps) plus the current fingerprint of every record in `batch`. */
+function confirmSyncBatch(
+  confirmed: SyncFingerprints | null,
+  current: SyncFingerprints,
+  batch: LocalSyncPayload
+): SyncFingerprints {
+  const out = {} as SyncFingerprints;
+  for (const section of SYNC_SECTIONS) {
+    const map = new Map(confirmed?.[section] ?? []);
+    for (const rec of (batch as any)[section] as any[]) {
+      const id = syncRecordId(section, rec);
+      const fp = current[section].get(id);
+      if (fp !== undefined) map.set(id, fp);
+    }
+    out[section] = map;
+  }
+  return out;
+}
+
+/** Last state-sync outcome per configured peer, reported by getPeerMeshSummary (COR-24). */
+const stateSyncStatus = new Map<string, { lastAttemptAt: number; lastError: string | null }>();
+
 /** What we last delivered to each configured peer (our POST bodies). */
 const outboundSyncState = new Map<string, { fingerprints: SyncFingerprints; peerEpoch: string; fullAt: number }>();
 /** Cursor of each configured peer's last response we merged (acked in the next request). */
@@ -1317,7 +1393,17 @@ function buildSyncResponseFor(requesterKey: string, body: any): Record<string, a
   }
   const fingerprints = fingerprintSyncPayload(localPayload);
   const cursor = crypto.randomBytes(9).toString('base64url');
-  state.pending = { cursor, fingerprints };
+  // COR-24: a large delta is paged; the requester acks this page and asks again for the rest.
+  const batches = splitSyncPayload(
+    diffSyncPayload(localPayload, fingerprints, state.base?.fingerprints ?? null),
+    resolveSyncBatchBytes()
+  );
+  const page = batches[0];
+  const more = batches.length > 1;
+  state.pending = {
+    cursor,
+    fingerprints: more ? confirmSyncBatch(state.base?.fingerprints ?? null, fingerprints, page) : fingerprints,
+  };
   servedSyncState.set(requesterKey, state);
   while (servedSyncState.size > MAX_SERVED_SYNC_STATES) {
     const oldest = servedSyncState.keys().next().value;
@@ -1325,11 +1411,12 @@ function buildSyncResponseFor(requesterKey: string, body: any): Record<string, a
     servedSyncState.delete(oldest);
   }
   return {
-    ...diffSyncPayload(localPayload, fingerprints, state.base?.fingerprints ?? null),
+    ...page,
     syncVersion: STATE_SYNC_VERSION,
     cursor,
     epoch: getLibraryEpoch(),
     delta: Boolean(state.base),
+    more,
   };
 }
 
@@ -1406,8 +1493,11 @@ async function runStateSyncWithPeers(): Promise<StateSyncResult> {
   let tombstonesApplied = 0;
   let archivedMerged = 0;
 
+  const batchBytes = resolveSyncBatchBytes();
+
   await Promise.all(
     peers.map(async (peer) => {
+      const status = { lastAttemptAt: Date.now(), lastError: null as string | null };
       try {
         const now = Date.now();
         let sent = outboundSyncState.get(peer.name);
@@ -1420,59 +1510,82 @@ async function runStateSyncWithPeers(): Promise<StateSyncResult> {
           inboundSyncAck.delete(peer.name);
           ack = undefined;
         }
-        const body = {
-          ...diffSyncPayload(localPayload, localFingerprints, sent?.fingerprints ?? null),
-          syncVersion: STATE_SYNC_VERSION,
-          ack: ack?.cursor ?? '',
-        };
-        const resp = await peerFetch(
-          peer,
-          '/api/hub/peer/remote/sync',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          },
-          15000
-        );
-        if (!resp.ok) {
-          await discardBody(resp);
-          return;
+        // COR-24: the delta goes out in batches that fit the receiver's body limit, followed by empty requests
+        // while the peer's responses say more: true.
+        const batches = splitSyncPayload(diffSyncPayload(localPayload, localFingerprints, sent?.fingerprints ?? null), batchBytes);
+        let confirmed: SyncFingerprints | null = sent?.fingerprints ?? null;
+        let peerEpoch = sent?.peerEpoch ?? '';
+        const fullAt = sent?.fullAt ?? now;
+        let peerHasMore = false;
+        let mergedLegacyState = false;
+        for (let i = 0; i < MAX_SYNC_EXCHANGES_PER_ROUND && (i < batches.length || peerHasMore); i++) {
+          const batch = i < batches.length ? batches[i] : emptySyncSections(localPayload);
+          const body = { ...batch, syncVersion: STATE_SYNC_VERSION, ack: ack?.cursor ?? '' };
+          const resp = await peerFetch(
+            peer,
+            '/api/hub/peer/remote/sync',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            },
+            15000
+          );
+          if (!resp.ok) {
+            await discardBody(resp);
+            throw new Error(resp.status === 413 ? 'HTTP 413 (sync batch larger than the peer accepts)' : `HTTP ${resp.status}`);
+          }
+          const remoteState = (await resp.json()) as any;
+          const isV2 = Number(remoteState?.syncVersion ?? 0) >= STATE_SYNC_VERSION;
+          // The peer merged this batch. Remember what it now holds, unless its database changed identity.
+          const epoch = String(remoteState?.epoch || '');
+          const epochChanged = Boolean(peerEpoch && epoch && peerEpoch !== epoch);
+          if (epochChanged) {
+            outboundSyncState.delete(peer.name);
+          } else if (i < batches.length) {
+            if (epoch) peerEpoch = epoch;
+            // After the last batch the peer holds everything we have; the exact map also drops deleted records.
+            confirmed = i === batches.length - 1 ? localFingerprints : confirmSyncBatch(confirmed, localFingerprints, batch);
+            outboundSyncState.set(peer.name, { fingerprints: confirmed, peerEpoch, fullAt });
+          }
+          // A hub without delta sync answers every request with its full state; merging it once is enough.
+          if (isV2 || !mergedLegacyState) {
+            // The response is data from another machine: its tombstones are queued for approval like any
+            // other removal request unless this peer entry opts in with "autoApplyRemovals": true.
+            const merged = await applyIncomingSyncPayload(remoteState, peer.name, {
+              identity: `peer-pull:${peer.name}`,
+              identityLabel: `peer:${peer.name}`,
+              removalMode: peer.autoApplyRemovals ? 'auto' : 'queue',
+            });
+            mergedLegacyState = !isV2;
+            playbackMerged += merged.playbackMerged;
+            watchlistMerged += merged.watchlistMerged;
+            ratingsMerged += merged.ratingsMerged;
+            tombstonesApplied += merged.tombstonesApplied;
+            archivedMerged += merged.archivedMerged;
+          }
+          if (isV2 && remoteState?.cursor) {
+            ack = {
+              cursor: String(remoteState.cursor),
+              fullAt: remoteState.delta && ack ? ack.fullAt : now,
+            };
+            inboundSyncAck.set(peer.name, ack);
+          } else {
+            inboundSyncAck.delete(peer.name);
+            ack = undefined;
+          }
+          peerHasMore = isV2 && remoteState?.more === true && Boolean(ack);
+          // A replaced peer database gets a full send in the next round.
+          if (epochChanged) break;
         }
-        const remoteState = (await resp.json()) as any;
-        // The peer merged our body. Remember what it now holds, unless its database changed identity.
-        const peerEpoch = String(remoteState?.epoch || '');
-        if (sent && sent.peerEpoch && peerEpoch && sent.peerEpoch !== peerEpoch) {
-          outboundSyncState.delete(peer.name);
-        } else {
-          outboundSyncState.set(peer.name, { fingerprints: localFingerprints, peerEpoch, fullAt: sent?.fullAt ?? now });
-        }
-        // The response is data from another machine: its tombstones are queued for approval like any
-        // other removal request unless this peer entry opts in with "autoApplyRemovals": true.
-        const merged = await applyIncomingSyncPayload(remoteState, peer.name, {
-          identity: `peer-pull:${peer.name}`,
-          identityLabel: `peer:${peer.name}`,
-          removalMode: peer.autoApplyRemovals ? 'auto' : 'queue',
-        });
-        if (Number(remoteState?.syncVersion ?? 0) >= STATE_SYNC_VERSION && remoteState?.cursor) {
-          inboundSyncAck.set(peer.name, {
-            cursor: String(remoteState.cursor),
-            fullAt: remoteState.delta && ack ? ack.fullAt : now,
-          });
-        } else {
-          inboundSyncAck.delete(peer.name);
-        }
-        playbackMerged += merged.playbackMerged;
-        watchlistMerged += merged.watchlistMerged;
-        ratingsMerged += merged.ratingsMerged;
-        tombstonesApplied += merged.tombstonesApplied;
-        archivedMerged += merged.archivedMerged;
         syncedPeers++;
         const cacheEntry = peerCache.get(peer.name);
         if (cacheEntry) cacheEntry.lastSyncAt = Date.now();
-      } catch {
-        // peer offline
+      } catch (err: any) {
+        // Peer offline or refusing the sync: shown in the mesh summary instead of failing silently.
+        status.lastError = String(err?.message || err || 'Sync failed');
       }
+      stateSyncStatus.set(peer.name, status);
     })
   );
 
@@ -2535,6 +2648,9 @@ export function getPeerMeshSummary() {
       lastSuccessAt: entry?.lastSuccessAt ?? 0,
       lastSyncAt: entry?.lastSyncAt ?? 0,
       error: entry?.error ?? null,
+      // COR-24: why the last state sync with this peer failed (null when it went through).
+      lastSyncAttemptAt: stateSyncStatus.get(p.name)?.lastAttemptAt ?? 0,
+      syncError: stateSyncStatus.get(p.name)?.lastError ?? null,
     };
   });
 
@@ -3636,6 +3752,7 @@ export function resetPeerMeshStateForTests(): void {
   outboundSyncState.clear();
   inboundSyncAck.clear();
   servedSyncState.clear();
+  stateSyncStatus.clear();
   if (stateSyncTimer) clearTimeout(stateSyncTimer);
   stateSyncTimer = null;
   pullJobs.clear();

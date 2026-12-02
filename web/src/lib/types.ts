@@ -646,6 +646,8 @@ export interface PeerNodeStatus {
   lastSuccessAt: number;
   lastSyncAt: number;
   error: string | null;
+  lastSyncAttemptAt?: number;
+  syncError?: string | null;
 }
 
 export interface PullTransferJob {

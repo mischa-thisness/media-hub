@@ -737,6 +737,9 @@ export const OpsCenter: React.FC<Props> = ({
                             ? `${p.itemCount} titles · ${p.episodeCount} episodes · ${formatBytes(p.diskAvailBytes)} free · Synced ${fmtAge(p.lastSyncAt || p.lastSuccessAt)}`
                             : p.error || 'Peer sleeping or Tailscale :8446 unreachable'}
                         </div>
+                        {p.online && p.syncError && (
+                          <div className="text-[10px] text-amber-300 mt-0.5 truncate">State sync failing: {p.syncError}</div>
+                        )}
                       </div>
                       <span className="text-[10px] font-mono text-zinc-500 shrink-0">{p.os || 'peer'}</span>
                     </div>

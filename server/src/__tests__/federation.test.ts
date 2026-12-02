@@ -80,6 +80,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
   let mockPeerPlaybackCalls: Array<{ path: string; body: any }> = [];
   let mockPeerIsLegacy = false;
   let mockCatalogRequests: Array<{ ifNoneMatch: string; status: number }> = [];
+  let mockSyncStatus = 200;
 
   before(async () => {
     mockTorrents = [
@@ -196,6 +197,11 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
               removedCount: parsed.keepWatched === false ? 1 : 0,
             })
           );
+          return;
+        }
+        if (u === '/api/hub/peer/remote/sync' && mockSyncStatus !== 200) {
+          res.writeHead(mockSyncStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'refused' }));
           return;
         }
         if (u === '/api/hub/peer/remote/playback' || u === '/api/hub/peer/remote/sync') {
@@ -1127,5 +1133,78 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       .getAllCachedPeerItems()
       .filter((x) => String(x.id).startsWith('peer:self-peer:cor22_ep_'));
     assert.equal(cached.length, EPISODES);
+  });
+
+  it('COR-24: splits sync bodies and pages sync responses under the batch size, and reports refused syncs', async () => {
+    const db = dbMod.getDb();
+    const keys: string[] = [];
+    for (let i = 1; i <= 40; i++) {
+      const id = `cor24_mov_${String(i).padStart(2, '0')}`;
+      db.prepare(
+        `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at)
+         VALUES (?, 'movie', ?, ?, '2024', ?, ?, 10, 6000, 3)`
+      ).run(id, `Batch Film ${i}`, `batch film ${i}`, 660000 + i, path.join(MEDIA_DIR, 'Movies', `Batch Film ${i}.mkv`));
+      dbMod.upsertPlaybackProgress(id, 100 + i, 6000, false, 'test');
+      keys.push(`tmdb:movie:${660000 + i}`);
+    }
+
+    const prevBatch = process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES;
+    process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES = '2048';
+    try {
+      // Responses: a v2 requester gets pages with more: true and walks them by acking each cursor.
+      const got = new Set<string>();
+      let ack = '';
+      let pages = 0;
+      for (;;) {
+        const r = await rawReq({
+          port: mainPort,
+          method: 'POST',
+          reqPath: '/api/hub/peer/remote/sync',
+          headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nodeName: 'cor24-peer', playback: [], watchlist: [], ratings: [], syncVersion: 2, ack }),
+        });
+        assert.equal(r.status, 200);
+        assert.ok(Buffer.byteLength(r.body) < 4096, `response page too large: ${Buffer.byteLength(r.body)}`);
+        const page = JSON.parse(r.body);
+        for (const p of page.playback) got.add(p.canonicalKey);
+        pages++;
+        ack = page.cursor;
+        if (!page.more) break;
+        assert.ok(pages < 500, 'response paging did not end');
+      }
+      assert.ok(pages > 1);
+      for (const k of keys) assert.ok(got.has(k), k);
+
+      // Requests: a full outbound round is split into bodies under the batch size, and nothing is lost.
+      peerMod.resetPeerMeshStateForTests();
+      mockPeerPlaybackCalls = [];
+      await peerMod.syncStateWithPeers();
+      const sent = mockPeerPlaybackCalls.filter((c) => c.path === '/api/hub/peer/remote/sync');
+      assert.ok(sent.length > 1, `expected several batches, got ${sent.length}`);
+      for (const c of sent) assert.ok(Buffer.byteLength(JSON.stringify(c.body)) <= 2048);
+      const sentKeys = new Set(sent.flatMap((c) => c.body.playback.map((p: any) => p.canonicalKey)));
+      for (const k of keys) assert.ok(sentKeys.has(k), k);
+      const summary = peerMod.getPeerMeshSummary() as any;
+      assert.equal(summary.peers.find((p: any) => p.name === 'remote-mac').syncError, null);
+
+      // A refused sync (here: 413 from an over-full body) is reported instead of being dropped silently,
+      // and the records are sent again once the peer accepts them.
+      dbMod.upsertPlaybackProgress('cor24_mov_01', 4321, 6000, false, 'test');
+      mockSyncStatus = 413;
+      await peerMod.syncStateWithPeers();
+      const failed = (peerMod.getPeerMeshSummary() as any).peers.find((p: any) => p.name === 'remote-mac');
+      assert.match(String(failed.syncError), /413/);
+      assert.ok(failed.lastSyncAttemptAt > 0);
+      mockSyncStatus = 200;
+      mockPeerPlaybackCalls = [];
+      await peerMod.syncStateWithPeers();
+      const retried = mockPeerPlaybackCalls.filter((c) => c.path === '/api/hub/peer/remote/sync');
+      assert.ok(retried.some((c) => c.body.playback.some((p: any) => p.canonicalKey === keys[0] && p.positionSec === 4321)));
+      assert.equal((peerMod.getPeerMeshSummary() as any).peers.find((p: any) => p.name === 'remote-mac').syncError, null);
+    } finally {
+      mockSyncStatus = 200;
+      if (prevBatch === undefined) delete process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES;
+      else process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES = prevBatch;
+    }
   });
 });
