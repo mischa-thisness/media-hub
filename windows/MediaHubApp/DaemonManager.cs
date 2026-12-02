@@ -7,7 +7,13 @@ namespace MediaHubApp;
 internal sealed class DaemonManager : IDisposable
 {
     private const long MaxLogBytes = 5L * 1024L * 1024L;
+    private const string SupervisorMutexName = @"Local\MediaHubDaemonHost";
+    // How long to keep waiting for /api/hub/health when a daemon is evidently already there (port open or
+    // supervisor running) but busy, e.g. during the synchronous initial scan, before ever spawning a second node.
+    private const int BusyDaemonWaitMs = 20000;
     private readonly string _healthUrl;
+    private readonly string _host;
+    private readonly int _port;
     private readonly HttpClient _http;
     private Process? _ownedServerProcess;
     private NativeMethods.ChildProcessJob? _ownedJob;
@@ -15,6 +21,9 @@ internal sealed class DaemonManager : IDisposable
     public DaemonManager(string apiBase = "http://127.0.0.1:3100")
     {
         _healthUrl = $"{apiBase.TrimEnd('/')}/api/hub/health";
+        var baseUri = new Uri(apiBase);
+        _host = baseUri.Host;
+        _port = baseUri.Port;
         _http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(950) };
     }
 
@@ -31,6 +40,49 @@ internal sealed class DaemonManager : IDisposable
         }
     }
 
+    /// <summary>True when something accepts TCP connections on the daemon port (a busy daemon still does).</summary>
+    private bool IsPortAcceptingSync()
+    {
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            return client.ConnectAsync(_host, _port).Wait(500) && client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>True while the headless supervisor started by the MediaHubDaemon task is running.</summary>
+    private static bool IsSupervisorRunning()
+    {
+        try
+        {
+            if (Mutex.TryOpenExisting(SupervisorMutexName, out Mutex? existing))
+            {
+                existing.Dispose();
+                return true;
+            }
+        }
+        catch
+        {
+            // Access denied means it exists but belongs to another security context.
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A daemon that is starting or busy (port open, or supervisor alive) gets a longer grace period
+    /// instead of a duplicate node process. The server also refuses to run twice on one data directory.
+    /// </summary>
+    private bool WaitForBusyDaemon()
+    {
+        if (!IsPortAcceptingSync() && !IsSupervisorRunning()) return false;
+        return WaitForHealthy(BusyDaemonWaitMs);
+    }
+
     /// <summary>
     /// Headless Windows daemon supervisor invoked by the MediaHubDaemon Scheduled Task
     /// (<c>MediaHub.exe --daemon</c>). Runs as a GUI-subsystem WinExe so Windows never creates
@@ -40,7 +92,7 @@ internal sealed class DaemonManager : IDisposable
     /// </summary>
     public static int RunHeadlessDaemon(string? serverDirOverride = null)
     {
-        using var instanceMutex = new Mutex(initiallyOwned: true, name: @"Local\MediaHubDaemonHost", out bool createdNew);
+        using var instanceMutex = new Mutex(initiallyOwned: true, name: SupervisorMutexName, out bool createdNew);
         if (!createdNew)
         {
             return 0;
@@ -73,6 +125,12 @@ internal sealed class DaemonManager : IDisposable
             if (probe.IsHealthySync())
             {
                 WriteLog("MediaHub daemon is already reachable on http://127.0.0.1:3100; exiting duplicate supervisor.");
+                return 0;
+            }
+            // Port open but health slow: a running daemon busy with a scan, not a dead one.
+            if (probe.IsPortAcceptingSync() && probe.WaitForHealthy(BusyDaemonWaitMs))
+            {
+                WriteLog("MediaHub daemon on http://127.0.0.1:3100 answered after a busy wait; exiting duplicate supervisor.");
                 return 0;
             }
         }
@@ -180,6 +238,7 @@ internal sealed class DaemonManager : IDisposable
     public void EnsureDaemonReady()
     {
         if (IsHealthySync()) return;
+        if (WaitForBusyDaemon()) return;
 
         // 1. Try Windows Scheduled Task if the user ran setup-windows.ps1
         try
@@ -201,6 +260,8 @@ internal sealed class DaemonManager : IDisposable
         {
             // No scheduled task registered — fall through to embedded node launch
         }
+        // The task's supervisor may still be booting node (or node may be busy): wait rather than race it.
+        if (WaitForBusyDaemon()) return;
 
         // 2. Spawn server/dist/index.js directly using node.exe (hidden)
         string? serverEntry = LocateServerEntry();
