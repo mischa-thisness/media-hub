@@ -187,7 +187,7 @@ media-hub/
 │       ├── player.ts               # Cross-platform native IINA / mpv JSON IPC controller
 │       ├── db.ts                   # Node 22 built-in node:sqlite schema, library, watchlist & collections
 │       ├── routes/                 # discover.ts, library.ts, catalog.ts, system.ts, torznab.ts, tv.ts
-│       ├── scanner.ts              # Auto-scanner (ffprobe + TMDB + EPUB/audio covers)
+│       ├── scanner.ts              # Auto-scanner (ffprobe + TMDB + EPUB/audio covers; unchanged files are not re-probed, TMDB misses retried weekly)
 │       ├── organizer.ts            # Zero-copy APFS clone / NTFS hardlink organizer & renamer
 │       ├── customSources.ts        # Local Bring-Your-Own Custom Sources, Torznab/JSON/RSS adapters & SSRF validation
 │       ├── bookMirrors.ts          # User-configured direct eBook/PDF mirror search & downloader

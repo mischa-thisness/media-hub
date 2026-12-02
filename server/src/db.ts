@@ -365,6 +365,10 @@ db.exec(`
   if (!cols.some((c) => c.name === 'archived_at')) {
     db.exec(`ALTER TABLE media_items ADD COLUMN archived_at INTEGER DEFAULT 0`);
   }
+  // PERF-1: when the scanner last asked TMDB about an unmatched item, so it retries with a backoff instead of every scan.
+  if (!cols.some((c) => c.name === 'enrich_attempted_at')) {
+    db.exec(`ALTER TABLE media_items ADD COLUMN enrich_attempted_at INTEGER DEFAULT 0`);
+  }
 }
 
 // SEC-6: earlier builds stored Prowlarr's proxied links with `?apikey=<key>` and synced them to peers.

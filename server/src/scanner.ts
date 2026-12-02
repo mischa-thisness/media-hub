@@ -317,9 +317,21 @@ async function extractEpubInfo(filePath: string, itemId: string): Promise<{ titl
   }
 }
 
+/**
+ * Result of one TMDB lookup. `answered` is true when TMDB replied (with or without a match), so a miss can be
+ * remembered; it is false when no key is set or the request failed, and `failed` marks a network/HTTP error.
+ */
+interface TmdbAnswer<T> {
+  meta: T | null;
+  answered: boolean;
+  failed: boolean;
+}
+
+const TMDB_NO_KEY = { meta: null, answered: false, failed: false } as const;
+
 async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
   const key = getVault().tmdbApiKey;
-  if (!key) return null;
+  if (!key) return TMDB_NO_KEY;
   try {
     // Also try splitting CamelCase like VisionQuest -> Vision Quest if direct query returns 0 hits
     const queries = [title];
@@ -346,7 +358,7 @@ async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
         {},
         8000
       );
-      return {
+      const meta = {
         tmdbId: Number(detail.id),
         title: detail.title || detail.name || title,
         year: String(detail.release_date || detail.first_air_date || year).slice(0, 4),
@@ -362,45 +374,106 @@ async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
         poster: detail.poster_path ? `${TMDB_POSTER}${detail.poster_path}` : null,
         backdrop: detail.backdrop_path ? `${TMDB_BACKDROP}${detail.backdrop_path}` : null,
       };
+      return { meta, answered: true, failed: false };
     }
+    return { meta: null, answered: true, failed: false };
   } catch {
-    // ignore TMDB network errors during scan
+    // TMDB network errors during a scan are not a "no match": the item is asked again on a later scan.
+    return { meta: null, answered: false, failed: true };
   }
-  return null;
 }
 
 async function fetchTmdbEpisodeInfo(tmdbShowId: number, season: number, episode: number) {
   const key = getVault().tmdbApiKey;
-  if (!key || !tmdbShowId) return null;
+  if (!key || !tmdbShowId) return TMDB_NO_KEY;
   try {
     const ep = await fetchJson(
       `https://api.themoviedb.org/3/tv/${tmdbShowId}/season/${season}/episode/${episode}?api_key=${key}`,
       {},
       8000
     );
-    return {
+    const meta = {
       title: ep.name || `Episode ${episode}`,
       overview: ep.overview || '',
       still: ep.still_path ? `${TMDB_STILL}${ep.still_path}` : null,
       rating: typeof ep.vote_average === 'number' && ep.vote_average > 0 ? Number(ep.vote_average.toFixed(1)) : null,
       airDate: ep.air_date || '',
     };
-  } catch {
-    return null;
+    return { meta, answered: true, failed: false };
+  } catch (err: any) {
+    // TMDB answers 404 for an episode it does not know: that is a definitive miss, anything else is a failure.
+    const notFound = /HTTP 404\b/.test(String(err?.message ?? ''));
+    return { meta: null, answered: notFound, failed: !notFound };
   }
 }
 
+/** An unmatched movie, show or episode is asked again at most this often (PERF-1). */
+export const TMDB_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+type ScanResult = { scanned: number; addedOrUpdated: number };
+
 let scanning = false;
 let lastScanAt = 0;
+/** Work done by the last finished scan: ffprobe runs and TMDB requests. Exposed for status and tests. */
+let lastScanStats = { probed: 0, tmdbLookups: 0 };
+let currentScan: Promise<ScanResult> | null = null;
+let queuedScan: Promise<ScanResult> | null = null;
 
 export function getScannerStatus() {
-  return { scanning, lastScanAt };
+  return { scanning, lastScanAt, rescanQueued: queuedScan !== null, lastScan: { ...lastScanStats } };
 }
 
-export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpdated: number }> {
-  if (scanning) return { scanned: 0, addedOrUpdated: 0 };
+function startScan(): Promise<ScanResult> {
   scanning = true;
+  currentScan = runScan().finally(() => {
+    scanning = false;
+    currentScan = null;
+  });
+  return currentScan;
+}
+
+/**
+ * Scan every library folder. A request made while a scan runs is not dropped: one follow-up scan is queued
+ * and every caller that asked during the running scan gets that follow-up's result, so files that landed
+ * mid-scan are indexed before the promise resolves.
+ */
+export function scanAllLibraries(): Promise<ScanResult> {
+  if (!currentScan) return startScan();
+  if (!queuedScan) {
+    queuedScan = currentScan
+      .catch(() => undefined)
+      .then(() => {
+        queuedScan = null;
+        return currentScan ?? startScan();
+      });
+  }
+  return queuedScan;
+}
+
+async function runScan(): Promise<ScanResult> {
   const db = getDb();
+  const now = Date.now();
+  const stats = { probed: 0, tmdbLookups: 0 };
+  // TMDB is only asked when a key is set, and not again in this scan once a request has failed (offline).
+  const tmdb = { keySet: !!getVault().tmdbApiKey, offline: false };
+  const canAskTmdb = () => tmdb.keySet && !tmdb.offline;
+  const tmdbRetryDue = (attemptedAt: number) => canAskTmdb() && now - (Number(attemptedAt) || 0) >= TMDB_RETRY_MS;
+  async function askTmdb<T>(lookup: () => Promise<TmdbAnswer<T>>): Promise<TmdbAnswer<T>> {
+    if (!canAskTmdb()) return TMDB_NO_KEY;
+    stats.tmdbLookups++;
+    const answer = await lookup();
+    if (answer.failed) tmdb.offline = true;
+    return answer;
+  }
+  async function runProbe(filePath: string) {
+    stats.probed++;
+    return ffprobeFile(filePath);
+  }
+  const markEnrichAttempt = db.prepare(`UPDATE media_items SET enrich_attempted_at = ? WHERE file_path = ? AND enriched = 0`);
+  /** Remember a definitive TMDB miss so the item is not asked again until TMDB_RETRY_MS has passed. */
+  function rememberTmdbMiss(filePath: string, answer: TmdbAnswer<unknown>) {
+    if (answer.answered && !answer.meta) markEnrichAttempt.run(Date.now(), filePath);
+  }
   const seenPaths = new Set<string>();
   let touched = 0;
 
@@ -443,10 +516,41 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
       enriched = MAX(media_items.enriched, excluded.enriched)
   `);
 
-  const existingByPath = new Map<string, { id: string; mtime_ms: number; enriched: number; tmdb_id: number | null; archived_at: number }>();
-  for (const row of db.prepare(`SELECT id, file_path, mtime_ms, enriched, tmdb_id, COALESCE(archived_at, 0) AS archived_at FROM media_items`).all() as any[]) {
+  const existingByPath = new Map<
+    string,
+    {
+      id: string;
+      mtime_ms: number;
+      size_bytes: number;
+      enriched: number;
+      enrich_attempted_at: number;
+      tmdb_id: number | null;
+      archived_at: number;
+      duration_sec: number;
+      video_codec: string;
+      video_res: string;
+      audio_codec: string;
+    }
+  >();
+  for (const row of db
+    .prepare(
+      `SELECT id, file_path, mtime_ms, COALESCE(size_bytes, 0) AS size_bytes, enriched,
+              COALESCE(enrich_attempted_at, 0) AS enrich_attempted_at, tmdb_id, COALESCE(archived_at, 0) AS archived_at,
+              COALESCE(duration_sec, 0) AS duration_sec, COALESCE(video_codec, '') AS video_codec,
+              COALESCE(video_res, '') AS video_res, COALESCE(audio_codec, '') AS audio_codec
+       FROM media_items`
+    )
+    .all() as any[]) {
     existingByPath.set(row.file_path, row);
   }
+  /** True when the row describes this exact file version (same mtime and size), so its ffprobe data is current. */
+  const isUnchanged = (row: { mtime_ms: number; size_bytes: number } | undefined, st: fs.Stats): row is NonNullable<typeof row> =>
+    !!row && row.mtime_ms === Math.floor(st.mtimeMs) && Number(row.size_bytes) === st.size;
+  /** ffprobe data for a video: reused from the row when the file has not changed and was probed successfully. */
+  const probeVideo = async (filePath: string, row: ReturnType<typeof existingByPath.get>, st: fs.Stats) =>
+    isUnchanged(row, st) && row.duration_sec > 0
+      ? { durationSec: row.duration_sec, videoCodec: row.video_codec, videoRes: row.video_res, audioCodec: row.audio_codec, tags: {} }
+      : runProbe(filePath);
 
   try {
     // --- 1. MOVIES & TV (~/Media/Movies & ~/Media/TV; ~/Downloads/tor is opt-in only!) ---
@@ -483,8 +587,10 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
             const showId = hashId('tv', showVirtualPath);
             const exShow = existingByPath.get(showVirtualPath);
             let tmdbId = exShow?.tmdb_id ?? null;
-            if (!exShow || !exShow.enriched) {
-              const meta = await enrichTmdb('tv', parsed.cleanTitle.replace(/\s+-\s+/g, ': '), parsed.year);
+            // An unmatched show is asked again only after TMDB_RETRY_MS, and never without a TMDB key.
+            if (!exShow || (!exShow.enriched && tmdbRetryDue(exShow.enrich_attempted_at))) {
+              const showAnswer = await askTmdb(() => enrichTmdb('tv', parsed.cleanTitle.replace(/\s+-\s+/g, ': '), parsed.year));
+              const meta = showAnswer.meta;
               tmdbId = meta?.tmdbId ?? null;
               upsertStmt.run(
                 showId,
@@ -515,6 +621,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
                 Math.floor(st.birthtimeMs || st.mtimeMs),
                 meta ? 1 : 0
               );
+              rememberTmdbMiss(showVirtualPath, showAnswer);
               touched++;
             }
             showEntry = { id: showId, title: parsed.cleanTitle, year: parsed.year, folderPath: showVirtualPath, tmdbId };
@@ -525,14 +632,20 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
             }
           }
 
-          if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs) || !existing.enriched) {
+          // Re-process only a new or changed file, or an unmatched episode whose TMDB retry is due. An
+          // unchanged file keeps its stored ffprobe data, so a retry costs TMDB requests only.
+          const epShowTmdbId = showEntry.tmdbId;
+          const epCanLookup = !!epShowTmdbId && parsed.season != null && parsed.episode != null;
+          const epUnchanged = isUnchanged(existing, st);
+          const epLookupDue = !existing || existing.enriched ? epCanLookup : epCanLookup && tmdbRetryDue(existing.enrich_attempted_at);
+          if (!epUnchanged || (!existing.enriched && epLookupDue)) {
             const epId = hashId('ep', filePath);
-            const probe = await ffprobeFile(filePath);
+            const probe = await probeVideo(filePath, existing, st);
             const subs = findSidecarSubtitles(filePath);
-            const epMeta =
-              showEntry.tmdbId && parsed.season != null && parsed.episode != null
-                ? await fetchTmdbEpisodeInfo(showEntry.tmdbId, parsed.season, parsed.episode)
-                : null;
+            const epAnswer = epLookupDue
+              ? await askTmdb(() => fetchTmdbEpisodeInfo(epShowTmdbId!, parsed.season!, parsed.episode!))
+              : TMDB_NO_KEY;
+            const epMeta = epAnswer.meta;
             const epTitle = epMeta?.title || `Episode ${parsed.episode ?? 1}`;
             upsertStmt.run(
               epId,
@@ -563,6 +676,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
               Math.floor(st.birthtimeMs || st.mtimeMs),
               epMeta ? 1 : 0
             );
+            rememberTmdbMiss(filePath, epAnswer);
             rehydrateArchivedItemIfPresent({
               newItemId: epId,
               canonicalKey: buildCanonicalKey({
@@ -590,11 +704,15 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
           }
         } else {
           // Movie
-          if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs) || !existing.enriched) {
+          // Same rule as episodes: an unchanged, unmatched movie is revisited only when its TMDB retry is due.
+          const movieUnchanged = isUnchanged(existing, st);
+          const movieLookupDue = !existing || existing.enriched ? canAskTmdb() : tmdbRetryDue(existing.enrich_attempted_at);
+          if (!movieUnchanged || (!existing.enriched && movieLookupDue)) {
             const movieId = hashId('mov', filePath);
-            const probe = await ffprobeFile(filePath);
+            const probe = await probeVideo(filePath, existing, st);
             const subs = findSidecarSubtitles(filePath);
-            const meta = await enrichTmdb('movie', parsed.cleanTitle, parsed.year);
+            const movieAnswer = movieLookupDue ? await askTmdb(() => enrichTmdb('movie', parsed.cleanTitle, parsed.year)) : TMDB_NO_KEY;
+            const meta = movieAnswer.meta;
             const finalTitle = meta?.title ?? parsed.cleanTitle;
             let poster = meta?.poster ?? null;
             if (!poster) {
@@ -632,6 +750,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
               Math.floor(st.birthtimeMs || st.mtimeMs),
               meta ? 1 : 0
             );
+            rememberTmdbMiss(filePath, movieAnswer);
             rehydrateArchivedItemIfPresent({
               newItemId: movieId,
               canonicalKey: buildCanonicalKey({
@@ -665,7 +784,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
       const existing = existingByPath.get(filePath);
 
       if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
-        const probe = await ffprobeFile(filePath);
+        const probe = await runProbe(filePath);
         const artist = probe.tags.album_artist || probe.tags.artist || path.basename(path.dirname(albumDir)) || 'Unknown Artist';
         const albumTitle = probe.tags.album || path.basename(albumDir) || 'Unknown Album';
         const trackTitle = probe.tags.title || path.basename(filePath, ext);
@@ -765,7 +884,7 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
         const existing = existingByPath.get(primary);
         if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
           const id = hashId('ab', primary);
-          const probe = await ffprobeFile(primary);
+          const probe = await runProbe(primary);
           const title = probe.tags.album || probe.tags.title || path.basename(groupPath, path.extname(groupPath));
           const author = probe.tags.artist || probe.tags.album_artist || 'Audiobook';
           let coverUrl: string | null = null;
@@ -947,11 +1066,54 @@ export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpda
     lastScanAt = Date.now();
     return { scanned: seenPaths.size, addedOrUpdated: touched };
   } finally {
-    scanning = false;
+    lastScanStats = stats;
   }
 }
 
+// Partial-download suffixes (Transmission, qBittorrent, browsers, MediaHub's own peer pulls).
+const PARTIAL_SUFFIXES = ['.part', '.!qb', '.crdownload', '.incomplete', '.tmp'];
+
+/**
+ * True for a watcher event that can never change what a scan indexes: a file inside Transmission's `incom`
+ * staging folder, a partial download, or a hidden entry (walkFiles skips all three). Ignoring them keeps
+ * the piece writes of an active download from starting scans. `filename` is relative to `watchedDir`; an
+ * event without a name is never ignored.
+ */
+export function isIgnoredWatchEvent(watchedDir: string, filename: string | null | undefined, torDir: string = DOWNLOADS_TOR): boolean {
+  if (!filename) return false;
+  const parts = String(filename).split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return false;
+  if (parts.some((p) => p.startsWith('.'))) return true;
+  if (path.resolve(watchedDir) === path.resolve(torDir) && parts[0].toLowerCase() === 'incom') return true;
+  const leaf = parts[parts.length - 1].toLowerCase();
+  return PARTIAL_SUFFIXES.some((suffix) => leaf.endsWith(suffix));
+}
+
+/** A watcher scan starts after this much quiet... */
+const WATCH_QUIET_MS = 2500;
+/** ...but never later than this after the first pending event, so continuous writes cannot starve it... */
+const WATCH_MAX_WAIT_MS = 30_000;
+/** ...and never sooner than this after the previous watcher scan started, so slow writes cannot repeat it. */
+const WATCH_MIN_INTERVAL_MS = 15_000;
+
 let watchTimer: NodeJS.Timeout | null = null;
+let watchPendingSince = 0;
+let lastWatchScanAt = 0;
+
+function scheduleWatchScan() {
+  const now = Date.now();
+  if (!watchPendingSince) watchPendingSince = now;
+  const due = Math.max(Math.min(now + WATCH_QUIET_MS, watchPendingSince + WATCH_MAX_WAIT_MS), lastWatchScanAt + WATCH_MIN_INTERVAL_MS);
+  if (watchTimer) clearTimeout(watchTimer);
+  watchTimer = setTimeout(() => {
+    watchTimer = null;
+    watchPendingSince = 0;
+    lastWatchScanAt = Date.now();
+    // Queued behind a running scan rather than dropped (see scanAllLibraries).
+    scanAllLibraries().catch(() => {});
+  }, Math.max(0, due - now));
+}
+
 export function startLibraryWatcher() {
   const dirs = [
     path.join(MEDIA_ROOT, 'Movies'),
@@ -965,11 +1127,9 @@ export function startLibraryWatcher() {
   for (const d of dirs) {
     fs.mkdirSync(d, { recursive: true });
     try {
-      fs.watch(d, { recursive: true }, () => {
-        if (watchTimer) clearTimeout(watchTimer);
-        watchTimer = setTimeout(() => {
-          scanAllLibraries().catch(() => {});
-        }, 2500);
+      fs.watch(d, { recursive: true }, (_event, filename) => {
+        if (isIgnoredWatchEvent(d, filename == null ? null : String(filename))) return;
+        scheduleWatchScan();
       });
     } catch {
       // ignore watch error on individual folder
