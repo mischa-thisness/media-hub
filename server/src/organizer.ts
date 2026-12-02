@@ -11,7 +11,7 @@ import {
   moveToTrash,
 } from './platform.js';
 import { scanAllLibraries } from './scanner.js';
-import { getActiveTorrentFiles } from './torrentClient.js';
+import { getActiveTorrentFiles, type ActiveTorrentFiles } from './torrentClient.js';
 import { isAdultReleaseTitle } from './torrentIndex.js';
 import { fetchJson, getVault } from './vault.js';
 
@@ -194,6 +194,22 @@ function walkAllFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+/** Every file below dir, including hidden and partial files (the cleanup must see those to stay away). */
+function listEveryFile(dir: string, out: string[] = []): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) listEveryFile(full, out);
+    else out.push(full);
+  }
+  return out;
+}
+
 async function safeTrash(targetPath: string) {
   await moveToTrash(targetPath);
 }
@@ -245,39 +261,97 @@ function migrateSidecarSubtitles(srcVideoPath: string, dstVideoPath: string, kee
   }
 }
 
-async function cleanupEmptyAndJunkFolders(roots: string[]) {
+// Folders setup-windows.ps1 creates inside Downloads/tor for Transmission's incomplete/complete staging.
+const PROTECTED_TOR_DIRS = new Set(['incom', 'comp']);
+// Partial-download suffixes (Transmission, qBittorrent, browsers, MediaHub's own peer pulls).
+const PARTIAL_SUFFIXES = ['.part', '.!qb', '.crdownload', '.incomplete', '.tmp'];
+// Files that never make a release folder worth keeping on their own. Anything else (media of any kind,
+// disc images, archives, ROMs, unknown types) keeps the folder, so the list of media types can never be too short.
+const DISPOSABLE_EXTS = new Set([...JUNK_EXTS, '.jpg', '.jpeg', '.png', '.gif', '.webp', '.sfv', '.md5', '.sha1', '.sha256', '.torrent']);
+const DISPOSABLE_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+
+function isSpamName(base: string): boolean {
+  return base.includes('downloaded from') || base.includes('tracked_by_') || base.includes('readme_first');
+}
+
+function isJunkFile(file: string): boolean {
+  const base = path.basename(file).toLowerCase();
+  return JUNK_EXTS.has(path.extname(base)) || isSpamName(base);
+}
+
+function isDisposableFile(file: string): boolean {
+  const base = path.basename(file).toLowerCase();
+  return DISPOSABLE_NAMES.has(base) || DISPOSABLE_EXTS.has(path.extname(base)) || isSpamName(base);
+}
+
+/** A scene/site .nfo or spam file: marks a folder as a torrent release leftover rather than a user folder. */
+function isReleaseMarker(file: string): boolean {
+  const base = path.basename(file).toLowerCase();
+  return path.extname(base) === '.nfo' || isSpamName(base);
+}
+
+function isPartialFile(file: string): boolean {
+  const base = path.basename(file).toLowerCase();
+  return PARTIAL_SUFFIXES.some((s) => base.endsWith(s));
+}
+
+function pathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return IS_WINDOWS ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInside(child: string, parent: string): boolean {
+  const c = pathKey(child);
+  const p = pathKey(parent);
+  return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+/**
+ * Trashes leftover release folders after the organizer has moved their media out.
+ *
+ * Never touches a folder that belongs to any torrent Transmission knows (downloading, seeding or paused,
+ * whether the torrent's root is the folder, inside it or around it), or that still holds a partial file.
+ * In Downloads/tor a folder goes to the Trash when it holds nothing but disposable files (.nfo, .txt,
+ * images, checksums, site spam); otherwise only its junk files are trashed. In Movies and TV only empty
+ * folders, or folders holding nothing but disposable files including a release .nfo or site-spam file, are trashed;
+ * single files there are never removed, so user notes and shortcuts stay.
+ */
+async function cleanupEmptyAndJunkFolders(roots: string[], torrents: ActiveTorrentFiles): Promise<string[]> {
   const trashed: string[] = [];
+  if (!torrents.ok) return trashed; // unknown torrent state: never guess what is idle
+  const torrentPaths = [...torrents.roots, ...torrents.downloading, ...torrents.seeding];
+
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
+    const isTorRoot = pathKey(root) === pathKey(DOWNLOADS_TOR);
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (entry.name.startsWith('.')) continue;
-      if (root === DOWNLOADS_TOR && entry.name.toLowerCase() === 'incom') continue;
-      const full = path.join(root, entry.name);
+      if (isTorRoot && PROTECTED_TOR_DIRS.has(entry.name.toLowerCase())) continue;
       if (!entry.isDirectory()) continue;
+      const full = path.join(root, entry.name);
 
-      const files = walkAllFiles(full);
-      const hasRealMedia = files.some((f) => {
-        const ext = path.extname(f).toLowerCase();
-        return VIDEO_EXTS.has(ext) || EBOOK_EXTS.has(ext) || AUDIOBOOK_EXTS.has(ext) || ['.flac', '.mp3', '.m4a'].includes(ext);
-      });
-      if (!hasRealMedia) {
-        await safeTrash(full);
-        trashed.push(full);
-      } else {
-        // Inside folders that still hold media, trash obvious torrent site spam files
-        for (const f of files) {
-          const base = path.basename(f).toLowerCase();
-          const ext = path.extname(f).toLowerCase();
-          if (
-            JUNK_EXTS.has(ext) ||
-            base.includes('downloaded from') ||
-            base.includes('tracked_by_') ||
-            base.includes('readme_first')
-          ) {
+      // Folder is (part of) a torrent Transmission still knows: its files are not ours to clean.
+      if (torrentPaths.some((tp) => isSameOrInside(tp, full) || isSameOrInside(full, tp))) continue;
+
+      const files = listEveryFile(full);
+      if (files.some(isPartialFile)) continue; // still being written by something
+
+      const allDisposable = files.every(isDisposableFile);
+      if (isTorRoot) {
+        if (allDisposable) {
+          await safeTrash(full);
+          trashed.push(full);
+        } else {
+          // Orphaned release folder that still holds media: trash obvious torrent-site spam only.
+          for (const f of files) {
+            if (!isJunkFile(f)) continue;
             await safeTrash(f);
             trashed.push(f);
           }
         }
+      } else if (files.length === 0 || (allDisposable && files.some(isReleaseMarker))) {
+        await safeTrash(full);
+        trashed.push(full);
       }
     }
   }
@@ -478,7 +552,7 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
 
     // Clean up release spam (.nfo, readme .txt) & empty leftover folders
     const cleanupRoots = importDownloads ? [DOWNLOADS_TOR, TV_DIR, MOVIES_DIR] : [TV_DIR, MOVIES_DIR];
-    const trashedJunk = await cleanupEmptyAndJunkFolders(cleanupRoots);
+    const trashedJunk = await cleanupEmptyAndJunkFolders(cleanupRoots, torrentState);
     summary.junkCleaned = trashedJunk.length;
     for (const j of trashedJunk) {
       recordOrganizerAction('trash_junk', j, TRASH_NAME, 'Cleaned torrent spam / empty folder');

@@ -212,6 +212,11 @@ describe('Media organizer', () => {
   });
 
   describe('runMediaOrganizer', () => {
+    // Importing from Downloads/tor is an opt-in setting since v4.6.0; these tests exercise that path.
+    beforeEach(() => {
+      dbMod.setSetting('import_downloads_videos', 'true');
+    });
+
     for (const failMode of ['http500', 'garbage'] as const) {
       it(`moves, clones and trashes nothing when Transmission answers ${failMode}`, async () => {
         mode = failMode;
@@ -235,6 +240,63 @@ describe('Media organizer', () => {
       });
     }
 
+    it('cleanup never trashes torrent-owned, in-progress or non-junk folders, and only cleans orphaned leftovers', async () => {
+      // In-progress multi-file grab straight into Movies: only *.part files exist, Transmission lists the final names.
+      const inProgress = writeFile(path.join(MOVIES_DIR, 'Big.Pack.2019', 'Big.Pack.2019.Part1.mkv.part'), 1024);
+      // Folder another tool is still writing (no torrent): partial files keep it.
+      const otherPartial = writeFile(path.join(TOR_DIR, 'Browser.Download', 'file.iso.crdownload'));
+      // Completed .ts release that is still seeding: folder and its .nfo/.txt must stay (seed completeness).
+      const seedTs = writeFile(path.join(MOVIES_DIR, 'Recording.2018', 'Recording.2018.ts'), 2048);
+      const seedNfo = writeFile(path.join(MOVIES_DIR, 'Recording.2018', 'Recording.2018.nfo'));
+      const seedTxt = writeFile(path.join(TOR_DIR, 'Seeding.Release', 'Downloaded from site.txt'));
+      writeFile(path.join(TOR_DIR, 'Seeding.Release', 'track01.opus'));
+      // Paused, complete torrent with only junk left: still owned by Transmission.
+      const pausedNfo = writeFile(path.join(TOR_DIR, 'Paused.Release', 'release.nfo'));
+      mockTorrents = [
+        {
+          status: 4,
+          percentDone: 0.3,
+          downloadDir: MOVIES_DIR,
+          files: [{ name: 'Big.Pack.2019/Big.Pack.2019.Part1.mkv' }, { name: 'Big.Pack.2019/Big.Pack.2019.Part2.mkv' }],
+        },
+        { status: 6, percentDone: 1, downloadDir: MOVIES_DIR, files: [{ name: 'Recording.2018/Recording.2018.ts' }, { name: 'Recording.2018/Recording.2018.nfo' }] },
+        { status: 6, percentDone: 1, downloadDir: TOR_DIR, files: [{ name: 'Seeding.Release/track01.opus' }, { name: 'Seeding.Release/Downloaded from site.txt' }] },
+        { status: 0, percentDone: 1, downloadDir: TOR_DIR, files: [{ name: 'Paused.Release/release.nfo' }] },
+      ];
+
+      // Orphans (Transmission no longer knows them).
+      const isoDir = path.join(TOR_DIR, 'Disc.Image');
+      const iso = writeFile(path.join(isoDir, 'disc.iso'));
+      const isoNfo = writeFile(path.join(isoDir, 'info.nfo'));
+      const leftoverDir = path.join(TOR_DIR, 'Old.Leftover');
+      writeFile(path.join(leftoverDir, 'info.txt'));
+      writeFile(path.join(leftoverDir, 'poster.jpg'));
+      const staging = [path.join(TOR_DIR, 'incom'), path.join(TOR_DIR, 'comp')];
+      for (const d of staging) fs.mkdirSync(d, { recursive: true });
+      const userNotes = writeFile(path.join(MOVIES_DIR, 'User Notes', 'notes.txt'));
+      const userShortcut = writeFile(path.join(MOVIES_DIR, 'Film (2001)', 'Trailer.url'));
+      writeFile(path.join(MOVIES_DIR, 'Film (2001)', 'Film (2001).mkv'), 4096);
+      const emptyTv = path.join(TV_DIR, 'Empty Show');
+      fs.mkdirSync(emptyTv, { recursive: true });
+      const oldMovieRelease = path.join(MOVIES_DIR, 'Old.Release.2010');
+      writeFile(path.join(oldMovieRelease, 'Old.Release.2010.nfo'));
+      writeFile(path.join(oldMovieRelease, 'poster.jpg'));
+      const blurayDir = path.join(MOVIES_DIR, 'Blu.Ray.Remux', 'BDMV', 'STREAM');
+      const m2ts = writeFile(path.join(blurayDir, '00001.m2ts'), 4096);
+
+      const summary = await organizer.runMediaOrganizer();
+      assert.equal(summary.skipped, undefined);
+
+      for (const p of [inProgress, otherPartial, seedTs, seedNfo, seedTxt, pausedNfo, iso, userNotes, userShortcut, m2ts, ...staging]) {
+        assert.equal(fs.existsSync(p), true, `${p} must not be trashed`);
+      }
+      for (const p of [isoNfo, leftoverDir, emptyTv, oldMovieRelease]) {
+        assert.equal(fs.existsSync(p), false, `${p} should have been cleaned`);
+      }
+      assert.equal(summary.junkCleaned, 4);
+      assert.equal(trashCount(), 4);
+    });
+
     it('organizes an idle download once Transmission answers', async () => {
       const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);
       const summary = await organizer.runMediaOrganizer();
@@ -243,6 +305,18 @@ describe('Media organizer', () => {
       const dst = path.join(MOVIES_DIR, 'Movie Name (2020)', 'Movie Name (2020) [1080p WEB-DL].mkv');
       assert.equal(fs.existsSync(dst), true);
       assert.equal(fs.existsSync(release), false);
+    });
+
+    it('leaves Downloads/tor alone (no import, no cleanup) while import_downloads_videos is off', async () => {
+      dbMod.setSetting('import_downloads_videos', 'false');
+      const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);
+      const leftover = writeFile(path.join(TOR_DIR, 'Old.Leftover', 'info.txt'));
+      const summary = await organizer.runMediaOrganizer();
+      assert.equal(summary.skipped, undefined);
+      assert.equal(summary.moved + summary.junkCleaned, 0);
+      assert.equal(fs.existsSync(release), true);
+      assert.equal(fs.existsSync(leftover), true);
+      assert.equal(trashCount(), 0);
     });
   });
 });
