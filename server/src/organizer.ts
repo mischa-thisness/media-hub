@@ -300,12 +300,6 @@ function pathKey(p: string): string {
   return IS_WINDOWS ? resolved.toLowerCase() : resolved;
 }
 
-function isSameOrInside(child: string, parent: string): boolean {
-  const c = pathKey(child);
-  const p = pathKey(parent);
-  return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
-}
-
 /**
  * Trashes leftover release folders after the organizer has moved their media out.
  *
@@ -319,7 +313,14 @@ function isSameOrInside(child: string, parent: string): boolean {
 async function cleanupEmptyAndJunkFolders(roots: string[], torrents: ActiveTorrentFiles): Promise<string[]> {
   const trashed: string[] = [];
   if (!torrents.ok) return trashed; // unknown torrent state: never guess what is idle
-  const torrentPaths = [...torrents.roots, ...torrents.downloading, ...torrents.seeding];
+  // Every downloading/seeding file lies under its torrent's root, so the roots alone decide ownership.
+  // Keys are computed once: a large seed list times many folders must not stall the event loop each run.
+  const torrentRootKeys = [...torrents.roots].map(pathKey);
+  const ownedByTorrent = (folder: string): boolean => {
+    const f = pathKey(folder);
+    const fPrefix = f.endsWith(path.sep) ? f : f + path.sep;
+    return torrentRootKeys.some((t) => t === f || t.startsWith(fPrefix) || f.startsWith(t.endsWith(path.sep) ? t : t + path.sep));
+  };
 
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
@@ -331,7 +332,7 @@ async function cleanupEmptyAndJunkFolders(roots: string[], torrents: ActiveTorre
       const full = path.join(root, entry.name);
 
       // Folder is (part of) a torrent Transmission still knows: its files are not ours to clean.
-      if (torrentPaths.some((tp) => isSameOrInside(tp, full) || isSameOrInside(full, tp))) continue;
+      if (ownedByTorrent(full)) continue;
 
       const files = listEveryFile(full);
       if (files.some(isPartialFile)) continue; // still being written by something
