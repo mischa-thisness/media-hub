@@ -1207,4 +1207,57 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       else process.env.MEDIAHUB_PEER_SYNC_BATCH_BYTES = prevBatch;
     }
   });
+
+  it('COR-41: exchanges every tombstone and archived snapshot, not only the newest 400', async () => {
+    const db = dbMod.getDb();
+    const COUNT = 450;
+    dbMod.withTransaction(() => {
+      const ins = db.prepare(
+        `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, archived_at)
+         VALUES (?, 'movie', ?, ?, '2001', ?, ?, 0, 6000, 4, ?)`
+      );
+      for (let i = 1; i <= COUNT; i++) {
+        dbMod.upsertPeerTombstone({
+          canonicalKey: `tmdb:movie:${7400000 + i}`,
+          category: 'movie',
+          tmdbId: 7400000 + i,
+          parentTmdbId: null,
+          title: `Gone Film ${i}`,
+          year: '2001',
+          seasonNum: null,
+          episodeNum: null,
+          keepWatched: true,
+          deletedAt: 1000 + i,
+          requestedBy: 'test',
+          appliedLocallyAt: 0,
+        });
+        ins.run(`cor41_arch_${i}`, `Archived Film ${i}`, `archived film ${i}`, 7500000 + i, `archived://cor41/${i}`, 1000 + i);
+      }
+    });
+
+    const tombKeys = new Set<string>();
+    const archKeys = new Set<string>();
+    let ack = '';
+    for (let pages = 0; ; pages++) {
+      assert.ok(pages < 100, 'response paging did not end');
+      const r = await rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: '/api/hub/peer/remote/sync',
+        headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodeName: 'cor41-peer', playback: [], watchlist: [], ratings: [], syncVersion: 2, ack }),
+      });
+      assert.equal(r.status, 200);
+      const page = JSON.parse(r.body);
+      for (const t of page.tombstones) if (/^tmdb:movie:74\d{5}$/.test(t.canonicalKey)) tombKeys.add(t.canonicalKey);
+      for (const a of page.archivedItems) if (/^tmdb:movie:75\d{5}$/.test(a.canonicalKey)) archKeys.add(a.canonicalKey);
+      ack = page.cursor;
+      if (!page.more) break;
+    }
+    assert.equal(tombKeys.size, COUNT);
+    assert.equal(archKeys.size, COUNT);
+    // The oldest ones, which a newest-400 cap used to drop, are included.
+    assert.ok(tombKeys.has('tmdb:movie:7400001'));
+    assert.ok(archKeys.has('tmdb:movie:7500001'));
+  });
 });

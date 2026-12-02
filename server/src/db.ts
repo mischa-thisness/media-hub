@@ -1055,8 +1055,9 @@ export function upsertUserRating(opts: { key: string; mediaType: string; title: 
   return { stars, note: opts.note ?? '', updatedAt: now };
 }
 
+/** Newest-first ratings; limit <= 0 returns all of them (peer sync sends every one). */
 export function listUserRatings(limit = 100) {
-  const rows = db.prepare(`SELECT * FROM user_ratings ORDER BY updated_at DESC LIMIT ?`).all(limit) as any[];
+  const rows = db.prepare(`SELECT * FROM user_ratings ORDER BY updated_at DESC LIMIT ?`).all(limit > 0 ? limit : -1) as any[];
   return rows.map((r) => ({
     key: r.key,
     mediaType: r.media_type,
@@ -1990,6 +1991,7 @@ export function purgeMediaItemRecord(itemId: string): boolean {
   return Number(res?.changes ?? 0) > 0;
 }
 
+/** Newest-first archived snapshots; limit <= 0 returns all of them (COR-41: peer sync sends every one). */
 export function listArchivedMediaSnapshots(limit = 500): ArchivedItemSnapshot[] {
   const rows = db
     .prepare(
@@ -2001,7 +2003,7 @@ export function listArchivedMediaSnapshots(limit = 500): ArchivedItemSnapshot[] 
        ORDER BY COALESCE(m.archived_at, m.added_at) DESC
        LIMIT ?`
     )
-    .all(limit) as any[];
+    .all(limit > 0 ? limit : -1) as any[];
 
   const out: ArchivedItemSnapshot[] = [];
   for (const r of rows) {
@@ -2048,10 +2050,11 @@ export function upsertPeerTombstone(t: PeerTombstoneRecord): void {
   );
 }
 
+/** Newest-first tombstones; limit <= 0 returns all of them (COR-41: peer sync sends every one). */
 export function listPeerTombstones(limit = 400): PeerTombstoneRecord[] {
   const rows = db
     .prepare(`SELECT * FROM peer_tombstones ORDER BY deleted_at DESC LIMIT ?`)
-    .all(limit) as any[];
+    .all(limit > 0 ? limit : -1) as any[];
   return rows.map((r) => ({
     canonicalKey: String(r.canonical_key),
     category: String(r.category),

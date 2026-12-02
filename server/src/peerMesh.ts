@@ -797,11 +797,13 @@ function buildLocalSyncPayload() {
 
   // 3. Watchlist & User Ratings (non-adult)
   const watchlist = listWatchlist().filter((w) => w.mediaType !== 'adult');
-  const ratings = listUserRatings(200).filter((r) => r.mediaType !== 'adult');
+  const ratings = listUserRatings(0).filter((r) => r.mediaType !== 'adult');
 
-  // 4. Watched-Archived Library Snapshots & Deletion Tombstones (strictly non-adult)
-  const archivedItems = listArchivedMediaSnapshots(400);
-  const tombstones = listPeerTombstones(400);
+  // 4. Watched-Archived Library Snapshots & Deletion Tombstones (strictly non-adult). COR-41: all of them, not
+  // the newest 400, so a peer that was offline through many removals still converges. Delta sync sends only
+  // what the other hub has not confirmed and batching keeps each request under the body limit.
+  const archivedItems = listArchivedMediaSnapshots(0);
+  const tombstones = listPeerTombstones(0);
 
   return {
     nodeName: getVault().nodeName,
