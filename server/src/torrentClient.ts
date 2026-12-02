@@ -416,32 +416,60 @@ export async function queueTorrent(opts: {
   return { engine, engineLabel };
 }
 
+export interface ActiveTorrentFiles {
+  /**
+   * false when Transmission could not be asked (offline, restarting, RPC error, auth failure,
+   * malformed reply). The sets are then empty and MUST NOT be read as "nothing is in use".
+   */
+  ok: boolean;
+  error?: string;
+  /** Files of torrents that are not complete yet (any status, including paused). */
+  downloading: Set<string>;
+  /** Files of complete torrents Transmission still holds (seeding, queued or paused). */
+  seeding: Set<string>;
+  /** Top-level file or folder of every torrent Transmission knows, whatever its status. */
+  roots: Set<string>;
+}
+
 /**
- * Collects actively downloading & actively seeding file paths from Transmission
- * so the auto-organizer never moves incomplete files and uses zero-copy
- * clones/hardlinks for active seeds.
+ * Collects the files Transmission holds so the auto-organizer never moves incomplete
+ * files, uses zero-copy clones/hardlinks for anything a torrent still references, and
+ * never cleans up a torrent's folder. Returns ok:false (instead of empty sets) when
+ * Transmission's state is unknown, so callers can skip destructive work.
  */
-export async function getActiveTorrentFiles(): Promise<{ downloading: Set<string>; seeding: Set<string> }> {
+export async function getActiveTorrentFiles(): Promise<ActiveTorrentFiles> {
   const downloading = new Set<string>();
   const seeding = new Set<string>();
+  const roots = new Set<string>();
 
+  let torrents: any[];
   try {
     const res = await transmissionRpc('torrent-get', { fields: ['status', 'percentDone', 'downloadDir', 'files'] });
-    for (const t of res?.arguments?.torrents ?? []) {
-      const dir = String(t.downloadDir || '');
-      if (!dir || !Array.isArray(t.files)) continue;
-      const isDone = (t.percentDone ?? 0) >= 1;
-      for (const f of t.files) {
-        const full = path.resolve(path.join(dir, String(f.name || '')));
-        if (!isDone) downloading.add(full);
-        else if (t.status !== 0) seeding.add(full);
-      }
+    if (!Array.isArray(res?.arguments?.torrents)) {
+      throw new Error('Transmission returned no torrent list');
     }
-  } catch {
-    // Transmission offline
+    torrents = res.arguments.torrents;
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err || 'Transmission unreachable'), downloading, seeding, roots };
   }
 
-  return { downloading, seeding };
+  for (const t of torrents) {
+    const dir = String(t?.downloadDir || '');
+    if (!dir || !Array.isArray(t.files)) continue;
+    const isDone = (t.percentDone ?? 0) >= 1;
+    for (const f of t.files) {
+      const rel = String(f?.name || '');
+      if (!rel) continue;
+      const full = path.resolve(path.join(dir, rel));
+      // A complete torrent that is paused (status 0) still owns its data: resuming it must not find "No data found".
+      if (!isDone) downloading.add(full);
+      else seeding.add(full);
+      const top = rel.replace(/\\/g, '/').split('/').filter(Boolean)[0];
+      if (top) roots.add(path.resolve(path.join(dir, top)));
+    }
+  }
+
+  return { ok: true, downloading, seeding, roots };
 }
 
 export async function syncTrackersToTorrentClients(lines: string[]): Promise<void> {

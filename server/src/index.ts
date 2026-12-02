@@ -28,7 +28,7 @@ import {
   resolveListenerPlan,
 } from './locality.js';
 import { createMcpRouter, hasValidAgentBearerToken, isAgentRoutePath } from './mcp.js';
-import { runMediaOrganizer } from './organizer.js';
+import { getOrganizerIntervalMs, runMediaOrganizer } from './organizer.js';
 import {
   createPeerRouter,
   isPeerRemoteRoutePath,
@@ -528,9 +528,15 @@ if (isEntrypoint) {
       ensureSharedTorrentIndex(false).catch(() => {});
     }, 6 * 3600_000);
 
-    // Auto-organize & standardize completed downloads every 3 minutes (zero-copy APFS clone / NTFS hardlink for active seeds)
-    setInterval(() => {
-      runMediaOrganizer().catch(() => {});
-    }, 3 * 60_000);
+    // Auto-organize & standardize completed downloads every 3 minutes (zero-copy APFS clone / NTFS hardlink for active seeds).
+    // MEDIAHUB_ORGANIZER_INTERVAL_MIN changes the interval; 0/off disables the timer.
+    const organizerIntervalMs = getOrganizerIntervalMs();
+    if (organizerIntervalMs) {
+      setInterval(() => {
+        runMediaOrganizer().catch((e) => console.warn(`[MediaHub] Organizer run failed: ${e?.message || e}`));
+      }, organizerIntervalMs);
+    } else {
+      console.log(`[MediaHub v${MEDIAHUB_VERSION}] Automatic organizer disabled (MEDIAHUB_ORGANIZER_INTERVAL_MIN=0).`);
+    }
   });
 }

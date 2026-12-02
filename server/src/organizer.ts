@@ -32,7 +32,7 @@ const EBOOK_EXTS = new Set(['.epub', '.pdf', '.cbz', '.cbr', '.mobi', '.azw3']);
 const AUDIOBOOK_EXTS = new Set(['.m4b']);
 const JUNK_EXTS = new Set(['.nfo', '.txt', '.url', '.m3u', '.exe', '.lnk']);
 
-function sanitizeFilename(name: string): string {
+export function sanitizeFilename(name: string): string {
   return name
     .replace(/[:/\\*?"<>|]/g, ' - ')
     .replace(/\s+-\s+-\s+/g, ' - ')
@@ -41,7 +41,7 @@ function sanitizeFilename(name: string): string {
     .trim();
 }
 
-function extractQualityTag(filename: string, videoRes?: string, videoCodec?: string): string {
+export function extractQualityTag(filename: string, videoRes?: string, videoCodec?: string): string {
   const lower = filename.toLowerCase();
   let res = videoRes || '';
   if (!res) {
@@ -73,7 +73,7 @@ function extractQualityTag(filename: string, videoRes?: string, videoCodec?: str
   return parts.length > 0 ? ` [${parts.join(' ')}]` : '';
 }
 
-function parseMediaHint(filePath: string): {
+export function parseMediaHint(filePath: string): {
   title: string;
   year: string;
   season: number | null;
@@ -162,8 +162,19 @@ async function lookupCanonicalTmdb(kind: 'movie' | 'tv', title: string, year: st
   return null;
 }
 
-async function getActiveTransmissionFiles(): Promise<{ downloading: Set<string>; seeding: Set<string> }> {
-  return getActiveTorrentFiles();
+const DEFAULT_ORGANIZER_INTERVAL_MIN = 3;
+
+/**
+ * Interval of the unattended organizer timer. MEDIAHUB_ORGANIZER_INTERVAL_MIN sets it in minutes
+ * (1-1440, default 3); 0, "off" or "false" disables the timer. Manual runs (Ops Center, MCP) still work.
+ */
+export function getOrganizerIntervalMs(raw = process.env.MEDIAHUB_ORGANIZER_INTERVAL_MIN): number | null {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value) return DEFAULT_ORGANIZER_INTERVAL_MIN * 60_000;
+  if (['0', 'off', 'false', 'no', 'disabled'].includes(value)) return null;
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes <= 0) return DEFAULT_ORGANIZER_INTERVAL_MIN * 60_000;
+  return Math.round(Math.min(Math.max(minutes, 1), 1440) * 60_000);
 }
 
 function walkAllFiles(dir: string, out: string[] = []): string[] {
@@ -283,6 +294,9 @@ export interface OrganizeSummary {
   junkCleaned: number;
   skippedActive: number;
   actions: Array<{ action: string; from: string; to: string }>;
+  /** Set when the whole run was skipped without touching any file, e.g. 'transmission-unavailable'. */
+  skipped?: string;
+  skippedDetail?: string;
 }
 
 export async function runMediaOrganizer(): Promise<OrganizeSummary> {
@@ -301,7 +315,16 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
   };
 
   try {
-    const { downloading, seeding } = await getActiveTransmissionFiles();
+    const torrentState = await getActiveTorrentFiles();
+    if (!torrentState.ok) {
+      // Without Transmission's torrent list every file would look idle: seeds would be moved instead of
+      // cloned and in-progress folders trashed. Do nothing until Transmission answers again.
+      summary.skipped = 'transmission-unavailable';
+      summary.skippedDetail = torrentState.error;
+      console.warn(`[MediaHub] Organizer run skipped: Transmission state unknown (${torrentState.error ?? 'no reply'}); no files were touched.`);
+      return summary;
+    }
+    const { downloading, seeding } = torrentState;
     const db = getDb();
 
     // Index existing DB rows by file_path for fast metadata reuse

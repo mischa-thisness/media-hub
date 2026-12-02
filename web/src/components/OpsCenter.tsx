@@ -293,7 +293,9 @@ export const OpsCenter: React.FC<Props> = ({
     try {
       const r = await apiFetch<any>('/api/hub/organize', { method: 'POST' });
       onToast(
-        `Organized: ${r.moved} moved, ${r.renamed} renamed, ${r.cloned} cloned, ${r.duplicatesTrashed} dupes & ${r.junkCleaned} junk cleaned`
+        r.skipped === 'transmission-unavailable'
+          ? 'Organizer skipped: Transmission is not reachable, so no files were touched'
+          : `Organized: ${r.moved} moved, ${r.renamed} renamed, ${r.cloned} cloned, ${r.duplicatesTrashed} dupes & ${r.junkCleaned} junk cleaned`
       );
       onRefreshAll();
     } catch (e: any) {

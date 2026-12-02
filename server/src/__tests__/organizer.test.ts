@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, beforeEach, describe, it } from 'node:test';
+
+// Isolated temp tree: the organizer moves and trashes files, so it must never see a real library.
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-organizer-test-'));
+const DATA_DIR = path.join(TEST_ROOT, 'data');
+const MEDIA_DIR = path.join(TEST_ROOT, 'Media');
+const DOWNLOADS_DIR = path.join(TEST_ROOT, 'Downloads');
+const TOR_DIR = path.join(DOWNLOADS_DIR, 'tor');
+const MOVIES_DIR = path.join(MEDIA_DIR, 'Movies');
+const TV_DIR = path.join(MEDIA_DIR, 'TV');
+const TRASH_DIR = path.join(TEST_ROOT, 'trash');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+process.env.MEDIAHUB_DATA_DIR = DATA_DIR;
+process.env.MEDIAHUB_MEDIA_DIR = MEDIA_DIR;
+process.env.MEDIAHUB_DOWNLOADS_DIR = DOWNLOADS_DIR;
+process.env.MEDIAHUB_TRASH_DIR = TRASH_DIR;
+process.env.NODE_ENV = 'test';
+// No TMDB lookups from this suite: names come from the file names alone.
+process.env.TMDB_API_KEY = '';
+
+type TransmissionMode = 'ok' | 'http500' | 'garbage';
+
+const BIG = 26 * 1024 * 1024; // above the organizer's 25 MB sample-clip threshold
+
+function writeFile(p: string, size = 16): string {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, Buffer.alloc(Math.min(size, 16), 1));
+  if (size > 16) fs.truncateSync(p, size);
+  return p;
+}
+
+function resetTree() {
+  for (const d of [MEDIA_DIR, DOWNLOADS_DIR, TRASH_DIR]) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of [MOVIES_DIR, TV_DIR, TOR_DIR, TRASH_DIR]) fs.mkdirSync(d, { recursive: true });
+}
+
+function trashCount(): number {
+  return fs.existsSync(TRASH_DIR) ? fs.readdirSync(TRASH_DIR).length : 0;
+}
+
+describe('Media organizer', () => {
+  let organizer: typeof import('../organizer.js');
+  let torrentMod: typeof import('../torrentClient.js');
+  let dbMod: typeof import('../db.js');
+
+  let mockServer: http.Server;
+  let mode: TransmissionMode = 'ok';
+  let mockTorrents: any[] = [];
+
+  before(async () => {
+    mockServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        if (mode === 'http500') {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('boom');
+          return;
+        }
+        if (mode === 'garbage') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'success', arguments: {} }));
+          return;
+        }
+        const parsed = body ? JSON.parse(body) : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (parsed.method === 'torrent-get') {
+          res.end(JSON.stringify({ result: 'success', arguments: { torrents: mockTorrents } }));
+        } else {
+          res.end(JSON.stringify({ result: 'success', arguments: {} }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+    process.env.TRANSMISSION_RPC_URL = `http://127.0.0.1:${(mockServer.address() as any).port}/transmission/rpc`;
+
+    dbMod = await import('../db.js');
+    torrentMod = await import('../torrentClient.js');
+    organizer = await import('../organizer.js');
+  });
+
+  beforeEach(() => {
+    mode = 'ok';
+    mockTorrents = [];
+    resetTree();
+  });
+
+  after(async () => {
+    if (mockServer) await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    try {
+      dbMod?.getDb()?.close();
+    } catch {}
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  });
+
+  describe('pure helpers', () => {
+    it('parseMediaHint reads TV episodes, site prefixes, season folders and years', () => {
+      const cases: Array<[string, Partial<ReturnType<typeof organizer.parseMediaHint>>]> = [
+        [path.join(TOR_DIR, 'Show.Name.S01E02.1080p.WEB-DL.mkv'), { title: 'Show Name', season: 1, episode: 2, isTv: true, year: '' }],
+        [path.join(TOR_DIR, 'www.UIndex.org    -    Show Name S02E10 720p.mkv'), { title: 'Show Name', season: 2, episode: 10, isTv: true }],
+        [path.join(TV_DIR, 'The Show (2019)', 'Season 01', 'The.Show.S01E03.mkv'), { title: 'The Show', year: '2019', season: 1, episode: 3, isTv: true }],
+        [path.join(TOR_DIR, 'Doctor.Who.2005.S01E01.720p.mkv'), { title: 'Doctor Who', year: '2005', season: 1, episode: 1, isTv: true }],
+        [path.join(TOR_DIR, 'Long.Run.S03E104.mkv'), { title: 'Long Run', season: 3, episode: 104, isTv: true }],
+        [
+          path.join(TOR_DIR, 'Movie.Title.2021.2160p.UHD.BluRay.x265-GRP', 'Movie.Title.2021.2160p.UHD.BluRay.x265-GRP.mkv'),
+          { title: 'Movie Title', year: '2021', season: null, episode: null, isTv: false },
+        ],
+        [path.join(TOR_DIR, 'Some.Film.1999.1080p.mkv'), { title: 'Some Film', year: '1999', isTv: false }],
+        [path.join(TOR_DIR, 'www.site.net - Other Film (2010) [1080p]', 'other.mkv'), { title: 'Other Film', year: '2010', isTv: false }],
+        [path.join(MOVIES_DIR, 'Untitled Home Video.mkv'), { title: 'Untitled Home Video', year: '', isTv: false }],
+      ];
+      for (const [input, expected] of cases) {
+        const got = organizer.parseMediaHint(input);
+        for (const [k, v] of Object.entries(expected)) {
+          assert.equal((got as any)[k], v, `${path.basename(input)} -> ${k}`);
+        }
+      }
+    });
+
+    it('extractQualityTag builds resolution, source, HDR and codec tags', () => {
+      const cases: Array<[string, string | undefined, string | undefined, string]> = [
+        ['Movie.2021.2160p.UHD.BluRay.REMUX.HDR.HEVC.mkv', undefined, undefined, ' [2160p REMUX HDR HEVC]'],
+        ['Show.S01E01.1080p.WEB-DL.DV.x265.mkv', undefined, undefined, ' [1080p WEB-DL DV HEVC]'],
+        ['Film.4K.WEBRip.x264.mkv', undefined, undefined, ' [2160p WEBRip H.264]'],
+        ['Film.720p.BDRip.HDR10+.mkv', undefined, undefined, ' [720p BluRay HDR]'],
+        ['plain.mkv', undefined, undefined, ''],
+        ['x.mkv', '720p', 'AV1', ' [720p AV1]'],
+      ];
+      for (const [name, res, codec, expected] of cases) {
+        assert.equal(organizer.extractQualityTag(name, res, codec), expected, name);
+      }
+    });
+
+    it('sanitizeFilename removes characters that are illegal on Windows or macOS', () => {
+      assert.equal(organizer.sanitizeFilename('Mission: Impossible'), 'Mission - Impossible');
+      assert.equal(organizer.sanitizeFilename('AC/DC: Live'), 'AC - DC - Live');
+      assert.equal(organizer.sanitizeFilename('..hidden name..'), 'hidden name');
+      assert.equal(organizer.sanitizeFilename('A  *  B'), 'A - B');
+    });
+
+    it('getOrganizerIntervalMs defaults to 3 minutes, can be tuned and can be switched off', () => {
+      assert.equal(organizer.getOrganizerIntervalMs(undefined), 3 * 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs(''), 3 * 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs('10'), 10 * 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs('0.25'), 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs('99999'), 1440 * 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs('nonsense'), 3 * 60_000);
+      assert.equal(organizer.getOrganizerIntervalMs('0'), null);
+      assert.equal(organizer.getOrganizerIntervalMs('off'), null);
+    });
+  });
+
+  describe('Transmission state', () => {
+    it('getActiveTorrentFiles reports ok:false instead of empty sets when the RPC fails', async () => {
+      mode = 'http500';
+      const failed = await torrentMod.getActiveTorrentFiles();
+      assert.equal(failed.ok, false);
+      assert.match(String(failed.error), /500/);
+
+      mode = 'garbage';
+      const malformed = await torrentMod.getActiveTorrentFiles();
+      assert.equal(malformed.ok, false);
+    });
+
+    it('getActiveTorrentFiles keeps paused complete torrents as seeding and records torrent roots', async () => {
+      mockTorrents = [
+        { status: 0, percentDone: 1, downloadDir: MOVIES_DIR, files: [{ name: 'Paused.Movie.2020/Paused.Movie.2020.mkv' }] },
+        { status: 4, percentDone: 0.4, downloadDir: TOR_DIR, files: [{ name: 'Single.File.mkv' }] },
+      ];
+      const state = await torrentMod.getActiveTorrentFiles();
+      assert.equal(state.ok, true);
+      assert.equal(state.seeding.has(path.resolve(MOVIES_DIR, 'Paused.Movie.2020', 'Paused.Movie.2020.mkv')), true);
+      assert.equal(state.downloading.has(path.resolve(TOR_DIR, 'Single.File.mkv')), true);
+      assert.equal(state.roots.has(path.resolve(MOVIES_DIR, 'Paused.Movie.2020')), true);
+      assert.equal(state.roots.has(path.resolve(TOR_DIR, 'Single.File.mkv')), true);
+    });
+  });
+
+  describe('runMediaOrganizer', () => {
+    for (const failMode of ['http500', 'garbage'] as const) {
+      it(`moves, clones and trashes nothing when Transmission answers ${failMode}`, async () => {
+        mode = failMode;
+        const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);
+        const nfo = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.nfo'));
+        const leftover = writeFile(path.join(TOR_DIR, 'Old.Leftover', 'info.txt'));
+        const inProgress = writeFile(path.join(MOVIES_DIR, 'Big.Pack.2019', 'Big.Pack.2019.mkv.part'), BIG);
+        const loose = writeFile(path.join(TOR_DIR, 'Some Book.epub'));
+        fs.mkdirSync(path.join(TV_DIR, 'Empty Show'), { recursive: true });
+
+        const summary = await organizer.runMediaOrganizer();
+
+        assert.equal(summary.skipped, 'transmission-unavailable');
+        assert.equal(summary.moved + summary.renamed + summary.cloned + summary.duplicatesTrashed + summary.junkCleaned, 0);
+        assert.deepEqual(summary.actions, []);
+        for (const p of [release, nfo, leftover, inProgress, loose, path.join(TV_DIR, 'Empty Show')]) {
+          assert.equal(fs.existsSync(p), true, `${p} must stay where it was`);
+        }
+        assert.equal(fs.existsSync(path.join(MEDIA_DIR, 'Books')), false);
+        assert.equal(trashCount(), 0);
+      });
+    }
+
+    it('organizes an idle download once Transmission answers', async () => {
+      const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);
+      const summary = await organizer.runMediaOrganizer();
+      assert.equal(summary.skipped, undefined);
+      assert.equal(summary.moved, 1);
+      const dst = path.join(MOVIES_DIR, 'Movie Name (2020)', 'Movie Name (2020) [1080p WEB-DL].mkv');
+      assert.equal(fs.existsSync(dst), true);
+      assert.equal(fs.existsSync(release), false);
+    });
+  });
+});
