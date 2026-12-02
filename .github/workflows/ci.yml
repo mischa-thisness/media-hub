@@ -91,18 +91,49 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Build & test server, MCP bridge & web UI
+      # One native command per step: GitHub's pwsh wrapper only checks the
+      # exit code of the last command in a step, so chaining commands on one
+      # step would let an earlier failure (e.g. npm test) pass as green.
+      # $PSNativeCommandUseErrorActionPreference (pwsh 7.4+) makes any
+      # remaining multi-command step stop on the first non-zero exit.
+      - name: Install server dependencies
         shell: pwsh
-        run: |
-          Set-Location server; npm ci; npm test; Set-Location ..
-          python mcp/media_hub_mcp.py --self-test
-          Set-Location web; npm ci; npm run build; Set-Location ..
+        working-directory: server
+        run: npm ci
 
-      - name: Generate Windows icon & publish native win-x64 and win-arm64
+      - name: Build & test server (including embedded MCP suite)
+        shell: pwsh
+        working-directory: server
+        run: npm test
+
+      - name: Python universal MCP bridge self-test
+        shell: pwsh
+        run: python mcp/media_hub_mcp.py --self-test
+
+      - name: Install web UI dependencies
+        shell: pwsh
+        working-directory: web
+        run: npm ci
+
+      - name: Build web UI
+        shell: pwsh
+        working-directory: web
+        run: npm run build
+
+      - name: Generate Windows icon
+        shell: pwsh
+        run: node scripts/make-icon.mjs windows/MediaHubApp/MediaHub.ico
+
+      - name: Publish native win-x64
         shell: pwsh
         run: |
-          node scripts/make-icon.mjs windows/MediaHubApp/MediaHub.ico
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet publish windows/MediaHubApp/MediaHubApp.csproj -c Release -r win-x64 --no-self-contained -o dist/windows/win-x64
+
+      - name: Publish native win-arm64
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet publish windows/MediaHubApp/MediaHubApp.csproj -c Release -r win-arm64 --no-self-contained -o dist/windows/win-arm64
 
       - name: Upload Windows x64 artifact
@@ -110,3 +141,4 @@ jobs:
         with:
           name: MediaHub-Windows-x64
           path: dist/windows/win-x64
+          if-no-files-found: error
