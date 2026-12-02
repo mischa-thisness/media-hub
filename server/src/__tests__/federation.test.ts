@@ -146,7 +146,8 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
-        const u = req.url || '';
+        // Query strings (catalog paging) are ignored, like a hub that predates paging.
+        const u = (req.url || '').split('?')[0];
         const auth = String(req.headers.authorization || '');
         if (auth !== `Bearer ${PEER_TOKEN}`) {
           res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -1070,5 +1071,61 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       ['tmdb:movie:880011']
     );
     assert.equal(rounds[1].body.playback.length, 0);
+  });
+
+  it('COR-22: pages the peer catalog past 2,000 items and resolves parents that sit on another page', async () => {
+    const db = dbMod.getDb();
+    const EPISODES = 2100;
+    dbMod.withTransaction(() => {
+      // The show id sorts after every episode id, so its episodes reach the requester before it does.
+      db.prepare(
+        `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, added_at)
+         VALUES ('zzz_cor22_show', 'tv_show', 'Paged Show', 'paged show', '2020', 770022, 'virtual://paged-show', 1)`
+      ).run();
+      const ins = db.prepare(
+        `INSERT OR REPLACE INTO media_items (id, category, parent_id, title, sort_title, season_num, episode_num, file_path, added_at)
+         VALUES (?, 'tv_episode', 'zzz_cor22_show', ?, ?, 1, ?, ?, 2)`
+      );
+      for (let i = 1; i <= EPISODES; i++) {
+        const n = String(i).padStart(4, '0');
+        ins.run(`cor22_ep_${n}`, `Episode ${n}`, `episode ${n}`, i, path.join(MEDIA_DIR, 'TV', `Paged.Show.E${n}.mkv`));
+      }
+    });
+
+    const authHeaders = { Authorization: `Bearer ${PEER_TOKEN}` };
+    const seen = new Map<string, any>();
+    let after = '';
+    let pages = 0;
+    for (;;) {
+      const r = await rawReq({
+        port: mainPort,
+        reqPath: `/api/hub/peer/remote/catalog?limit=500${after ? `&after=${encodeURIComponent(after)}` : ''}`,
+        headers: authHeaders,
+      });
+      assert.equal(r.status, 200);
+      const page = JSON.parse(r.body);
+      assert.ok(page.items.length <= 500);
+      for (const it of page.items) seen.set(it.id, it);
+      pages++;
+      if (!page.nextCursor) break;
+      after = page.nextCursor;
+    }
+    assert.ok(pages >= 5, `expected several pages, got ${pages}`);
+    const episodes = [...seen.values()].filter((x) => String(x.id).startsWith('cor22_ep_'));
+    assert.equal(episodes.length, EPISODES);
+    assert.ok(seen.has('zzz_cor22_show'));
+    assert.ok(episodes.every((e) => e.parentTmdbId === 770022 && e.parentTitle === 'Paged Show'));
+
+    // Without a limit (hubs that do not page) the whole catalog comes back in one response, no 2,000 cap.
+    const all = JSON.parse((await rawReq({ port: mainPort, reqPath: '/api/hub/peer/remote/catalog', headers: authHeaders })).body);
+    assert.equal(all.nextCursor, null);
+    assert.equal(all.items.length, seen.size);
+
+    // The requesting side follows the cursor: the loopback peer's cache holds every episode.
+    await peerMod.refreshAllPeersCatalog();
+    const cached = peerMod
+      .getAllCachedPeerItems()
+      .filter((x) => String(x.id).startsWith('peer:self-peer:cor22_ep_'));
+    assert.equal(cached.length, EPISODES);
   });
 });

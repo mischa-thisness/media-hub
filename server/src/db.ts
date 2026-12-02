@@ -687,6 +687,25 @@ export function listMediaByCategories(categories: MediaCategory[], limit = 200) 
   return rows.map(hydrateItem);
 }
 
+/**
+ * One page of every item in the given categories, in stable id order after the `afterId` cursor (COR-22: the
+ * peer catalog export pages through the whole library instead of stopping at the newest N). limit <= 0 = all.
+ */
+export function listMediaByCategoriesPage(categories: MediaCategory[], afterId: string, limit: number) {
+  const ph = categories.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
+       FROM media_items m
+       LEFT JOIN playback_state p ON p.item_id = m.id
+       WHERE m.category IN (${ph}) AND m.id > ?
+       ORDER BY m.id ASC
+       LIMIT ?`
+    )
+    .all(...categories, afterId, limit > 0 ? Math.floor(limit) : -1);
+  return rows.map(hydrateItem);
+}
+
 export function listChildren(parentId: string) {
   const rows = db
     .prepare(

@@ -20,7 +20,7 @@ import {
   getShowWatchStats,
   listArchivedMediaSnapshots,
   listChildren,
-  listMediaByCategories,
+  listMediaByCategoriesPage,
   listPeerTombstones,
   listUserRatings,
   listWatchlist,
@@ -375,20 +375,47 @@ export function streamLocalFileWithRange(req: Request, res: Response, targetPath
 // Export Local Non-Adult Catalog & Sync State
 // ============================================================
 
-function exportLocalCatalogForPeers(): PeerRemoteItem[] {
+/** Largest catalog page a requester may ask for, and the page size this hub asks its peers for (COR-22). */
+const MAX_CATALOG_PAGE_SIZE = 2000;
+const CATALOG_PAGE_SIZE = 500;
+/** Guards a requester against a peer whose cursor never ends. */
+const MAX_CATALOG_PAGES = 1000;
+
+/**
+ * Exports the local non-adult catalog (COR-22). Without a limit it returns every item (what hubs that do not
+ * page get); with one it returns that many items after the `afterId` cursor plus the cursor of the next page.
+ * Parents (shows, albums) that sit on another page are still resolved for their children.
+ */
+function exportLocalCatalogForPeers(opts: { afterId?: string; limit?: number } = {}): {
+  items: PeerRemoteItem[];
+  nextCursor: string | null;
+} {
   const allCats: Array<'movie' | 'tv_show' | 'tv_episode' | 'music_album' | 'music_track' | 'audiobook' | 'ebook' | 'game'> = [
     'movie', 'tv_show', 'tv_episode', 'music_album', 'music_track', 'audiobook', 'ebook', 'game',
   ];
-  const allItems = listMediaByCategories(allCats, 2000).filter(
-    (x): x is NonNullable<typeof x> => x != null && !isAdultReleaseTitle(x.title) && !isAdultReleaseTitle(x.filePath || '')
+  const limit = opts.limit && opts.limit > 0 ? Math.min(Math.floor(opts.limit), MAX_CATALOG_PAGE_SIZE) : 0;
+  const rows = listMediaByCategoriesPage(allCats, opts.afterId || '', limit > 0 ? limit + 1 : 0).filter(
+    (x): x is NonNullable<typeof x> => x != null
   );
+  const hasMore = limit > 0 && rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  // Strictly SFW-only: adult release titles never leave this hub (the cursor still advances past them).
+  const allItems = pageRows.filter((x) => !isAdultReleaseTitle(x.title) && !isAdultReleaseTitle(x.filePath || ''));
   const byId = new Map<string, any>();
   for (const it of allItems) byId.set(it.id, it);
+  const parentOf = (parentId: string | null | undefined): any => {
+    if (!parentId) return null;
+    if (!byId.has(parentId)) {
+      const p = getMediaById(parentId);
+      byId.set(parentId, p && String(p.category) !== 'adult' ? p : null);
+    }
+    return byId.get(parentId) ?? null;
+  };
 
   const rootNorm = path.resolve(MEDIA_ROOT);
 
-  return allItems.map((it) => {
-    const parent = it.parentId ? byId.get(it.parentId) : null;
+  const items = allItems.map((it) => {
+    const parent = parentOf(it.parentId);
     let relPath = '';
     if (it.filePath && !it.filesRemoved && !String(it.filePath).startsWith('virtual://') && !String(it.filePath).startsWith('archived://')) {
       const abs = path.resolve(it.filePath);
@@ -453,6 +480,7 @@ function exportLocalCatalogForPeers(): PeerRemoteItem[] {
       lastPlayedAt: it.lastPlayedAt,
     };
   });
+  return { items, nextCursor: hasMore && pageRows.length > 0 ? String(pageRows[pageRows.length - 1].id) : null };
 }
 
 type PeerProgressRow = { position_sec: number; duration_sec: number; completed: number; play_count: number; last_played_at: number };
@@ -604,7 +632,8 @@ async function fetchPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
     const canRevalidate = Boolean(prev && prev.online && prev.etag && now - prev.lastFullFetchAt < CATALOG_FULL_REFRESH_MS);
     const headers: Record<string, string> = {};
     if (canRevalidate) headers['If-None-Match'] = prev!.etag;
-    const resp = await peerFetch(peer, '/api/hub/peer/remote/catalog', { method: 'GET', headers }, 8000);
+    const catalogPath = `/api/hub/peer/remote/catalog?limit=${CATALOG_PAGE_SIZE}`;
+    const resp = await peerFetch(peer, catalogPath, { method: 'GET', headers }, 8000);
     if (resp.status === 304 && prev && canRevalidate) {
       await discardBody(resp);
       // Unchanged on the peer: keep its items, but re-apply local peer_progress (it may have moved here).
@@ -623,10 +652,28 @@ async function fetchPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
     }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = (await resp.json()) as any;
-    const rawItems: PeerRemoteItem[] = Array.isArray(data.items) ? data.items : [];
+    let etag = String(resp.headers.get('etag') || '');
+    const rawItems: PeerRemoteItem[] = Array.isArray(data.items) ? [...data.items] : [];
+    // COR-22: follow nextCursor until the whole catalog is here (a hub that does not page sends no cursor).
+    let cursor: string | null = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null;
+    for (let page = 1; cursor && page < MAX_CATALOG_PAGES; page++) {
+      const next = await peerFetch(peer, `${catalogPath}&after=${encodeURIComponent(cursor)}`, { method: 'GET' }, 8000);
+      if (!next.ok) {
+        await discardBody(next);
+        throw new Error(`HTTP ${next.status}`);
+      }
+      // The catalog changed while paging: keep what arrived, but do not revalidate against this tag next time.
+      if (String(next.headers.get('etag') || '') !== etag) etag = '';
+      const pageData = (await next.json()) as any;
+      const pageItems: PeerRemoteItem[] = Array.isArray(pageData.items) ? pageData.items : [];
+      rawItems.push(...pageItems);
+      const nextCursor = typeof pageData.nextCursor === 'string' && pageData.nextCursor ? pageData.nextCursor : null;
+      // A page may be empty when the sender filtered every row on it; only a repeated cursor ends the walk early.
+      cursor = nextCursor && nextCursor !== cursor ? nextCursor : null;
+    }
     const rawMap = new Map<string, PeerRemoteItem>();
     for (const r of rawItems) rawMap.set(r.id, r);
-    const hydrated = hydratePeerRemoteItems(peer, rawItems);
+    const hydrated = hydratePeerRemoteItems(peer, Array.from(rawMap.values()));
 
     const entry: PeerCacheEntry = {
       peer,
@@ -643,7 +690,7 @@ async function fetchPeerCatalog(peer: PeerNodeConfig): Promise<PeerCacheEntry> {
       diskAvailBytes: Number(data.diskAvailBytes ?? 0),
       items: hydrated,
       rawByRemoteId: rawMap,
-      etag: String(resp.headers.get('etag') || ''),
+      etag,
       lastFullFetchAt: now,
     };
     peerCache.set(peer.name, entry);
@@ -3197,7 +3244,12 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     }
     const vault = getVault();
     const disk = getDiskUsage(MEDIA_ROOT);
-    const items = exportLocalCatalogForPeers();
+    // COR-22: ?limit=N&after=<cursor> pages through the whole catalog; without a limit every item is sent.
+    const limit = Number(req.query.limit ?? 0);
+    const { items, nextCursor } = exportLocalCatalogForPeers({
+      afterId: typeof req.query.after === 'string' ? req.query.after : '',
+      limit: Number.isFinite(limit) && limit > 0 ? limit : 0,
+    });
     res.json({
       ok: true,
       nodeName: vault.nodeName,
@@ -3208,6 +3260,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
       diskAvailBytes: disk.availBytes,
       generatedAt: Date.now(),
       items,
+      nextCursor,
     });
   });
 
