@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server-and-web:
+    name: Server, MCP, Web Build & PII Audit (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install, build & test server (including embedded MCP suite)
+        working-directory: server
+        run: |
+          npm ci
+          npm test
+
+      - name: Verify Python universal MCP bridge syntax & self-test
+        run: |
+          python3 -m py_compile mcp/media_hub_mcp.py
+          python3 mcp/media_hub_mcp.py --self-test
+
+      - name: Install & build web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify cross-platform icon generator
+        run: node scripts/make-icon.mjs windows/MediaHubApp/MediaHub.ico
+
+      - name: Zero-PII & secret leak audit
+        run: |
+          python3 - << 'PY'
+          import os, re, sys
+          patterns = [
+              r'[a-z0-9-]+\.(?!example\.ts\.net|tailnet\.ts\.net|your-tailnet\.ts\.net)[a-z0-9-]+\.ts\.net',
+              r'RINCON_[0-9A-F]{12,}',
+              r'sk-[a-zA-Z0-9]{20,}',
+              r'ghp_[a-zA-Z0-9]{20,}',
+              r'[A-Za-z0-9._%+-]+@gmail\.com',
+              r'(?<![A-Za-z0-9_])C:\\Users\\(?!<user>|YourUser|username)[A-Za-z0-9._-]+\\',
+              r'(?<![A-Za-z0-9_])/Users/(?!<user>|youruser|username)[A-Za-z0-9._-]+/',
+          ]
+          rx = re.compile('|'.join(patterns), re.IGNORECASE)
+          skip = {'node_modules', '.git', 'dist', 'bin', 'obj'}
+          hits = []
+          for dp, dn, fn in os.walk('.'):
+              dn[:] = [d for d in dn if d not in skip]
+              for f in fn:
+                  if f in ('package-lock.json', 'ci.yml'):
+                      continue
+                  p = os.path.join(dp, f)
+                  with open(p, 'r', encoding='utf-8', errors='ignore') as fh:
+                      for i, line in enumerate(fh, 1):
+                          if rx.search(line):
+                              hits.append(f'{p}:{i}: {line.strip()[:120]}')
+          if hits:
+              print('PII/secret leaks detected:\n' + '\n'.join(hits))
+              sys.exit(1)
+          print('PII audit passed: 0 leaks.')
+          PY
+
+  windows-native:
+    name: Windows Native Desktop Shell (x64 & ARM64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build & test server, MCP bridge & web UI
+        shell: pwsh
+        run: |
+          Set-Location server; npm ci; npm test; Set-Location ..
+          python mcp/media_hub_mcp.py --self-test
+          Set-Location web; npm ci; npm run build; Set-Location ..
+
+      - name: Generate Windows icon & publish native win-x64 and win-arm64
+        shell: pwsh
+        run: |
+          node scripts/make-icon.mjs windows/MediaHubApp/MediaHub.ico
+          dotnet publish windows/MediaHubApp/MediaHubApp.csproj -c Release -r win-x64 --no-self-contained -o dist/windows/win-x64
+          dotnet publish windows/MediaHubApp/MediaHubApp.csproj -c Release -r win-arm64 --no-self-contained -o dist/windows/win-arm64
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaHub-Windows-x64
+          path: dist/windows/win-x64

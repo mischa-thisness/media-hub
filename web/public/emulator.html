@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MediaHub Retro Player</title>
+  <style>
+    html, body, #game {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #06070a;
+      color: #e4e4e7;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      overflow: hidden;
+    }
+    #err {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      padding: 24px;
+      text-align: center;
+      color: #f87171;
+    }
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <div id="err"></div>
+  <script>
+    const ALLOWED_CORES = new Set(['nes', 'snes', 'gba', 'gb', 'n64', 'nds', 'segaMD', 'psx']);
+    const params = new URLSearchParams(window.location.search);
+    const rawCore = params.get('core') || 'snes';
+    const core = ALLOWED_CORES.has(rawCore) ? rawCore : 'snes';
+    const rom = params.get('rom') || '';
+    const title = params.get('title') || 'Retro Game';
+
+    const validRom = rom.startsWith('/api/hub/file/') && !rom.includes('..') && !rom.includes('//');
+    if (!validRom) {
+      document.getElementById('game').style.display = 'none';
+      const el = document.getElementById('err');
+      el.style.display = 'flex';
+      el.textContent = 'Invalid or missing local ROM URL.';
+    } else {
+      window.EJS_player = '#game';
+      window.EJS_core = core;
+      window.EJS_gameUrl = rom;
+      window.EJS_gameName = title;
+      window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+      window.EJS_color = '#6366f1';
+      window.EJS_startOnLoaded = true;
+      const script = document.createElement('script');
+      script.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
+      script.onerror = () => {
+        document.getElementById('game').style.display = 'none';
+        const el = document.getElementById('err');
+        el.style.display = 'flex';
+        el.textContent = 'Unable to load EmulatorJS runtime (check network connection).';
+      };
+      document.body.appendChild(script);
+    }
+  </script>
+</body>
+</html>

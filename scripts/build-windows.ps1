@@ -1,0 +1,174 @@
+<#
+.SYNOPSIS
+    Builds and packages MediaHub for Windows (server, web UI, icon, and native WebView2 MediaHub.exe).
+
+.PARAMETER Arch
+    Target Windows architecture: x64 or arm64 (auto-detected if omitted).
+
+.PARAMETER SelfContained
+    Bundle the .NET 8 desktop runtime inside the output directory so no separate .NET install is required.
+
+.PARAMETER InstallDir
+    Destination directory for the packaged Windows app (defaults to %LOCALAPPDATA%\Programs\MediaHub).
+
+.PARAMETER SkipInstall
+    Build into dist\windows\MediaHub inside the repo without installing to %LOCALAPPDATA%\Programs\MediaHub or creating Start Menu shortcuts.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("x64", "arm64", "")]
+    [string]$Arch = "",
+    [switch]$SelfContained,
+    [string]$InstallDir = "",
+    [switch]$SkipInstall
+)
+
+$ErrorActionPreference = "Stop"
+
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ([string]::IsNullOrWhiteSpace($Arch)) {
+    $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+}
+$Rid = "win-$Arch"
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = if ($SkipInstall) {
+        Join-Path $Root "dist\windows\MediaHub-$Arch"
+    } else {
+        Join-Path $env:LOCALAPPDATA "Programs\MediaHub"
+    }
+}
+
+Write-Host "==> Checking toolchain (Node.js 22+ & .NET 8 SDK)..." -ForegroundColor Cyan
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCmd) { throw "Node.js 22+ is required. Install via: winget install OpenJS.NodeJS" }
+$nodeVer = (& node -v).Trim()
+Write-Host "    Node: $nodeVer"
+
+$dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $dotnetCmd) { throw ".NET 8 SDK is required. Install via: winget install Microsoft.DotNet.SDK.8" }
+$dotnetVer = (& dotnet --version).Trim()
+Write-Host "    .NET SDK: $dotnetVer"
+
+Write-Host "==> Building MediaHub server..." -ForegroundColor Cyan
+Push-Location (Join-Path $Root "server")
+try {
+    npm install --no-audit --no-fund
+    npm run build
+} finally {
+    Pop-Location
+}
+
+Write-Host "==> Building MediaHub web UI..." -ForegroundColor Cyan
+Push-Location (Join-Path $Root "web")
+try {
+    npm install --no-audit --no-fund
+    npm run build
+} finally {
+    Pop-Location
+}
+
+Write-Host "==> Generating native multi-resolution Windows icon (MediaHub.ico)..." -ForegroundColor Cyan
+$IconPath = Join-Path $Root "windows\MediaHubApp\MediaHub.ico"
+node (Join-Path $Root "scripts\make-icon.mjs") $IconPath
+
+Write-Host "==> Stopping any running MediaHub daemon & UI instances..." -ForegroundColor Cyan
+if (-not $SkipInstall) {
+    $existingTask = Get-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+    if ($existingTask) {
+        Stop-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+    }
+    $installedEntry = Join-Path $InstallDir "server\dist\index.js"
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($installedEntry, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+Get-Process -Name "MediaHub" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
+
+Write-Host "==> Publishing native Windows desktop shell ($Rid)..." -ForegroundColor Cyan
+$Csproj = Join-Path $Root "windows\MediaHubApp\MediaHubApp.csproj"
+$StageDir = Join-Path $Root "dist\windows\stage-$Arch"
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+
+$pubArgs = @(
+    "publish", $Csproj,
+    "-c", "Release",
+    "-r", $Rid,
+    "-o", $StageDir
+)
+if ($SelfContained) {
+    $pubArgs += @("--self-contained", "true", "-p:IncludeNativeLibrariesForSelfExtract=true")
+} else {
+    $pubArgs += @("--no-self-contained")
+}
+& dotnet @pubArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+Write-Host "==> Staging server & web assets alongside MediaHub.exe..." -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Copy-Item -Path (Join-Path $StageDir "*") -Destination $InstallDir -Recurse -Force
+
+$DestServer = Join-Path $InstallDir "server"
+$DestWebDist = Join-Path $InstallDir "web\dist"
+New-Item -ItemType Directory -Force -Path (Join-Path $DestServer "dist") | Out-Null
+New-Item -ItemType Directory -Force -Path $DestWebDist | Out-Null
+
+Copy-Item -Path (Join-Path $Root "server\dist\*") -Destination (Join-Path $DestServer "dist") -Recurse -Force
+Copy-Item -Path (Join-Path $Root "server\package.json") -Destination $DestServer -Force
+if (Test-Path (Join-Path $Root "server\package-lock.json")) {
+    Copy-Item -Path (Join-Path $Root "server\package-lock.json") -Destination $DestServer -Force
+}
+Copy-Item -Path (Join-Path $Root "web\dist\*") -Destination $DestWebDist -Recurse -Force
+
+Write-Host "==> Installing production server dependencies in $DestServer..." -ForegroundColor Cyan
+Push-Location $DestServer
+try {
+    npm ci --omit=dev --no-audit --no-fund 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        npm install --omit=dev --no-audit --no-fund
+    }
+} finally {
+    Pop-Location
+}
+
+if (-not $SkipInstall) {
+    Write-Host "==> Creating Start Menu shortcut..." -ForegroundColor Cyan
+    try {
+        $StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+        $ShortcutPath = Join-Path $StartMenu "MediaHub.lnk"
+        $WshShell = New-Object -ComObject WScript.Shell
+        $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+        $Shortcut.TargetPath = Join-Path $InstallDir "MediaHub.exe"
+        $Shortcut.WorkingDirectory = $InstallDir
+        $Shortcut.IconLocation = (Join-Path $InstallDir "MediaHub.exe") + ",0"
+        $Shortcut.Description = "MediaHub - Unified Media Discovery, Download & Playback Hub"
+        $Shortcut.Save()
+    } catch {
+        Write-Warning "Could not create Start Menu shortcut: $_"
+    }
+
+    # Restart background Scheduled Task if the user registered MediaHubDaemon (and migrate legacy visible node.exe tasks)
+    $task = Get-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+    if ($task) {
+        $mediaHubExe = Join-Path $InstallDir "MediaHub.exe"
+        $desiredArgs = "--daemon --server-dir `"$DestServer`""
+        $currentAction = $task.Actions | Select-Object -First 1
+        $needsUpgrade = (-not $currentAction) -or
+            ($currentAction.Execute -ne $mediaHubExe) -or
+            ($currentAction.Arguments -ne $desiredArgs) -or
+            (-not $task.Settings.Hidden)
+        if ($needsUpgrade) {
+            Write-Host "==> Upgrading MediaHubDaemon task to silent windowless launcher..." -ForegroundColor Cyan
+            $newAction = New-ScheduledTaskAction -Execute $mediaHubExe -Argument $desiredArgs -WorkingDirectory $DestServer
+            $task.Settings.Hidden = $true
+            Set-ScheduledTask -TaskName "MediaHubDaemon" -Action $newAction -Settings $task.Settings | Out-Null
+        }
+        Write-Host "==> Starting MediaHubDaemon scheduled task (hidden)..." -ForegroundColor Cyan
+        Start-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ""
+Write-Host "==> Done! Built native Windows MediaHub at:" -ForegroundColor Green
+Write-Host "    $(Join-Path $InstallDir 'MediaHub.exe')" -ForegroundColor White

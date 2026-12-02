@@ -1,0 +1,501 @@
+import fs from 'fs';
+import path from 'path';
+import {
+  archiveMediaItem,
+  buildArchivedSnapshotFromItem,
+  buildCanonicalKey,
+  getCanonicalKeyForLocalItem,
+  getDb,
+  getMediaById,
+  hydrateItem,
+  listChildren,
+  purgeMediaItemRecord,
+  recordOrganizerAction,
+  type ArchivedItemSnapshot,
+} from './db.js';
+import {
+  DOWNLOADS_ROOT,
+  DOWNLOADS_TOR,
+  getDirSizeBytes,
+  IS_MAC,
+  IS_WINDOWS,
+  isPathInside,
+  MEDIA_ROOT,
+  moveToTrash,
+} from './platform.js';
+import { detachMatchingTransmissionTorrents } from './torrentClient.js';
+import { formatBytes, getVault } from './vault.js';
+
+const TRASH_NAME = IS_WINDOWS ? 'Recycle Bin' : IS_MAC ? 'macOS Trash' : 'Trash';
+
+const REAL_MEDIA_EXTS = new Set([
+  '.mkv', '.mp4', '.m4v', '.mov', '.avi', '.webm', '.ts', '.m2ts',
+  '.flac', '.m4a', '.mp3', '.aac', '.opus', '.ogg', '.wav', '.alac', '.m4b',
+  '.epub', '.pdf', '.cbz', '.cbr', '.mobi', '.azw3',
+  '.nes', '.sfc', '.smc', '.gba', '.gbc', '.gb', '.n64', '.z64', '.v64', '.nds', '.md', '.gen', '.bin', '.cue', '.chd', '.iso',
+  '.app', '.dmg', '.pkg', '.exe', '.msi',
+]);
+const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+
+function getProtectedDirSet(): Set<string> {
+  const dirs = [
+    MEDIA_ROOT,
+    DOWNLOADS_ROOT,
+    DOWNLOADS_TOR,
+    path.join(MEDIA_ROOT, 'Movies'),
+    path.join(MEDIA_ROOT, 'TV'),
+    path.join(MEDIA_ROOT, 'Music'),
+    path.join(MEDIA_ROOT, 'Audiobooks'),
+    path.join(MEDIA_ROOT, 'Books'),
+    path.join(MEDIA_ROOT, 'Games'),
+    path.join(DOWNLOADS_TOR, 'incom'),
+    path.join(DOWNLOADS_TOR, 'comp'),
+  ];
+  const out = new Set<string>();
+  for (const d of dirs) {
+    const r = path.resolve(d);
+    out.add(IS_WINDOWS ? r.toLowerCase() : r);
+    try {
+      if (fs.existsSync(r)) {
+        const real = fs.realpathSync(r);
+        out.add(IS_WINDOWS ? real.toLowerCase() : real);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return out;
+}
+
+function isProtectedDir(dirPath: string, protectedSet: Set<string>): boolean {
+  const r = path.resolve(dirPath);
+  const norm = IS_WINDOWS ? r.toLowerCase() : r;
+  if (protectedSet.has(norm)) return true;
+  try {
+    if (fs.existsSync(r)) {
+      const real = fs.realpathSync(r);
+      if (protectedSet.has(IS_WINDOWS ? real.toLowerCase() : real)) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function dirHasRemainingRealMedia(dirPath: string): boolean {
+  if (!fs.existsSync(dirPath)) return false;
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return true; // conservative: don't trash unreadable folder
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name.toLowerCase().endsWith('.app')) return true;
+        stack.push(full);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (REAL_MEDIA_EXTS.has(ext)) {
+          // Ignore tiny video sample clips (< 25 MB)
+          if (['.mkv', '.mp4', '.m4v', '.mov', '.avi', '.webm'].includes(ext)) {
+            try {
+              if (fs.statSync(full).size < 25 * 1024 * 1024) continue;
+            } catch {
+              continue;
+            }
+          }
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function collectMatchingSidecarSubtitles(mediaFilePath: string): string[] {
+  const subs: string[] = [];
+  const dir = path.dirname(mediaFilePath);
+  const stem = path.basename(mediaFilePath, path.extname(mediaFilePath));
+  if (!fs.existsSync(dir)) return subs;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      const ext = path.extname(f).toLowerCase();
+      if (!SUB_EXTS.has(ext)) continue;
+      const fStem = path.basename(f, ext);
+      if (fStem === stem || fStem.startsWith(stem + '.')) {
+        subs.push(path.join(dir, f));
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return subs;
+}
+
+export interface LocalRemovalRequest {
+  itemId?: string;
+  canonicalKey?: string;
+  category?: string;
+  tmdbId?: number | null;
+  parentTmdbId?: number | null;
+  title?: string;
+  year?: string;
+  seasonNum?: number | null;
+  episodeNum?: number | null;
+  keepWatched?: boolean;
+  watchedOnly?: boolean;
+  source?: string;
+  deletedAt?: number;
+  /**
+   * Safety guard for delayed offline CRDT tombstones: skip trashing any local
+   * file whose addedAt or mtimeMs is >= maxFileAgeBeforeTs (protects newer re-downloads).
+   */
+  maxFileAgeBeforeTs?: number;
+}
+
+export interface LocalRemovalResult {
+  ok: boolean;
+  found: boolean;
+  nodeName: string;
+  nodeLabel: string;
+  trashedPaths: string[];
+  trashedTorrents: string[];
+  freedBytes: number;
+  archivedCount: number;
+  removedCount: number;
+  skippedNewerCount: number;
+  canonicalKeys: string[];
+  archivedSnapshots: ArchivedItemSnapshot[];
+  primaryItem: any | null;
+  errors: string[];
+}
+
+export function findLocalItemsMatchingRequest(req: LocalRemovalRequest): any[] {
+  if (req.itemId) {
+    const it = getMediaById(req.itemId);
+    return it ? [it] : [];
+  }
+
+  const db = getDb();
+  const targetKey = (req.canonicalKey || '').trim();
+  const cat = (req.category || '').trim();
+  const rows = (
+    cat
+      ? db
+          .prepare(
+            `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
+             FROM media_items m
+             LEFT JOIN playback_state p ON p.item_id = m.id
+             WHERE m.category = ?`
+          )
+          .all(cat)
+      : db
+          .prepare(
+            `SELECT m.*, p.position_sec, p.duration_sec AS pb_duration_sec, p.completed, p.play_count, p.last_played_at
+             FROM media_items m
+             LEFT JOIN playback_state p ON p.item_id = m.id`
+          )
+          .all()
+  ) as any[];
+
+  const hydrated = rows.map(hydrateItem).filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const matches: any[] = [];
+
+  // Precompute fallback key if caller sent fields without canonicalKey
+  const computedKey =
+    targetKey ||
+    (req.category && req.title
+      ? buildCanonicalKey({
+          category: req.category,
+          tmdbId: req.tmdbId,
+          parentTmdbId: req.parentTmdbId,
+          title: req.title,
+          parentTitle: req.title,
+          year: req.year,
+          seasonNum: req.seasonNum,
+          episodeNum: req.episodeNum,
+        })
+      : '');
+
+  for (const item of hydrated) {
+    const k = getCanonicalKeyForLocalItem(item);
+    if (computedKey && k === computedKey) {
+      matches.push(item);
+      continue;
+    }
+    if (req.tmdbId && item.tmdbId === req.tmdbId && (!cat || item.category === cat)) {
+      if (item.category === 'tv_episode') {
+        if (item.seasonNum === req.seasonNum && item.episodeNum === req.episodeNum) {
+          matches.push(item);
+        }
+      } else {
+        matches.push(item);
+      }
+    }
+  }
+
+  return matches;
+}
+
+export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<LocalRemovalResult> {
+  const vault = getVault();
+  const keepWatched = req.keepWatched !== false;
+  const watchedOnly = Boolean(req.watchedOnly);
+  const source = req.source || 'manual';
+  const now = req.deletedAt || Date.now();
+
+  const result: LocalRemovalResult = {
+    ok: true,
+    found: false,
+    nodeName: vault.nodeName,
+    nodeLabel: vault.nodeLabel,
+    trashedPaths: [],
+    trashedTorrents: [],
+    freedBytes: 0,
+    archivedCount: 0,
+    removedCount: 0,
+    skippedNewerCount: 0,
+    canonicalKeys: [],
+    archivedSnapshots: [],
+    primaryItem: null,
+    errors: [],
+  };
+
+  const matchedTop = findLocalItemsMatchingRequest(req);
+  if (matchedTop.length === 0) {
+    return result;
+  }
+
+  result.found = true;
+
+  // Expand containers (tv_show, music_album) into leaf file items
+  const leafItems: any[] = [];
+  const containers: any[] = [];
+  const seenLeafIds = new Set<string>();
+
+  for (const m of matchedTop) {
+    if (m.category === 'tv_show' || m.category === 'music_album') {
+      containers.push(m);
+      const children = listChildren(m.id).filter((c): c is NonNullable<typeof c> => Boolean(c));
+      for (const ch of children) {
+        if (watchedOnly && !ch.completed) continue;
+        if (!seenLeafIds.has(ch.id)) {
+          seenLeafIds.add(ch.id);
+          leafItems.push(ch);
+        }
+      }
+    } else if (!seenLeafIds.has(m.id)) {
+      seenLeafIds.add(m.id);
+      leafItems.push(m);
+    }
+  }
+
+  const protectedDirs = getProtectedDirSet();
+  const primaryRealFiles: string[] = [];
+  const allFilePathsToTrash: string[] = [];
+  const candidateParentDirs = new Set<string>();
+  const leafToProcess: any[] = [];
+
+  for (const item of leafItems) {
+    // Timestamp safety guard for offline CRDT tombstones
+    if (req.maxFileAgeBeforeTs && !item.filesRemoved) {
+      const fileTs = Math.max(Number(item.addedAt || 0), Number(item.mtimeMs || 0));
+      if (fileTs >= req.maxFileAgeBeforeTs) {
+        result.skippedNewerCount++;
+        continue;
+      }
+    }
+
+    leafToProcess.push(item);
+    if (item.filesRemoved) continue;
+
+    const itemPaths: string[] = [];
+    if (item.filePath && !item.filePath.startsWith('virtual://') && !item.filePath.startsWith('archived://')) {
+      itemPaths.push(item.filePath);
+    }
+    if (Array.isArray(item.extra?.files)) {
+      for (const f of item.extra.files) {
+        if (typeof f === 'string' && f.trim()) itemPaths.push(f);
+      }
+    }
+
+    for (const rawP of itemPaths) {
+      const resolved = path.resolve(rawP);
+      const allowed = isPathInside(resolved, MEDIA_ROOT) || isPathInside(resolved, DOWNLOADS_ROOT);
+      if (!allowed) continue;
+      primaryRealFiles.push(resolved);
+      allFilePathsToTrash.push(resolved);
+      candidateParentDirs.add(path.dirname(resolved));
+
+      // Collect sidecar subtitles matching this media file
+      for (const sp of collectMatchingSidecarSubtitles(resolved)) {
+        const sr = path.resolve(sp);
+        if (isPathInside(sr, MEDIA_ROOT) || isPathInside(sr, DOWNLOADS_ROOT)) {
+          allFilePathsToTrash.push(sr);
+        }
+      }
+    }
+
+    if (Array.isArray(item.subtitles)) {
+      for (const sub of item.subtitles) {
+        const sp = String(sub?.path || '').trim();
+        if (!sp || sp.startsWith('http://') || sp.startsWith('https://')) continue;
+        const sr = path.resolve(sp);
+        if (isPathInside(sr, MEDIA_ROOT) || isPathInside(sr, DOWNLOADS_ROOT)) {
+          allFilePathsToTrash.push(sr);
+        }
+      }
+    }
+  }
+
+  // 1. Detach matching active Transmission seeds & collect their Downloads/tor clone/hardlink copies
+  if (primaryRealFiles.length > 0) {
+    try {
+      const detached = await detachMatchingTransmissionTorrents(primaryRealFiles);
+      for (const t of detached.removedTorrents) {
+        result.trashedTorrents.push(t.name);
+      }
+      for (const sp of detached.seedPathsToTrash) {
+        if (isPathInside(sp, DOWNLOADS_ROOT) && !isProtectedDir(sp, protectedDirs)) {
+          allFilePathsToTrash.push(sp);
+        }
+      }
+    } catch {
+      // Transmission offline or unreachable — proceed safely with file removal
+    }
+  }
+
+  // 2. Move collected files (and any seed folders) safely to OS Trash / Recycle Bin
+  const seenTrash = new Set<string>();
+  const successfullyTrashedPrimary = new Set<string>();
+  const failedPrimary = new Set<string>();
+  const normKey = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
+
+  for (const rawTarget of allFilePathsToTrash) {
+    const resolved = path.resolve(rawTarget);
+    const nk = normKey(resolved);
+    if (seenTrash.has(nk)) continue;
+    seenTrash.add(nk);
+
+    if (isProtectedDir(resolved, protectedDirs)) continue;
+    if (!fs.existsSync(resolved)) {
+      successfullyTrashedPrimary.add(nk);
+      continue;
+    }
+
+    let targetBytes = 0;
+    try {
+      const st = fs.statSync(resolved);
+      targetBytes = st.isDirectory() ? await getDirSizeBytes(resolved) : st.size;
+    } catch {
+      targetBytes = 0;
+    }
+
+    const ok = await moveToTrash(resolved);
+    if (ok) {
+      result.trashedPaths.push(resolved);
+      result.freedBytes += targetBytes;
+      successfullyTrashedPrimary.add(nk);
+    } else {
+      failedPrimary.add(nk);
+      result.errors.push(`Could not move "${path.basename(resolved)}" to ${TRASH_NAME}`);
+    }
+  }
+
+  // 3. Clean up empty or junk-only parent folders (e.g. Movie folder, Season folder -> Show folder)
+  const dirsToCheck = Array.from(candidateParentDirs).sort((a, b) => b.length - a.length);
+  for (const dir of dirsToCheck) {
+    let cur = path.resolve(dir);
+    for (let depth = 0; depth < 2; depth++) {
+      if (!fs.existsSync(cur)) break;
+      if (isProtectedDir(cur, protectedDirs)) break;
+      const insideAllowed = isPathInside(cur, MEDIA_ROOT) || isPathInside(cur, DOWNLOADS_ROOT);
+      if (!insideAllowed) break;
+      if (dirHasRemainingRealMedia(cur)) break;
+
+      const parent = path.dirname(cur);
+      const ok = await moveToTrash(cur);
+      if (ok) {
+        result.trashedPaths.push(cur);
+      }
+      cur = parent;
+    }
+  }
+
+  // 4. Update SQLite rows: archive (keep as watched) OR purge
+  const canonicalSet = new Set<string>();
+
+  for (const item of leafToProcess) {
+    // If primary file still exists on disk and failed to move to trash, do NOT lie in DB
+    const fp = item.filePath ? path.resolve(item.filePath) : '';
+    if (fp && !item.filesRemoved && failedPrimary.has(normKey(fp)) && fs.existsSync(fp)) {
+      continue;
+    }
+
+    const cKey = getCanonicalKeyForLocalItem(item);
+    if (cKey) canonicalSet.add(cKey);
+
+    if (keepWatched) {
+      const archived = archiveMediaItem(item.id, true, source, now);
+      if (archived?.item) {
+        result.archivedCount++;
+        const snap = buildArchivedSnapshotFromItem(archived.item, now);
+        if (snap) result.archivedSnapshots.push(snap);
+        if (!result.primaryItem) result.primaryItem = archived.item;
+      }
+    } else {
+      if (purgeMediaItemRecord(item.id)) {
+        result.removedCount++;
+      }
+    }
+  }
+
+  // Update containers (tv_show / music_album)
+  for (const cont of containers) {
+    const cKey = getCanonicalKeyForLocalItem(cont);
+    if (cKey && !watchedOnly) canonicalSet.add(cKey);
+    const remainingChildren = listChildren(cont.id).filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const playableLeft = remainingChildren.filter((c) => !c.filesRemoved);
+
+    if (keepWatched) {
+      if (!watchedOnly && playableLeft.length === 0) {
+        const archived = archiveMediaItem(cont.id, remainingChildren.length === 0, source, now);
+        if (archived?.item) {
+          const snap = buildArchivedSnapshotFromItem(archived.item, now);
+          if (snap) result.archivedSnapshots.push(snap);
+          result.primaryItem = archived.item;
+        }
+      } else {
+        result.primaryItem = getMediaById(cont.id);
+      }
+    } else if (remainingChildren.length === 0) {
+      purgeMediaItemRecord(cont.id);
+    }
+  }
+
+  result.canonicalKeys = Array.from(canonicalSet);
+
+  if (result.trashedPaths.length > 0) {
+    const label = matchedTop[0]?.title || 'Media Item';
+    recordOrganizerAction(
+      'remove_files',
+      result.trashedPaths[0],
+      TRASH_NAME,
+      `Removed ${result.trashedPaths.length} item(s) (${formatBytes(result.freedBytes)}) for "${label}" · ${
+        keepWatched ? 'kept as watched in library' : 'removed from library'
+      }`
+    );
+  }
+
+  if (result.errors.length > 0 && result.trashedPaths.length === 0 && result.archivedCount === 0 && result.removedCount === 0) {
+    result.ok = false;
+  }
+
+  return result;
+}

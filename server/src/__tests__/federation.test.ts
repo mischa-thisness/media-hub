@@ -1,0 +1,743 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-fed-test-'));
+const DATA_DIR = path.join(TEST_ROOT, 'data');
+const MEDIA_DIR = path.join(TEST_ROOT, 'Media');
+const DOWNLOADS_DIR = path.join(TEST_ROOT, 'Downloads');
+const TRASH_DIR = path.join(TEST_ROOT, 'trash');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.join(MEDIA_DIR, 'Movies'), { recursive: true });
+fs.mkdirSync(path.join(MEDIA_DIR, 'TV'), { recursive: true });
+fs.mkdirSync(path.join(MEDIA_DIR, 'Legacy'), { recursive: true });
+fs.mkdirSync(path.join(DOWNLOADS_DIR, 'tor', 'comp'), { recursive: true });
+fs.mkdirSync(TRASH_DIR, { recursive: true });
+
+const PEER_TOKEN = 'test-peer-token-0123456789abcdef0123456789abcdef';
+
+process.env.MEDIAHUB_DATA_DIR = DATA_DIR;
+process.env.MEDIAHUB_MEDIA_DIR = MEDIA_DIR;
+process.env.MEDIAHUB_DOWNLOADS_DIR = DOWNLOADS_DIR;
+process.env.MEDIAHUB_TRASH_DIR = TRASH_DIR;
+process.env.MEDIAHUB_PEER_TOKEN = PEER_TOKEN;
+process.env.MEDIAHUB_NODE_NAME = 'test-node';
+process.env.MEDIAHUB_NODE_LABEL = 'Test Node';
+process.env.NODE_ENV = 'test';
+
+function rawReq(opts: {
+  port: number;
+  method?: string;
+  reqPath: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const hdrs: Record<string, string | number> = { ...(opts.headers || {}) };
+    if (opts.body !== undefined && !('Content-Length' in hdrs)) {
+      hdrs['Content-Length'] = Buffer.byteLength(opts.body, 'utf8');
+    }
+    const req = http.request(
+      { host: '127.0.0.1', port: opts.port, method: opts.method || 'GET', path: opts.reqPath, headers: hdrs },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      }
+    );
+    req.on('error', reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite', () => {
+  let dbMod: typeof import('../db.js');
+  let vaultMod: typeof import('../vault.js');
+  let torrentMod: typeof import('../torrentClient.js');
+  let peerMod: typeof import('../peerMesh.js');
+  let scannerMod: typeof import('../scanner.js');
+  let indexMod: typeof import('../index.js');
+
+  let mainServer: http.Server;
+  let mainPort = 0;
+
+  let mockTransServer: http.Server;
+  let mockTransPort = 0;
+  let transAddedMagnets: string[] = [];
+  let transActions: string[] = [];
+  let mockTorrents: any[] = [];
+
+  let mockPeerServer: http.Server;
+  let mockPeerPort = 0;
+  let mockPeerRemoveCalls: any[] = [];
+  let mockPeerCatalogItems: any[] = [];
+
+  before(async () => {
+    mockTorrents = [
+      {
+        id: 7,
+        name: 'Sample.Movie.TR.2026',
+        status: 4,
+        percentDone: 0.5,
+        rateDownload: 1024,
+        rateUpload: 128,
+        eta: 60,
+        totalSize: 5000000,
+        leftUntilDone: 2500000,
+        downloadDir: DOWNLOADS_DIR,
+        uploadRatio: 0.1,
+        peersConnected: 5,
+        errorString: '',
+        addedDate: 2000,
+        files: [{ name: 'tr_dl.mkv', length: 5000000 }],
+      },
+    ];
+
+    // 1. Spin up mock Transmission RPC server
+    mockTransServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const parsed = body ? JSON.parse(body) : {};
+        if (parsed.method === 'session-stats') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'success', arguments: { downloadSpeed: 1024, uploadSpeed: 512, activeTorrentCount: mockTorrents.length } }));
+          return;
+        }
+        if (parsed.method === 'session-get') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'success', arguments: { seedRatioLimited: true, seedRatioLimit: 1.5 } }));
+          return;
+        }
+        if (parsed.method === 'torrent-get') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'success', arguments: { torrents: mockTorrents } }));
+          return;
+        }
+        if (parsed.method === 'torrent-add') {
+          transAddedMagnets.push(String(parsed.arguments?.filename || ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'success' }));
+          return;
+        }
+        transActions.push(`${parsed.method}:${JSON.stringify(parsed.arguments?.ids)}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result: 'success' }));
+      });
+    });
+    await new Promise<void>((resolve) =>
+      mockTransServer.listen(0, '127.0.0.1', () => {
+        mockTransPort = (mockTransServer.address() as any).port;
+        resolve();
+      })
+    );
+
+    // 2. Spin up mock Peer Node server (simulating MacBook Pro peer for bidirectional removal tests)
+    mockPeerServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const u = req.url || '';
+        const auth = String(req.headers.authorization || '');
+        if (auth !== `Bearer ${PEER_TOKEN}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        if (u === '/api/hub/peer/remote/catalog') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              nodeName: 'remote-mac',
+              nodeLabel: 'MacBook Pro',
+              os: 'darwin',
+              version: '4.2.0',
+              diskAvailBytes: 1234567890,
+              items: mockPeerCatalogItems,
+            })
+          );
+          return;
+        }
+        if (u === '/api/hub/peer/remote/remove-files') {
+          const parsed = body ? JSON.parse(body) : {};
+          mockPeerRemoveCalls.push(parsed);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              found: true,
+              nodeName: 'remote-mac',
+              nodeLabel: 'MacBook Pro',
+              trashedPaths: ['/Users/youruser/Media/Movies/RemoteFilm (2026)/RemoteFilm (2026).mkv'],
+              trashedTorrents: [],
+              freedBytes: 4200000000,
+              archivedCount: parsed.keepWatched !== false ? 1 : 0,
+              removedCount: parsed.keepWatched === false ? 1 : 0,
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) =>
+      mockPeerServer.listen(0, '127.0.0.1', () => {
+        mockPeerPort = (mockPeerServer.address() as any).port;
+        resolve();
+      })
+    );
+
+    process.env.TRANSMISSION_RPC_URL = `http://127.0.0.1:${mockTransPort}/transmission/rpc`;
+
+    dbMod = await import('../db.js');
+    vaultMod = await import('../vault.js');
+    torrentMod = await import('../torrentClient.js');
+    peerMod = await import('../peerMesh.js');
+    scannerMod = await import('../scanner.js');
+    indexMod = await import('../index.js');
+
+    const app = indexMod.createApp();
+    mainServer = http.createServer(app);
+    await new Promise<void>((resolve) =>
+      mainServer.listen(0, '127.0.0.1', () => {
+        mainPort = (mainServer.address() as any).port;
+        resolve();
+      })
+    );
+
+    process.env.MEDIAHUB_PEERS = JSON.stringify([
+      { name: 'self-peer', label: 'Self Loopback', url: `http://127.0.0.1:${mainPort}` },
+      { name: 'remote-mac', label: 'MacBook Pro', url: `http://127.0.0.1:${mockPeerPort}` },
+    ]);
+    process.env.PORT = String(mainPort);
+    vaultMod.resetVaultCache();
+  });
+
+  after(async () => {
+    for (const s of [mainServer, mockTransServer, mockPeerServer]) {
+      if (s) await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    try {
+      dbMod?.getDb()?.close();
+    } catch {}
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  });
+
+  it('uses Transmission exclusively (zero qBittorrent), routes controls, and tracks active torrent files', async () => {
+    const statusRes = await rawReq({ port: mainPort, reqPath: '/api/hub/status' });
+    assert.equal(statusRes.status, 200);
+    const st = JSON.parse(statusRes.body);
+    assert.equal(st.transmission.online, true);
+    assert.equal('qbittorrent' in st, false);
+    assert.equal(st.torrentClient.preferred, 'transmission');
+
+    const dlRes = await rawReq({ port: mainPort, reqPath: '/api/hub/downloads' });
+    assert.equal(dlRes.status, 200);
+    const parsed = JSON.parse(dlRes.body);
+    assert.equal(parsed.engines.transmission.online, true);
+    assert.equal('qbittorrent' in parsed.engines, false);
+    assert.equal(parsed.torrents.length, 1);
+    assert.equal(parsed.downloadSpeed, 1024);
+
+    // Pause Transmission torrent (tr:7)
+    const p1 = await rawReq({ port: mainPort, method: 'POST', reqPath: '/api/hub/downloads/tr%3A7/pause' });
+    assert.equal(p1.status, 200);
+    assert.ok(transActions.some((a) => a.startsWith('torrent-stop:[7]')));
+
+    // Queue a magnet in Transmission
+    const tRes = await torrentMod.queueTorrent({
+      magnetUrl: 'magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=TestMovie2',
+      downloadDir: DOWNLOADS_DIR,
+    });
+    assert.equal(tRes.engine, 'transmission');
+    assert.equal(transAddedMagnets.length, 1);
+
+    // Active file protection tracks Transmission downloads
+    const active = await torrentMod.getActiveTorrentFiles();
+    assert.equal(active.downloading.has(path.resolve(path.join(DOWNLOADS_DIR, 'tr_dl.mkv'))), true);
+  });
+
+  it('enforces Peer-Mesh Bearer auth, isolates adult items, streams byte-ranges & subtitles via proxy, and CRDT-syncs progress', async () => {
+    const db = dbMod.getDb();
+    const moviePath = path.join(MEDIA_DIR, 'Movies', 'PeerFilm (2026).mkv');
+    const subPath = path.join(MEDIA_DIR, 'Movies', 'PeerFilm (2026).en.srt');
+    const adultPath = path.join(MEDIA_DIR, 'Legacy', 'BlockedClip.mp4');
+    fs.writeFileSync(moviePath, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789');
+    fs.writeFileSync(subPath, '1\n00:00:01,000 --> 00:00:03,000\nHello Peer Mesh!\n');
+    fs.writeFileSync(adultPath, 'SECRET-ADULT-BYTES');
+
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, subtitles_json, added_at)
+       VALUES ('mov_peer_1', 'movie', 'Peer Film', 'peer film', '2026', 998877, ?, 36, 7200, ?, 1000)`
+    ).run(moviePath, JSON.stringify([{ label: 'EN', path: subPath }]));
+
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, file_path, added_at)
+       VALUES ('adult_peer_1', 'adult', 'Private Clip', 'private clip', ?, 1001)`
+    ).run(adultPath);
+
+    // 1. Tailscale remote Host rejected without Bearer token on /api/hub/peer/remote/*
+    const unauth = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/catalog',
+      headers: { Host: 'desk-pc.example.ts.net:8446' },
+    });
+    assert.equal(unauth.status, 403);
+
+    // 2. Tailscale Host ACCEPTED on /api/hub/peer/remote/catalog with valid Bearer token, and excludes adult!
+    const authed = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/catalog',
+      headers: {
+        Host: 'desk-pc.example.ts.net:8446',
+        Authorization: `Bearer ${PEER_TOKEN}`,
+      },
+    });
+    assert.equal(authed.status, 200);
+    const cat = JSON.parse(authed.body);
+    assert.equal(cat.items.some((x: any) => x.id === 'mov_peer_1'), true);
+    assert.equal(cat.items.some((x: any) => x.id === 'adult_peer_1'), false);
+
+    // 3. Legacy adult row is strictly hidden (404) even with valid peer token!
+    const adultStream = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/remote/file/adult_peer_1',
+      headers: { Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(adultStream.status, 404);
+
+    // 4. Local zero-token stream proxy forwards 206 Byte-Ranges & MKV MIME cleanly
+    const streamRes = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/stream/self-peer/mov_peer_1',
+      headers: { Range: 'bytes=5-14' },
+    });
+    assert.equal(streamRes.status, 206);
+    assert.equal(streamRes.headers['content-type'], 'video/x-matroska');
+    assert.equal(streamRes.body, 'FGHIJKLMNO');
+
+    // 5. Local subtitle proxy streams sidecar .srt cleanly
+    const subRes = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/peer/sub/self-peer/mov_peer_1/0',
+    });
+    assert.equal(subRes.status, 200);
+    assert.match(subRes.body, /Hello Peer Mesh!/);
+
+    // 6. CRDT two-way sync merges newer watch progress onto local movie by canonical tmdb_id
+    const newerTs = Date.now() + 5000;
+    const syncRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/sync',
+      headers: {
+        Authorization: `Bearer ${PEER_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        nodeName: 'remote-mac',
+        playback: [
+          {
+            canonicalKey: 'tmdb:movie:998877',
+            positionSec: 1845,
+            durationSec: 7200,
+            completed: false,
+            playCount: 1,
+            lastPlayedAt: newerTs,
+          },
+        ],
+        watchlist: [
+          { key: 'movie:555', mediaType: 'movie', title: 'Synced Watchlist Pick', year: '2026', addedAt: newerTs },
+        ],
+        ratings: [
+          { key: 'movie:998877', mediaType: 'movie', title: 'Peer Film', stars: 5, note: 'Great', updatedAt: newerTs },
+        ],
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+    const updatedMovie = dbMod.getMediaById('mov_peer_1');
+    assert.equal(updatedMovie?.positionSec, 1845);
+    assert.equal(dbMod.listWatchlist().some((w) => w.key === 'movie:555'), true);
+    assert.equal(dbMod.getUserRating('movie:998877')?.stars, 5);
+  });
+
+  it('removes local movie files, sidecar subs, empty folder & seeding torrent while keeping item as Watched in Library across rescans', async () => {
+    const db = dbMod.getDb();
+    const movDir = path.join(MEDIA_DIR, 'Movies', 'Finished Film (2026)');
+    fs.mkdirSync(movDir, { recursive: true });
+    const movPath = path.join(movDir, 'Finished Film (2026) [1080p].mkv');
+    const subPath = path.join(movDir, 'Finished Film (2026) [1080p].en.srt');
+    const seedPath = path.join(DOWNLOADS_DIR, 'tor', 'Finished.Film.2026.mkv');
+    fs.writeFileSync(movPath, 'VIDEO-PAYLOAD-BYTES-1234567890');
+    fs.writeFileSync(subPath, '1\n00:00:01,000 --> 00:00:02,000\nSub\n');
+    // Link/copy seed so Transmission detachment detects exact path/inode
+    fs.linkSync(movPath, seedPath);
+
+    mockTorrents.push({
+      id: 42,
+      name: 'Finished.Film.2026',
+      status: 6,
+      percentDone: 1,
+      downloadDir: path.join(DOWNLOADS_DIR, 'tor'),
+      files: [{ name: 'Finished.Film.2026.mkv', length: 30 }],
+    });
+
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, subtitles_json, added_at, enriched)
+       VALUES ('mov_fin_1', 'movie', 'Finished Film', 'finished film', '2026', 112233, ?, 30, 5400, ?, 1000, 1)`
+    ).run(movPath, JSON.stringify([{ label: 'en', path: subPath }]));
+
+    const remRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/library/remove-files',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: 'mov_fin_1', keepWatched: true, scope: 'local' }),
+    });
+    assert.equal(remRes.status, 200);
+    const body = JSON.parse(remRes.body);
+    assert.equal(body.ok, true);
+    assert.equal(body.keepWatched, true);
+
+    // Media file, subtitle, empty movie folder, and seed file must all be moved to trash!
+    assert.equal(fs.existsSync(movPath), false);
+    assert.equal(fs.existsSync(subPath), false);
+    assert.equal(fs.existsSync(movDir), false);
+    assert.equal(fs.existsSync(seedPath), false);
+    assert.ok(transActions.some((a) => a.startsWith('torrent-remove:[42]')));
+
+    // Item MUST remain in Library DB as Watched & Archived (filesRemoved: true)
+    const archived = dbMod.getMediaById('mov_fin_1');
+    assert.ok(archived);
+    assert.equal(archived.filesRemoved, true);
+    assert.equal(archived.completed, true);
+    assert.equal(archived.progressPct, 100);
+    assert.equal(archived.sizeBytes, 0);
+    assert.equal(archived.filePath, 'archived://tmdb:movie:112233');
+
+    // Scanner MUST NOT prune archived watched items!
+    await scannerMod.scanAllLibraries();
+    const afterScan = dbMod.getMediaById('mov_fin_1');
+    assert.ok(afterScan);
+    assert.equal(afterScan.filesRemoved, true);
+    assert.equal(afterScan.completed, true);
+
+    // Streaming archived file returns 404
+    const fileRes = await rawReq({ port: mainPort, reqPath: '/api/hub/file/mov_fin_1' });
+    assert.equal(fileRes.status, 404);
+
+    // Re-hydrating a newly re-downloaded file merges watched state seamlessly without duplicates!
+    const newPath = path.join(MEDIA_DIR, 'Movies', 'Finished Film (2026) [4K].mkv');
+    fs.writeFileSync(newPath, 'NEW-4K-BYTES');
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, enriched)
+       VALUES ('mov_fin_re', 'movie', 'Finished Film', 'finished film', '2026', 112233, ?, 12, 5400, ?, 1)`
+    ).run(newPath, Date.now());
+    const didRehydrate = dbMod.rehydrateArchivedItemIfPresent({
+      newItemId: 'mov_fin_re',
+      canonicalKey: 'tmdb:movie:112233',
+      category: 'movie',
+      fileMtimeMs: Date.now(),
+    });
+    assert.equal(didRehydrate, true);
+    assert.equal(dbMod.getMediaById('mov_fin_1'), null);
+    const rehydrated = dbMod.getMediaById('mov_fin_re');
+    assert.ok(rehydrated);
+    assert.equal(rehydrated.filesRemoved, false);
+    assert.equal(rehydrated.completed, true);
+  });
+
+  it('propagates file removal bidirectionally across Peer Mesh (Win <-> Mac), keeps watched locally, and blocks adult over mesh', async () => {
+    mockPeerRemoveCalls = [];
+    mockPeerCatalogItems = [
+      {
+        id: 'mac_mov_99',
+        category: 'movie',
+        parentId: null,
+        title: 'Remote Mac Film',
+        subtitle: '4K · HEVC',
+        year: '2026',
+        overview: 'Streamed from MacBook Pro',
+        rating: 8.4,
+        genres: ['Sci-Fi'],
+        cast: [],
+        seasonNum: null,
+        episodeNum: null,
+        tmdbId: 445566,
+        poster: null,
+        backdrop: null,
+        sizeBytes: 4200000000,
+        durationSec: 6000,
+        videoCodec: 'HEVC',
+        videoRes: '4K UHD',
+        audioCodec: 'EAC3',
+        subtitles: [],
+        fileName: 'Remote Mac Film (2026).mkv',
+        relativePath: 'Movies/Remote Mac Film (2026)/Remote Mac Film (2026).mkv',
+        extra: {},
+        addedAt: Date.now() - 10000,
+        positionSec: 5900,
+        progressPct: 98,
+        completed: true,
+        playCount: 1,
+        lastPlayedAt: Date.now() - 1000,
+      },
+    ];
+
+    // Refresh peer catalogs so peer:remote-mac:mac_mov_99 is cached locally
+    await peerMod.refreshAllPeersCatalog();
+    const fedBefore = peerMod.getFederatedItemAndChildren('peer:remote-mac:mac_mov_99');
+    assert.ok(fedBefore);
+    assert.equal(fedBefore.item.filesRemoved, false);
+
+    // User on Windows removes files for the Mac-hosted movie via Mesh!
+    const meshRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/library/remove-files',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: 'peer:remote-mac:mac_mov_99', keepWatched: true, scope: 'mesh' }),
+    });
+    assert.equal(meshRes.status, 200);
+    const parsed = JSON.parse(meshRes.body);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.scope, 'mesh');
+    assert.equal(mockPeerRemoveCalls.length, 1);
+    assert.equal(mockPeerRemoveCalls[0].remoteId, 'mac_mov_99');
+    assert.equal(mockPeerRemoveCalls[0].canonicalKey, 'tmdb:movie:445566');
+    assert.equal(mockPeerRemoveCalls[0].keepWatched, true);
+    assert.ok(parsed.peers.some((p: any) => p.name === 'remote-mac' && p.status === 'removed' && p.freedBytes === 4200000000));
+
+    // Windows MUST now hold a local watched-archived library entry for Remote Mac Film!
+    const localArchived = dbMod.findLocalByTmdb(445566, 'movie');
+    assert.ok(localArchived);
+    assert.equal(localArchived.filesRemoved, true);
+    assert.equal(localArchived.completed, true);
+
+    // Test the receiving end: /api/hub/peer/remote/remove-files strictly blocks adult items (403)
+    const adultPath = path.join(MEDIA_DIR, 'Legacy', 'BlockedClip.mp4');
+    if (!fs.existsSync(adultPath)) fs.writeFileSync(adultPath, 'SECRET-ADULT-BYTES');
+    dbMod.getDb()
+      .prepare(
+        `INSERT OR IGNORE INTO media_items (id, category, title, sort_title, file_path, size_bytes, added_at)
+         VALUES ('adult_peer_1', 'adult', 'Private Clip', 'private clip', ?, 18, 1000)`
+      )
+      .run(adultPath);
+    const adultPeerDel = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/remove-files',
+      headers: {
+        Authorization: `Bearer ${PEER_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ remoteId: 'adult_peer_1', category: 'adult', keepWatched: true }),
+    });
+    assert.equal(adultPeerDel.status, 400);
+    assert.ok(dbMod.getMediaById('adult_peer_1'));
+  });
+
+  it('applies delayed offline CRDT tombstones to older files while protecting newer re-downloads', async () => {
+    const db = dbMod.getDb();
+    const oldFile = path.join(MEDIA_DIR, 'Movies', 'OldPeerCopy (2025).mkv');
+    const newFile = path.join(MEDIA_DIR, 'Movies', 'Redownloaded (2026).mkv');
+    fs.writeFileSync(oldFile, 'OLD-FILE-BYTES');
+    fs.writeFileSync(newFile, 'NEW-REDOWNLOAD-BYTES');
+
+    const pastTs = Date.now() - 60_000;
+    const tombstoneTs = Date.now() - 30_000;
+    const futureTs = Date.now() + 10_000;
+
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, mtime_ms, added_at, enriched)
+       VALUES ('mov_old_tomb', 'movie', 'Old Peer Copy', 'old peer copy', '2025', 771100, ?, 14, ?, ?, 1)`
+    ).run(oldFile, pastTs, pastTs);
+
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, mtime_ms, added_at, enriched)
+       VALUES ('mov_new_redl', 'movie', 'Redownloaded', 'redownloaded', '2026', 772200, ?, 20, ?, ?, 1)`
+    ).run(newFile, futureTs, futureTs);
+
+    // Simulate waking up and receiving CRDT sync with two tombstones
+    const syncRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/sync',
+      headers: {
+        Authorization: `Bearer ${PEER_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        nodeName: 'remote-mac',
+        playback: [],
+        watchlist: [],
+        ratings: [],
+        tombstones: [
+          {
+            canonicalKey: 'tmdb:movie:771100',
+            category: 'movie',
+            tmdbId: 771100,
+            title: 'Old Peer Copy',
+            year: '2025',
+            keepWatched: true,
+            deletedAt: tombstoneTs,
+            requestedBy: 'remote-mac',
+          },
+          {
+            canonicalKey: 'tmdb:movie:772200',
+            category: 'movie',
+            tmdbId: 772200,
+            title: 'Redownloaded',
+            year: '2026',
+            keepWatched: true,
+            deletedAt: tombstoneTs,
+            requestedBy: 'remote-mac',
+          },
+        ],
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    // Older local copy MUST be moved to Trash & archived as Watched!
+    assert.equal(fs.existsSync(oldFile), false);
+    const oldRow = dbMod.getMediaById('mov_old_tomb');
+    assert.ok(oldRow);
+    assert.equal(oldRow.filesRemoved, true);
+    assert.equal(oldRow.completed, true);
+
+    // Newer re-download MUST be protected and remain intact on disk!
+    assert.equal(fs.existsSync(newFile), true);
+    const newRow = dbMod.getMediaById('mov_new_redl');
+    assert.ok(newRow);
+    assert.equal(newRow.filesRemoved, false);
+  });
+
+  it('requires confirm_remove_files=true on MCP remove_files and blocks legacy adult rows', async () => {
+    const noConfirm = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/v1/tool/mediahub_library_ops',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove_files', item_id: 'mov_peer_1' }),
+    });
+    assert.equal(noConfirm.status, 400);
+    assert.equal(JSON.parse(noConfirm.body).error, 'confirmation_required');
+
+    const adultAttempt = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/v1/tool/mediahub_library_ops',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove_files', item_id: 'adult_peer_1', confirm_remove_files: true }),
+    });
+    assert.equal(adultAttempt.status, 400);
+    assert.equal(JSON.parse(adultAttempt.body).error, 'unsupported_category');
+  });
+
+  it('allows authenticated Tailscale native clients to stream local+peer media & subs while removed adult routes stay 404/400', async () => {
+    const db = dbMod.getDb();
+    const movieFile = path.join(MEDIA_DIR, 'Movies', 'PixelStreamTest (2026).mkv');
+    const subFile = path.join(MEDIA_DIR, 'Movies', 'PixelStreamTest (2026).en.srt');
+    fs.writeFileSync(movieFile, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    fs.writeFileSync(subFile, '1\n00:00:01,000 --> 00:00:04,000\nHello Pixel 10 Pro XL!\n');
+    const subsJson = JSON.stringify([{ label: 'English', path: subFile }]);
+
+    db.prepare(
+      `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, file_path, size_bytes, subtitles_json, added_at, enriched)
+       VALUES ('mov_pixel_1', 'movie', 'Pixel Stream Test', 'pixel stream test', '2026', ?, 36, ?, 1000, 1)`
+    ).run(movieFile, subsJson);
+
+    const tsHost = 'pixel-hub.example.ts.net:8446';
+
+    // 1. Unauthenticated Tailnet access to library must remain 403
+    const unauth = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/library?tab=video',
+      headers: { Host: tsHost },
+    });
+    assert.equal(unauth.status, 403);
+
+    // 2. Authenticated Tailnet client (Peer Bearer token) can access unified library
+    const authedLib = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/library?tab=video',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(authedLib.status, 200);
+    const libJson = JSON.parse(authedLib.body);
+    assert.ok(libJson.items.some((x: any) => x.id === 'mov_pixel_1'));
+
+    // 3. Authenticated Tailnet client streams local video with byte-range 206 + sidecar subtitle
+    const localStream = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/file/mov_pixel_1',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, Range: 'bytes=10-19' },
+    });
+    assert.equal(localStream.status, 206);
+    assert.equal(localStream.body, 'ABCDEFGHIJ');
+
+    const localSub = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/sub/mov_pixel_1/0',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(localSub.status, 200);
+    assert.match(localSub.body, /Hello Pixel 10 Pro XL!/);
+
+    // 4. Unified /api/hub/file/:id and /api/hub/sub/:id/:idx also transparently proxy peer:<node>:<remoteId> items
+    const peerStream = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/file/peer:self-peer:mov_pixel_1',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, Range: 'bytes=0-15' },
+    });
+    assert.equal(peerStream.status, 206);
+    assert.equal(peerStream.body, '0123456789ABCDEF');
+
+    const peerSub = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/sub/peer:self-peer:mov_pixel_1/0',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(peerSub.status, 200);
+    assert.match(peerSub.body, /Hello Pixel 10 Pro XL!/);
+
+    // 5. Removed adult routes return 404/400 even with valid Peer Bearer token
+    const adultUnlock = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/adult/unlock',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonce: 'a'.repeat(32), hmac: 'b'.repeat(64) }),
+    });
+    assert.equal(adultUnlock.status, 404);
+
+    const adultDiscover = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/discover/adult',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(adultDiscover.status, 404);
+
+    const adultTab = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/library?tab=adult',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}` },
+    });
+    assert.equal(adultTab.status, 400);
+
+    // 6. Cross-origin Origin header must still be rejected
+    const badOrigin = await rawReq({
+      port: mainPort,
+      reqPath: '/api/hub/library?tab=video',
+      headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, Origin: 'https://evil.example' },
+    });
+    assert.equal(badOrigin.status, 403);
+  });
+});

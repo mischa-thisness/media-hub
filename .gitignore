@@ -1,0 +1,52 @@
+# Dependencies & Build Outputs
+node_modules/
+server/dist/
+web/dist/
+dist/
+*.tsbuildinfo
+
+# Windows / .NET Build Outputs
+windows/MediaHubApp/bin/
+windows/MediaHubApp/obj/
+*.user
+
+# Generated macOS App Icons & Binaries
+MediaHub.icns
+MediaHub.iconset/
+*.app/
+
+# Android / Gradle Build Outputs & Local Signing/Provisioning (never commit)
+android/**/build/
+android/**/.gradle/
+android/**/.kotlin/
+android/**/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+provision.json
+
+# tvOS / Xcode Generated Outputs
+tvos/**/.build/
+tvos/**/*.xcodeproj/
+tvos/MediaHubTV/Resources/Assets.xcassets/
+*.ipa
+
+# Local Runtime Data, Logs & Secrets (never commit)
+*.db
+*.db-shm
+*.db-wal
+*.log
+secrets.json
+custom_sources.json
+trackers.txt
+.env
+.env.*
+
+# OS / Editor / Python cache
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

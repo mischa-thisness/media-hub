@@ -1,0 +1,80 @@
+name: MediaHubTV
+options:
+  bundleIdPrefix: com.mediahub
+  deploymentTarget:
+    tvOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    APP_BUNDLE_ID: com.mediahub.tv
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "3"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  MediaHubTV:
+    type: application
+    platform: tvOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    dependencies:
+      - target: MediaHubTVTopShelf
+        embed: true
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: MediaHub
+        CFBundleShortVersionString: "4.6.0"
+        CFBundleVersion: "3"
+        UIUserInterfaceStyle: Dark
+        NSLocalNetworkUsageDescription: "MediaHub discovers and streams movies and TV shows directly from your Mac and PC on your local Wi-Fi network."
+        NSBonjourServices:
+          - "_mediahub._tcp"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        LSApplicationQueriesSchemes:
+          - infuse
+          - vlc-x-callback
+          - youtube
+        CFBundleURLTypes:
+          - CFBundleURLName: "com.mediahub.tv.deeplink"
+            CFBundleURLSchemes:
+              - mediahubtv
+    settings:
+      base:
+        PRODUCT_NAME: MediaHubTV
+        PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_ID)"
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        GENERATE_INFOPLIST_FILE: NO
+
+  MediaHubTVTopShelf:
+    type: tv-app-extension
+    platform: tvOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: TopShelfExtension
+        excludes:
+          - Info.plist
+    info:
+      path: TopShelfExtension/Info.plist
+      properties:
+        CFBundleDisplayName: MediaHub Top Shelf
+        CFBundleShortVersionString: "4.6.0"
+        CFBundleVersion: "3"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "MediaHub Top Shelf discovers your Mac or PC on home Wi-Fi to display Up Next movies and shows."
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.tv-top-shelf
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ContentProvider"
+    settings:
+      base:
+        PRODUCT_NAME: MediaHubTVTopShelf
+        PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_ID).topshelf"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES

@@ -1,0 +1,946 @@
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { promisify } from 'util';
+import { buildCanonicalKey, getDb, getSetting, rehydrateArchivedItemIfPresent } from './db.js';
+import {
+  DOWNLOADS_TOR,
+  IS_WINDOWS,
+  MEDIA_ROOT,
+  resolveFfmpeg,
+  resolveFfprobe,
+} from './platform.js';
+import { isAdultReleaseTitle } from './torrentIndex.js';
+import { fetchJson, getVault, THUMBS_DIR } from './vault.js';
+import { readZipEntryBuffer, readZipEntryText } from './zip.js';
+
+const execFileAsync = promisify(execFile);
+
+const VIDEO_EXTS = new Set(['.mkv', '.mp4', '.m4v', '.mov', '.avi', '.webm', '.ts', '.m2ts']);
+const AUDIO_EXTS = new Set(['.flac', '.m4a', '.mp3', '.aac', '.opus', '.ogg', '.wav', '.alac']);
+const AUDIOBOOK_EXTS = new Set(['.m4b', '.mp3', '.m4a', '.flac', '.opus', '.ogg']);
+const EBOOK_EXTS = new Set(['.epub', '.pdf', '.cbz', '.cbr', '.mobi', '.azw3']);
+const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+
+const ROM_EXT_CORE: Record<string, { core: string; system: string }> = {
+  '.nes': { core: 'nes', system: 'NES' },
+  '.sfc': { core: 'snes', system: 'SNES' },
+  '.smc': { core: 'snes', system: 'SNES' },
+  '.gba': { core: 'gba', system: 'Game Boy Advance' },
+  '.gbc': { core: 'gb', system: 'Game Boy Color' },
+  '.gb': { core: 'gb', system: 'Game Boy' },
+  '.n64': { core: 'n64', system: 'Nintendo 64' },
+  '.z64': { core: 'n64', system: 'Nintendo 64' },
+  '.v64': { core: 'n64', system: 'Nintendo 64' },
+  '.nds': { core: 'nds', system: 'Nintendo DS' },
+  '.md': { core: 'segaMD', system: 'Sega Genesis' },
+  '.gen': { core: 'segaMD', system: 'Sega Genesis' },
+  '.bin': { core: 'psx', system: 'PlayStation' },
+  '.cue': { core: 'psx', system: 'PlayStation' },
+  '.chd': { core: 'psx', system: 'PlayStation' },
+  '.iso': { core: 'psx', system: 'PlayStation' },
+};
+
+const TMDB_POSTER = 'https://image.tmdb.org/t/p/w500';
+const TMDB_BACKDROP = 'https://image.tmdb.org/t/p/w1280';
+const TMDB_STILL = 'https://image.tmdb.org/t/p/w780';
+
+function hashId(prefix: string, raw: string): string {
+  return `${prefix}_${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)}`;
+}
+
+function safeStat(filePath: string): fs.Stats | null {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function walkFiles(dir: string, out: string[] = [], rootDir = dir): string[] {
+  if (!fs.existsSync(dir)) return out;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    // Never index Transmission's incomplete staging folder!
+    if (dir === DOWNLOADS_TOR && entry.name.toLowerCase() === 'incom') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name.toLowerCase().endsWith('.app')) {
+        out.push(full);
+      } else {
+        walkFiles(full, out, rootDir);
+      }
+    } else if (entry.isFile()) {
+      if (entry.name.toLowerCase().endsWith('.part')) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function parseVideoFilename(filePath: string): {
+  cleanTitle: string;
+  year: string;
+  season: number | null;
+  episode: number | null;
+  isTv: boolean;
+} {
+  const base = path.basename(filePath, path.extname(filePath));
+  const parentName = path.basename(path.dirname(filePath));
+  const grandParent = path.basename(path.dirname(path.dirname(filePath)));
+
+  // Detect S01E02 or 1x02 pattern
+  const epMatch = base.match(/^(.*?)[.\s_-]+[Ss](\d{1,2})[Ee](\d{1,3})/);
+  if (epMatch) {
+    const maxYr = new Date().getFullYear() + 2;
+    let rawShow = epMatch[1].replace(/[._]+/g, ' ').replace(/\s+-\s*$/, '').trim();
+    const yrMatch = rawShow.match(/\((\d{4})\)/) ?? rawShow.match(/\b((?:19|20)\d{2})\b/);
+    const candYr = yrMatch ? parseInt(yrMatch[1], 10) : 0;
+    const year = candYr >= 1920 && candYr <= maxYr ? String(candYr) : '';
+    if (year) {
+      rawShow = rawShow.replace(new RegExp(`\\(?${year}\\)?`), '').replace(/\s+/g, ' ').trim();
+    }
+    if (/^season\s*\d+$/i.test(parentName) && grandParent && !['TV', 'tor', 'Media'].includes(grandParent)) {
+      const gpYr = grandParent.match(/\((\d{4})\)/);
+      const gpTitle = grandParent.replace(/\(\d{4}\)/, '').trim();
+      return {
+        cleanTitle: gpTitle || rawShow || base,
+        year: gpYr ? gpYr[1] : year,
+        season: parseInt(epMatch[2], 10),
+        episode: parseInt(epMatch[3], 10),
+        isTv: true,
+      };
+    }
+    return {
+      cleanTitle: rawShow || base,
+      year,
+      season: parseInt(epMatch[2], 10),
+      episode: parseInt(epMatch[3], 10),
+      isTv: true,
+    };
+  }
+
+  // Movie parsing: prefer clean parent folder name like "The End of Oak Street (2026)" or "Spider-Man Brand New Day (2026) [1080p]..."
+  const sourceStr = !['Movies', 'tor', 'TV', 'Downloads'].includes(parentName) ? parentName : base;
+  const yrMatch = sourceStr.match(/(?:^|[.\s(_-])((?:19|20)\d{2})(?:$|[.\s)_\]-])/);
+  const year = yrMatch ? yrMatch[1] : '';
+  let titlePart = yrMatch && yrMatch.index != null ? sourceStr.slice(0, yrMatch.index) : sourceStr;
+  titlePart = titlePart
+    .replace(/\[.*?\]/g, ' ')
+    .replace(/\b(2160p|1080p|720p|480p|4k|uhd|webrip|web-dl|web|bluray|bdrip|remux|hdr10?|dv|x264|x265|h264|h265|hevc|av1|aac\d*\.?\d*|ac3|eac3|truehd|atmos|dts|multi)\b/gi, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return { cleanTitle: titlePart || base, year, season: null, episode: null, isTv: false };
+}
+
+function findSidecarSubtitles(videoPath: string): Array<{ label: string; path: string }> {
+  const dir = path.dirname(videoPath);
+  const subs: Array<{ label: string; path: string }> = [];
+  const checkDirs = [dir, path.join(dir, 'Subs'), path.join(dir, 'Subtitles')];
+  for (const d of checkDirs) {
+    if (!fs.existsSync(d)) continue;
+    try {
+      for (const f of fs.readdirSync(d)) {
+        const ext = path.extname(f).toLowerCase();
+        if (SUB_EXTS.has(ext)) {
+          subs.push({ label: path.basename(f, ext), path: path.join(d, f) });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return subs.slice(0, 12);
+}
+
+async function ffprobeFile(filePath: string): Promise<{
+  durationSec: number;
+  videoCodec: string;
+  videoRes: string;
+  audioCodec: string;
+  tags: Record<string, string>;
+}> {
+  const ffprobeBin = resolveFfprobe();
+  if (!ffprobeBin) {
+    return { durationSec: 0, videoCodec: '', videoRes: '', audioCodec: '', tags: {} };
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBin,
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { timeout: 8000, windowsHide: true }
+    );
+    const data = JSON.parse(stdout || '{}');
+    const streams: any[] = data.streams ?? [];
+    const vStream = streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1);
+    const aStream = streams.find((s) => s.codec_type === 'audio');
+    const dur = Math.floor(parseFloat(data.format?.duration ?? '0') || 0);
+
+    let videoRes = '';
+    if (vStream?.height) {
+      const h = Number(vStream.height);
+      const w = Number(vStream.width ?? 0);
+      if (h >= 2000 || w >= 3800) videoRes = '4K UHD';
+      else if (h >= 1000) videoRes = '1080p';
+      else if (h >= 680) videoRes = '720p';
+      else videoRes = `${h}p`;
+    }
+
+    const vMap: Record<string, string> = { h264: 'H.264', hevc: 'HEVC', h265: 'HEVC', av1: 'AV1', vp9: 'VP9' };
+    const aMap: Record<string, string> = { truehd: 'TrueHD', eac3: 'EAC3', ac3: 'AC3', aac: 'AAC', dts: 'DTS', flac: 'FLAC', opus: 'Opus', mp3: 'MP3' };
+    const videoCodec = vStream?.codec_name ? (vMap[vStream.codec_name.toLowerCase()] ?? vStream.codec_name.toUpperCase()) : '';
+    const audioCodec = aStream?.codec_name ? (aMap[aStream.codec_name.toLowerCase()] ?? aStream.codec_name.toUpperCase()) : '';
+    const rawTags = data.format?.tags ?? {};
+    const tags: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawTags)) {
+      tags[k.toLowerCase()] = String(v ?? '');
+    }
+    return { durationSec: dur, videoCodec, videoRes, audioCodec, tags };
+  } catch {
+    return { durationSec: 0, videoCodec: '', videoRes: '', audioCodec: '', tags: {} };
+  }
+}
+
+async function generateVideoThumb(filePath: string, outPath: string, durationSec: number): Promise<boolean> {
+  if (fs.existsSync(outPath)) return true;
+  const ffmpegBin = resolveFfmpeg();
+  if (!ffmpegBin) return false;
+  const seekSec = durationSec > 30 ? Math.min(180, Math.floor(durationSec * 0.15)) : 5;
+  try {
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', '-ss', String(seekSec), '-i', filePath, '-vframes', '1', '-vf', 'scale=640:-2', '-q:v', '4', outPath],
+      { timeout: 15000, windowsHide: true }
+    );
+    return fs.existsSync(outPath);
+  } catch {
+    return false;
+  }
+}
+
+async function extractAudioCover(filePath: string, outPath: string): Promise<boolean> {
+  if (fs.existsSync(outPath)) return true;
+  const ffmpegBin = resolveFfmpeg();
+  if (!ffmpegBin) return false;
+  try {
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', '-i', filePath, '-an', '-vcodec', 'mjpeg', '-vframes', '1', outPath],
+      { timeout: 8000, windowsHide: true }
+    );
+    return fs.existsSync(outPath) && fs.statSync(outPath).size > 500;
+  } catch {
+    return false;
+  }
+}
+
+async function extractEpubInfo(filePath: string, itemId: string): Promise<{ title?: string; author?: string; poster?: string }> {
+  try {
+    const containerXml = readZipEntryText(filePath, 'META-INF/container.xml');
+    const opfPath = containerXml.match(/full-path="([^"]+)"/i)?.[1];
+    if (!opfPath) return {};
+    const opfXml = readZipEntryText(filePath, opfPath);
+    const title = opfXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/i)?.[1]?.trim();
+    const author = opfXml.match(/<dc:creator[^>]*>([^<]+)<\/dc:creator>/i)?.[1]?.trim();
+
+    // Try extracting cover image
+    const coverHref =
+      opfXml.match(/<item[^>]+properties="[^"]*cover-image[^"]*"[^>]+href="([^"]+)"/i)?.[1] ??
+      opfXml.match(/<item[^>]+id="[^"]*cover[^"]*"[^>]+media-type="image\/[^"]+"[^>]+href="([^"]+)"/i)?.[1];
+    let poster: string | undefined;
+    if (coverHref) {
+      const opfDir = path.posix.dirname(opfPath);
+      const entryPath = opfDir === '.' ? decodeURIComponent(coverHref) : path.posix.join(opfDir, decodeURIComponent(coverHref));
+      const outPath = path.join(THUMBS_DIR, `${itemId}.jpg`);
+      if (!fs.existsSync(outPath)) {
+        const imgBuf = readZipEntryBuffer(filePath, entryPath);
+        if (imgBuf && imgBuf.length > 500) {
+          fs.writeFileSync(outPath, imgBuf);
+        }
+      }
+      if (fs.existsSync(outPath)) poster = `/api/hub/thumb/${itemId}.jpg`;
+    }
+    return { title, author, poster };
+  } catch {
+    return {};
+  }
+}
+
+async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
+  const key = getVault().tmdbApiKey;
+  if (!key) return null;
+  try {
+    // Also try splitting CamelCase like VisionQuest -> Vision Quest if direct query returns 0 hits
+    const queries = [title];
+    const splitCamel = title.replace(/([a-z])([A-Z])/g, '$1 $2');
+    if (splitCamel !== title) queries.push(splitCamel);
+
+    for (const q of queries) {
+      const yrParam = year ? (kind === 'movie' ? `&year=${year}` : `&first_air_date_year=${year}`) : '';
+      const url = `https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}${yrParam}`;
+      const res = await fetchJson(url, {}, 8000);
+      let pick = (res.results ?? [])[0];
+      if (!pick && year) {
+        const resNoYr = await fetchJson(
+          `https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}`,
+          {},
+          8000
+        );
+        pick = (resNoYr.results ?? [])[0];
+      }
+      if (!pick?.id) continue;
+
+      const detail = await fetchJson(
+        `https://api.themoviedb.org/3/${kind}/${pick.id}?api_key=${key}&append_to_response=credits`,
+        {},
+        8000
+      );
+      return {
+        tmdbId: Number(detail.id),
+        title: detail.title || detail.name || title,
+        year: String(detail.release_date || detail.first_air_date || year).slice(0, 4),
+        overview: detail.overview || '',
+        rating: typeof detail.vote_average === 'number' && detail.vote_average > 0 ? Number(detail.vote_average.toFixed(1)) : null,
+        genres: (detail.genres ?? []).map((g: any) => g.name).filter(Boolean),
+        cast: (detail.credits?.cast ?? []).slice(0, 10).map((c: any) => ({
+          id: c.id,
+          name: c.name,
+          character: c.character || '',
+          photo: c.profile_path ? `${TMDB_POSTER}${c.profile_path}` : null,
+        })),
+        poster: detail.poster_path ? `${TMDB_POSTER}${detail.poster_path}` : null,
+        backdrop: detail.backdrop_path ? `${TMDB_BACKDROP}${detail.backdrop_path}` : null,
+      };
+    }
+  } catch {
+    // ignore TMDB network errors during scan
+  }
+  return null;
+}
+
+async function fetchTmdbEpisodeInfo(tmdbShowId: number, season: number, episode: number) {
+  const key = getVault().tmdbApiKey;
+  if (!key || !tmdbShowId) return null;
+  try {
+    const ep = await fetchJson(
+      `https://api.themoviedb.org/3/tv/${tmdbShowId}/season/${season}/episode/${episode}?api_key=${key}`,
+      {},
+      8000
+    );
+    return {
+      title: ep.name || `Episode ${episode}`,
+      overview: ep.overview || '',
+      still: ep.still_path ? `${TMDB_STILL}${ep.still_path}` : null,
+      rating: typeof ep.vote_average === 'number' && ep.vote_average > 0 ? Number(ep.vote_average.toFixed(1)) : null,
+      airDate: ep.air_date || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+let scanning = false;
+let lastScanAt = 0;
+
+export function getScannerStatus() {
+  return { scanning, lastScanAt };
+}
+
+export async function scanAllLibraries(): Promise<{ scanned: number; addedOrUpdated: number }> {
+  if (scanning) return { scanned: 0, addedOrUpdated: 0 };
+  scanning = true;
+  const db = getDb();
+  const seenPaths = new Set<string>();
+  let touched = 0;
+
+  const upsertStmt = db.prepare(`
+    INSERT INTO media_items (
+      id, category, parent_id, title, sort_title, subtitle, year, overview, rating,
+      genres_json, cast_json, season_num, episode_num, tmdb_id, poster_url, backdrop_url,
+      file_path, size_bytes, duration_sec, video_codec, video_res, audio_codec,
+      subtitles_json, extra_json, mtime_ms, added_at, enriched
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?
+    )
+    ON CONFLICT(file_path) DO UPDATE SET
+      category = excluded.category,
+      parent_id = excluded.parent_id,
+      title = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.title ELSE excluded.title END,
+      sort_title = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.sort_title ELSE excluded.sort_title END,
+      subtitle = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.subtitle ELSE excluded.subtitle END,
+      year = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.year ELSE excluded.year END,
+      overview = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.overview ELSE excluded.overview END,
+      rating = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.rating ELSE excluded.rating END,
+      genres_json = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.genres_json ELSE excluded.genres_json END,
+      cast_json = CASE WHEN media_items.enriched = 1 AND excluded.enriched = 0 THEN media_items.cast_json ELSE excluded.cast_json END,
+      season_num = excluded.season_num,
+      episode_num = excluded.episode_num,
+      tmdb_id = COALESCE(excluded.tmdb_id, media_items.tmdb_id),
+      poster_url = COALESCE(excluded.poster_url, media_items.poster_url),
+      backdrop_url = COALESCE(excluded.backdrop_url, media_items.backdrop_url),
+      size_bytes = excluded.size_bytes,
+      duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE media_items.duration_sec END,
+      video_codec = CASE WHEN excluded.video_codec != '' THEN excluded.video_codec ELSE media_items.video_codec END,
+      video_res = CASE WHEN excluded.video_res != '' THEN excluded.video_res ELSE media_items.video_res END,
+      audio_codec = CASE WHEN excluded.audio_codec != '' THEN excluded.audio_codec ELSE media_items.audio_codec END,
+      subtitles_json = excluded.subtitles_json,
+      extra_json = excluded.extra_json,
+      mtime_ms = excluded.mtime_ms,
+      enriched = MAX(media_items.enriched, excluded.enriched)
+  `);
+
+  const existingByPath = new Map<string, { id: string; mtime_ms: number; enriched: number; tmdb_id: number | null; archived_at: number }>();
+  for (const row of db.prepare(`SELECT id, file_path, mtime_ms, enriched, tmdb_id, COALESCE(archived_at, 0) AS archived_at FROM media_items`).all() as any[]) {
+    existingByPath.set(row.file_path, row);
+  }
+
+  try {
+    // --- 1. MOVIES & TV (~/Media/Movies & ~/Media/TV; ~/Downloads/tor is opt-in only!) ---
+    const includeDownloadsVideos = getSetting('import_downloads_videos', 'false') === 'true';
+    const videoSources = [
+      { dir: path.join(MEDIA_ROOT, 'Movies'), hint: 'movie' as const },
+      { dir: path.join(MEDIA_ROOT, 'TV'), hint: 'tv' as const },
+      ...(includeDownloadsVideos ? [{ dir: DOWNLOADS_TOR, hint: 'auto' as const }] : []),
+    ];
+
+    const tvShowsMap = new Map<string, { id: string; title: string; year: string; folderPath: string; tmdbId: number | null }>();
+
+    for (const src of videoSources) {
+      for (const filePath of walkFiles(src.dir)) {
+        const ext = path.extname(filePath).toLowerCase();
+        if (!VIDEO_EXTS.has(ext)) continue;
+        // Skip tiny sample clips (< 25 MB)
+        const st = safeStat(filePath);
+        if (!st || st.size < 25 * 1024 * 1024) continue;
+        const parsed = parseVideoFilename(filePath);
+        // Strictly SFW-only: never index adult/NSFW release filenames into Movies/TV
+        if (isAdultReleaseTitle(filePath) || isAdultReleaseTitle(parsed.cleanTitle)) continue;
+        seenPaths.add(filePath);
+        const isTv = src.hint === 'tv' || (src.hint === 'auto' && parsed.isTv);
+        const existing = existingByPath.get(filePath);
+
+        if (isTv) {
+          const showKey = parsed.cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const showVirtualPath = `virtual://tv/${showKey}`;
+          seenPaths.add(showVirtualPath);
+          let showEntry = tvShowsMap.get(showKey);
+
+          if (!showEntry) {
+            const showId = hashId('tv', showVirtualPath);
+            const exShow = existingByPath.get(showVirtualPath);
+            let tmdbId = exShow?.tmdb_id ?? null;
+            if (!exShow || !exShow.enriched) {
+              const meta = await enrichTmdb('tv', parsed.cleanTitle.replace(/\s+-\s+/g, ': '), parsed.year);
+              tmdbId = meta?.tmdbId ?? null;
+              upsertStmt.run(
+                showId,
+                'tv_show',
+                null,
+                meta?.title ?? parsed.cleanTitle,
+                (meta?.title ?? parsed.cleanTitle).toLowerCase(),
+                'TV Series',
+                meta?.year ?? parsed.year,
+                meta?.overview ?? '',
+                meta?.rating ?? null,
+                JSON.stringify(meta?.genres ?? []),
+                JSON.stringify(meta?.cast ?? []),
+                null,
+                null,
+                tmdbId,
+                meta?.poster ?? null,
+                meta?.backdrop ?? null,
+                showVirtualPath,
+                0,
+                0,
+                '',
+                '',
+                '',
+                '[]',
+                '{}',
+                Math.floor(st.mtimeMs),
+                Math.floor(st.birthtimeMs || st.mtimeMs),
+                meta ? 1 : 0
+              );
+              touched++;
+            }
+            showEntry = { id: showId, title: parsed.cleanTitle, year: parsed.year, folderPath: showVirtualPath, tmdbId };
+            tvShowsMap.set(showKey, showEntry);
+            // If this show had previously been archived, mark it active again now that an episode is on disk
+            if (exShow && exShow.archived_at > 0) {
+              db.prepare(`UPDATE media_items SET archived_at = 0 WHERE id = ?`).run(showId);
+            }
+          }
+
+          if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs) || !existing.enriched) {
+            const epId = hashId('ep', filePath);
+            const probe = await ffprobeFile(filePath);
+            const subs = findSidecarSubtitles(filePath);
+            const epMeta =
+              showEntry.tmdbId && parsed.season != null && parsed.episode != null
+                ? await fetchTmdbEpisodeInfo(showEntry.tmdbId, parsed.season, parsed.episode)
+                : null;
+            const epTitle = epMeta?.title || `Episode ${parsed.episode ?? 1}`;
+            upsertStmt.run(
+              epId,
+              'tv_episode',
+              showEntry.id,
+              epTitle,
+              epTitle.toLowerCase(),
+              showEntry.title,
+              epMeta?.airDate?.slice(0, 4) || parsed.year,
+              epMeta?.overview ?? '',
+              epMeta?.rating ?? null,
+              '[]',
+              '[]',
+              parsed.season ?? 1,
+              parsed.episode ?? 1,
+              showEntry.tmdbId,
+              epMeta?.still ?? null,
+              epMeta?.still ?? null,
+              filePath,
+              st.size,
+              probe.durationSec,
+              probe.videoCodec,
+              probe.videoRes,
+              probe.audioCodec,
+              JSON.stringify(subs),
+              '{}',
+              Math.floor(st.mtimeMs),
+              Math.floor(st.birthtimeMs || st.mtimeMs),
+              epMeta ? 1 : 0
+            );
+            rehydrateArchivedItemIfPresent({
+              newItemId: epId,
+              canonicalKey: buildCanonicalKey({
+                category: 'tv_episode',
+                tmdbId: showEntry.tmdbId,
+                parentTmdbId: showEntry.tmdbId,
+                title: epTitle,
+                parentTitle: showEntry.title,
+                year: parsed.year,
+                seasonNum: parsed.season ?? 1,
+                episodeNum: parsed.episode ?? 1,
+              }),
+              category: 'tv_episode',
+              parentId: showEntry.id,
+              fileMtimeMs: Math.floor(st.mtimeMs),
+            });
+            touched++;
+          } else {
+            // Ensure episode stays linked to canonical show parent_id after any folder rename/organize
+            db.prepare(`UPDATE media_items SET parent_id = ? WHERE id = ? AND parent_id IS NOT ?`).run(
+              showEntry.id,
+              existing.id,
+              showEntry.id
+            );
+          }
+        } else {
+          // Movie
+          if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs) || !existing.enriched) {
+            const movieId = hashId('mov', filePath);
+            const probe = await ffprobeFile(filePath);
+            const subs = findSidecarSubtitles(filePath);
+            const meta = await enrichTmdb('movie', parsed.cleanTitle, parsed.year);
+            const finalTitle = meta?.title ?? parsed.cleanTitle;
+            let poster = meta?.poster ?? null;
+            if (!poster) {
+              const thumbFile = path.join(THUMBS_DIR, `${movieId}.jpg`);
+              if (await generateVideoThumb(filePath, thumbFile, probe.durationSec)) {
+                poster = `/api/hub/thumb/${movieId}.jpg`;
+              }
+            }
+            upsertStmt.run(
+              movieId,
+              'movie',
+              null,
+              finalTitle,
+              finalTitle.toLowerCase(),
+              [probe.videoRes, probe.videoCodec, probe.audioCodec].filter(Boolean).join(' · '),
+              meta?.year ?? parsed.year,
+              meta?.overview ?? '',
+              meta?.rating ?? null,
+              JSON.stringify(meta?.genres ?? []),
+              JSON.stringify(meta?.cast ?? []),
+              null,
+              null,
+              meta?.tmdbId ?? null,
+              poster,
+              meta?.backdrop ?? poster,
+              filePath,
+              st.size,
+              probe.durationSec,
+              probe.videoCodec,
+              probe.videoRes,
+              probe.audioCodec,
+              JSON.stringify(subs),
+              '{}',
+              Math.floor(st.mtimeMs),
+              Math.floor(st.birthtimeMs || st.mtimeMs),
+              meta ? 1 : 0
+            );
+            rehydrateArchivedItemIfPresent({
+              newItemId: movieId,
+              canonicalKey: buildCanonicalKey({
+                category: 'movie',
+                tmdbId: meta?.tmdbId ?? null,
+                title: finalTitle,
+                year: meta?.year ?? parsed.year,
+              }),
+              category: 'movie',
+              fileMtimeMs: Math.floor(st.mtimeMs),
+            });
+            touched++;
+          }
+        }
+      }
+    }
+
+    // --- 2. MUSIC (Media/Music -> grouped by Album folder) ---
+    const musicDir = path.join(MEDIA_ROOT, 'Music');
+    const albumsSeen = new Set<string>();
+    for (const filePath of walkFiles(musicDir)) {
+      const ext = path.extname(filePath).toLowerCase();
+      if (!AUDIO_EXTS.has(ext)) continue;
+      const st = safeStat(filePath);
+      if (!st) continue;
+      seenPaths.add(filePath);
+      const albumDir = path.dirname(filePath);
+      const albumVirtualPath = `virtual://album/${albumDir}`;
+      seenPaths.add(albumVirtualPath);
+      const albumId = hashId('alb', albumVirtualPath);
+      const existing = existingByPath.get(filePath);
+
+      if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
+        const probe = await ffprobeFile(filePath);
+        const artist = probe.tags.album_artist || probe.tags.artist || path.basename(path.dirname(albumDir)) || 'Unknown Artist';
+        const albumTitle = probe.tags.album || path.basename(albumDir) || 'Unknown Album';
+        const trackTitle = probe.tags.title || path.basename(filePath, ext);
+        const trackNum = parseInt(String(probe.tags.track || '0').split('/')[0], 10) || 0;
+        const year = (probe.tags.date || probe.tags.year || '').slice(0, 4);
+
+        let coverUrl: string | null = null;
+        if (!albumsSeen.has(albumId)) {
+          albumsSeen.add(albumId);
+          const thumbFile = path.join(THUMBS_DIR, `${albumId}.jpg`);
+          if (await extractAudioCover(filePath, thumbFile)) {
+            coverUrl = `/api/hub/thumb/${albumId}.jpg`;
+          }
+          upsertStmt.run(
+            albumId,
+            'music_album',
+            null,
+            albumTitle,
+            albumTitle.toLowerCase(),
+            artist,
+            year,
+            '',
+            null,
+            '[]',
+            '[]',
+            null,
+            null,
+            null,
+            coverUrl,
+            coverUrl,
+            albumVirtualPath,
+            0,
+            0,
+            '',
+            '',
+            probe.audioCodec,
+            '[]',
+            '{}',
+            Math.floor(st.mtimeMs),
+            Math.floor(st.birthtimeMs || st.mtimeMs),
+            1
+          );
+        }
+        const trackId = hashId('trk', filePath);
+        upsertStmt.run(
+          trackId,
+          'music_track',
+          albumId,
+          trackTitle,
+          trackTitle.toLowerCase(),
+          artist,
+          year,
+          '',
+          null,
+          '[]',
+          '[]',
+          1,
+          trackNum,
+          null,
+          coverUrl,
+          null,
+          filePath,
+          st.size,
+          probe.durationSec,
+          '',
+          '',
+          probe.audioCodec,
+          '[]',
+          JSON.stringify({ album: albumTitle }),
+          Math.floor(st.mtimeMs),
+          Math.floor(st.birthtimeMs || st.mtimeMs),
+          1
+        );
+        touched++;
+      }
+    }
+
+    // --- 3. AUDIOBOOKS (Media/Audiobooks) ---
+    const abDir = path.join(MEDIA_ROOT, 'Audiobooks');
+    if (fs.existsSync(abDir)) {
+      const abGroups = new Map<string, string[]>();
+      for (const filePath of walkFiles(abDir)) {
+        const ext = path.extname(filePath).toLowerCase();
+        if (!AUDIOBOOK_EXTS.has(ext)) continue;
+        const rel = path.relative(abDir, filePath);
+        const topKey = rel.includes(path.sep) ? path.join(abDir, rel.split(path.sep)[0]) : filePath;
+        const arr = abGroups.get(topKey) ?? [];
+        arr.push(filePath);
+        abGroups.set(topKey, arr);
+      }
+      for (const [groupPath, files] of abGroups.entries()) {
+        files.sort();
+        const primary = files[0];
+        const st = safeStat(primary);
+        if (!st) continue;
+        seenPaths.add(primary);
+        const existing = existingByPath.get(primary);
+        if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
+          const id = hashId('ab', primary);
+          const probe = await ffprobeFile(primary);
+          const title = probe.tags.album || probe.tags.title || path.basename(groupPath, path.extname(groupPath));
+          const author = probe.tags.artist || probe.tags.album_artist || 'Audiobook';
+          let coverUrl: string | null = null;
+          const thumbFile = path.join(THUMBS_DIR, `${id}.jpg`);
+          if (await extractAudioCover(primary, thumbFile)) {
+            coverUrl = `/api/hub/thumb/${id}.jpg`;
+          }
+          const totalSize = files.reduce((acc, f) => acc + (safeStat(f)?.size ?? 0), 0);
+          upsertStmt.run(
+            id,
+            'audiobook',
+            null,
+            title,
+            title.toLowerCase(),
+            author,
+            (probe.tags.date || '').slice(0, 4),
+            '',
+            null,
+            '[]',
+            '[]',
+            null,
+            null,
+            null,
+            coverUrl,
+            coverUrl,
+            primary,
+            totalSize,
+            probe.durationSec,
+            '',
+            '',
+            probe.audioCodec || 'M4B',
+            '[]',
+            JSON.stringify({ files }),
+            Math.floor(st.mtimeMs),
+            Math.floor(st.birthtimeMs || st.mtimeMs),
+            1
+          );
+          rehydrateArchivedItemIfPresent({
+            newItemId: id,
+            canonicalKey: buildCanonicalKey({
+              category: 'audiobook',
+              title,
+              year: (probe.tags.date || '').slice(0, 4),
+            }),
+            category: 'audiobook',
+            fileMtimeMs: Math.floor(st.mtimeMs),
+          });
+          touched++;
+        }
+      }
+    }
+
+    // --- 4. EBOOKS (Media/Books) ---
+    for (const filePath of walkFiles(path.join(MEDIA_ROOT, 'Books'))) {
+      const ext = path.extname(filePath).toLowerCase();
+      if (!EBOOK_EXTS.has(ext)) continue;
+      const st = safeStat(filePath);
+      if (!st) continue;
+      seenPaths.add(filePath);
+      const existing = existingByPath.get(filePath);
+      if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
+        const id = hashId('eb', filePath);
+        let title = path.basename(filePath, ext);
+        let author = ext.slice(1).toUpperCase();
+        let poster: string | null = null;
+        if (ext === '.epub') {
+          const info = await extractEpubInfo(filePath, id);
+          if (info.title) title = info.title;
+          if (info.author) author = info.author;
+          if (info.poster) poster = info.poster;
+        }
+        upsertStmt.run(
+          id,
+          'ebook',
+          null,
+          title,
+          title.toLowerCase(),
+          author,
+          '',
+          '',
+          null,
+          '[]',
+          '[]',
+          null,
+          null,
+          null,
+          poster,
+          poster,
+          filePath,
+          st.size,
+          0,
+          '',
+          ext.slice(1).toUpperCase(),
+          '',
+          '[]',
+          JSON.stringify({ format: ext.slice(1).toLowerCase() }),
+          Math.floor(st.mtimeMs),
+          Math.floor(st.birthtimeMs || st.mtimeMs),
+          1
+        );
+        rehydrateArchivedItemIfPresent({
+          newItemId: id,
+          canonicalKey: buildCanonicalKey({
+            category: 'ebook',
+            title,
+          }),
+          category: 'ebook',
+          fileMtimeMs: Math.floor(st.mtimeMs),
+        });
+        touched++;
+      }
+    }
+
+    // --- 5. GAMES & RETRO ROMS (Media/Games) ---
+    for (const filePath of walkFiles(path.join(MEDIA_ROOT, 'Games'))) {
+      const ext = path.extname(filePath).toLowerCase();
+      let kind: 'native' | 'rom' | 'installer' | null = null;
+      let system = '';
+      let core: string | null = null;
+      if (ext === '.app') {
+        kind = 'native';
+        system = 'macOS App';
+      } else if (IS_WINDOWS && ['.exe', '.lnk', '.url', '.bat'].includes(ext)) {
+        kind = 'native';
+        system = ext === '.url' ? 'Steam / PC Shortcut' : 'Windows PC';
+      } else if (ROM_EXT_CORE[ext]) {
+        kind = 'rom';
+        system = ROM_EXT_CORE[ext].system;
+        core = ROM_EXT_CORE[ext].core;
+      } else if (['.dmg', '.pkg', '.exe', '.msi'].includes(ext)) {
+        kind = 'installer';
+        system = IS_WINDOWS ? 'Windows Installer' : ext === '.exe' ? 'PC (CrossOver)' : 'macOS Installer';
+      }
+      if (!kind) continue;
+      const st = safeStat(filePath);
+      if (!st) continue;
+      seenPaths.add(filePath);
+      const existing = existingByPath.get(filePath);
+      if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
+        const id = hashId('gm', filePath);
+        const title = path.basename(filePath, ext);
+        upsertStmt.run(
+          id,
+          'game',
+          null,
+          title,
+          title.toLowerCase(),
+          system,
+          '',
+          '',
+          null,
+          '[]',
+          '[]',
+          null,
+          null,
+          null,
+          null,
+          null,
+          filePath,
+          st.size,
+          0,
+          '',
+          system,
+          '',
+          '[]',
+          JSON.stringify({ kind, system, core }),
+          Math.floor(st.mtimeMs),
+          Math.floor(st.birthtimeMs || st.mtimeMs),
+          1
+        );
+        touched++;
+      }
+    }
+
+    // Prune DB entries whose files no longer exist on disk (NEVER prune archived watched library records!)
+    for (const [fp, row] of existingByPath) {
+      if (row.archived_at > 0 || fp.startsWith('archived://')) continue;
+      if (!seenPaths.has(fp)) {
+        db.prepare(`DELETE FROM media_items WHERE file_path = ?`).run(fp);
+      }
+    }
+    // Remove orphaned non-archived parent containers & orphaned playback state
+    db.prepare(
+      `DELETE FROM media_items WHERE category IN ('tv_show', 'music_album')
+       AND COALESCE(archived_at, 0) = 0
+       AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE parent_id IS NOT NULL)`
+    ).run();
+    db.prepare(`DELETE FROM playback_state WHERE item_id NOT IN (SELECT id FROM media_items)`).run();
+
+    lastScanAt = Date.now();
+    return { scanned: seenPaths.size, addedOrUpdated: touched };
+  } finally {
+    scanning = false;
+  }
+}
+
+let watchTimer: NodeJS.Timeout | null = null;
+export function startLibraryWatcher() {
+  const dirs = [
+    path.join(MEDIA_ROOT, 'Movies'),
+    path.join(MEDIA_ROOT, 'TV'),
+    path.join(MEDIA_ROOT, 'Music'),
+    path.join(MEDIA_ROOT, 'Audiobooks'),
+    path.join(MEDIA_ROOT, 'Books'),
+    path.join(MEDIA_ROOT, 'Games'),
+  ];
+  for (const d of dirs) {
+    fs.mkdirSync(d, { recursive: true });
+    try {
+      fs.watch(d, { recursive: true }, () => {
+        if (watchTimer) clearTimeout(watchTimer);
+        watchTimer = setTimeout(() => {
+          scanAllLibraries().catch(() => {});
+        }, 2500);
+      });
+    } catch {
+      // ignore watch error on individual folder
+    }
+  }
+}

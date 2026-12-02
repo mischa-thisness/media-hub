@@ -1,0 +1,55 @@
+# MediaHub (v4.6.0)
+
+> Sovereign local-first native macOS, Windows 10/11, Apple TV 4K (`tvOS`), and Android unified media discovery, Peer Mesh federation, download, organization, zero-transcode 4K HDR HLS streaming, and native IINA/mpv/AVPlayer cinema hub with embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP bridge, OpenAPI 3.1, and real-time SSE.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in MediaHub server):** `http://127.0.0.1:3100/mcp`
+- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps, offline SQLite fallback):** `python3 mcp/media_hub_mcp.py`
+- **Standalone Python HTTP MCP Bridge:** `python3 mcp/media_hub_mcp.py --http --port 3101`
+- **OpenAPI 3.1.0 Schema:** `http://127.0.0.1:3100/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:3100/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:3100/.well-known/agent.json`
+- **Private-LAN Apple TV Bridge:** `:3101` (6-digit desktop PIN pairing + UDP `:3102` discovery + zero-transcode fMP4 HLS remux + Live Top Shelf feed)
+- **Peer Mesh Federation:** `:8446` (two-way CRDT watch progress, delete tombstones & shared FTS5 torrent index)
+
+## MCP Tools (12)
+- `mediahub_status` (read-only): Daemon health, library counts, active playback, Transmission queue, Prowlarr indexers, Sonos/ADB hardware, AI status
+- `mediahub_library_search` (read-only): Search & filter local movies, TV, music, books, audiobooks, games with ratings and watch progress
+- `mediahub_discover` (read-only): Search TMDB, OpenLibrary, Apple Books/Audiobooks, Apple Music, Steam/Retro, streaming channels, curated critic lists, editorial collections, Prowlarr releases, or local IMDb SQLite ratings
+- `mediahub_item_details` (read-only): Full metadata, files, subtitles, episodes/tracks, watch progress, collections, and ratings for local `item_id` or TMDB `tmdb_id`
+- `mediahub_watchlist` (read/write): `list`, `add`, `remove`, `mark_watched`, `mark_unwatched`, `set_rating`, `list_ratings`, `history`
+- `mediahub_playback` (read/write): `status`, `play`, `pause`, `resume`, `toggle`, `seek`, `stop`, `volume`, `subtitles` via native IINA / mpv JSON IPC
+- `mediahub_downloads` (read/write): `list`, `add` (magnet/URL/smart Prowlarr/Custom Sources/Book Mirrors), `pause`, `resume`, `remove` (guarded `confirm_delete_data`), `start_daemon`
+- `mediahub_library_ops` (write): `scan`, `organize`, `search_subtitles`, `fetch_subtitles`, `refresh_trackers`, `scout_episodes`, `organizer_log`, `storage_summary`
+- `mediahub_ai_dossier` (read-only): `status`, `title_dossier`, `episode_recap`, `concierge`, `ask_discovery`
+- `mediahub_cinema_mode` (read/write): `status`, `sonos_cinema` (Night Mode / Speech Enhancement), `pixel_push` (Android ADB travel-sync)
+- `mediahub_collections` (read/write): `list`, `get`, `create`, `rename`, `add_item`, `remove_item`, `delete`
+- `mediahub_config` (read/write): Read non-secret settings (all keys/tokens redacted) or update `quality_profile`, `cinema_mode_sonos`, `display_profile`, `agent_mcp_enabled`
+
+## MCP Resources (5)
+- `mediahub://status`
+- `mediahub://library`
+- `mediahub://playback`
+- `mediahub://downloads`
+- `mediahub://config` (secrets strictly redacted)
+
+## MCP Prompts (4)
+- `recommend-tonight`
+- `organize-and-subtitle`
+- `build-weekend-watchlist`
+- `diagnose-media-stack`
+
+## Hard Security Boundaries
+- Loopback-only (`127.0.0.1`) by default; rejects any browser `Origin:` header (`403`) with `Cache-Control: no-store`.
+- Private-LAN Apple TV bridge (`:3101`) is restricted to RFC 1918 / Tailscale CGNAT addresses and gated behind 6-digit PIN pairing + Bearer auth.
+- Optional remote access via timing-safe `Authorization: Bearer <MEDIAHUB_MCP_TOKEN>` and master toggle `agent_mcp_enabled`.
+- **Strictly SFW-only (`sfw_only: true`) and automatic secret redaction (`secrets.json` keys and tokens are never exposed to AI agents).**
+
+## Key Documentation
+- [README.md](README.md): Overview, features, Apple TV 4K, AI/MCP quickstart, build instructions, and security model
+- [tvos/MediaHubTV/README.md](tvos/MediaHubTV/README.md): Native Apple TV 4K Liquid Glass app & wireless deployment guide
+- [mcp/README.md](mcp/README.md): Full MCP client setup, tool/resource/prompt catalog, REST/SSE API, and guardrails
+- [skills/media-hub/SKILL.md](skills/media-hub/SKILL.md): Portable cross-agent skill instructions
+- [AGENTS.md](AGENTS.md): Developer & coding-agent architecture quick reference
+- [SECURITY.md](SECURITY.md): Threat model and hard security boundaries

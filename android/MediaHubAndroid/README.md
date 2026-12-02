@@ -1,0 +1,20 @@
+# MediaHub for Android (Pixel)
+
+Native Kotlin + Jetpack Compose + Jetpack Media3 (ExoPlayer + Jellyfin FFmpeg Audio Decoder) client for MediaHub with full feature parity across macOS and Windows desktop hubs.
+
+## Architecture
+- **Unified Federated Library**: Connects over private Tailscale HTTPS (`:8446`) using your shared `peerToken` (stored encrypted via Android Keystore AES-256-GCM; never exposed to WebView JS).
+- **Automatic Primary → Failover Download Routing**:
+  - Prioritizes your Primary hub (e.g. desktop workstation) for all catalog downloads (`Smart Download`, `Grab`, `Direct Open Media`, `Book Mirrors`).
+  - Automatically fails over to your Failover hub (e.g. laptop) whenever Primary is offline or returns a `5xx` download error.
+- **Direct Peer-to-Pixel Hardware Streaming**:
+  - Streams MKV/MP4/HEVC/AV1/HDR10+ video and AC3/EAC3/DTS/TrueHD/FLAC/M4B audio directly from whichever hub owns the media file (zero double-hop proxying) with HTTP `206` byte-range seeking.
+  - Auto-loads external sidecar `.srt` / `.vtt` / `.ass` subtitles, Picture-in-Picture (PiP), `MediaSession` lock-screen/Bluetooth controls, and real-time 3-second two-way watch progress sync across all hubs.
+- **Full MediaHub Feature Parity**: Home + AI Concierge, Discover (Movies, TV, Music, Audiobooks, eBooks, Games, Curated Critic Lists, Local FTS5 Torrent Index & Open-Media Catalogs), Federated Library, Downloads / Storage / Trackers Ops Center, EPUB/PDF Reader, Inline Audio Mini-Player, and EmulatorJS Retro ROMs.
+- **Strict Security Boundary**: Tailscale-only authenticated Peer Mesh with Keystore-encrypted Bearer token storage and strict SFW-only content filtering.
+
+## Build & Install
+```bash
+bash scripts/build-android.sh
+```
+On first launch, enter your Primary Hub Tailscale URL, Failover Hub Tailscale URL, and `peerToken` (from `secrets.json`), or place a one-time `~/.config/mediahub-android/provision.json` before running `scripts/build-android.sh` (ingested into Keystore-encrypted preferences and automatically deleted on launch).

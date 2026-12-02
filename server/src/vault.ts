@@ -1,0 +1,278 @@
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import { getProwlarrConfigCandidates, MEDIAHUB_DIR } from './platform.js';
+
+export { MEDIAHUB_DIR };
+export const THUMBS_DIR = path.join(MEDIAHUB_DIR, 'thumbs');
+
+fs.mkdirSync(THUMBS_DIR, { recursive: true });
+
+function readProwlarrApiKey(): string {
+  for (const cfgPath of getProwlarrConfigCandidates()) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const xml = fs.readFileSync(cfgPath, 'utf8');
+      const key = xml.match(/<ApiKey>([^<]+)<\/ApiKey>/)?.[1]?.trim();
+      if (key) return key;
+    } catch {
+      // try next candidate
+    }
+  }
+  return '';
+}
+
+function readJson<T = Record<string, any>>(filePath: string): T | null {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export interface PeerNodeConfig {
+  name: string;
+  label: string;
+  url: string;
+  token?: string;
+}
+
+export interface VaultSecrets {
+  tmdbApiKey: string;
+  prowlarrKey: string;
+  agentRemoteToken: string;
+  peerToken: string;
+  nodeName: string;
+  nodeLabel: string;
+  peers: PeerNodeConfig[];
+  transmissionRpcUrl: string;
+}
+
+let cachedVault: VaultSecrets | null = null;
+
+export function resetVaultCache(): void {
+  cachedVault = null;
+}
+
+function parsePeersEnv(): PeerNodeConfig[] {
+  const raw = (process.env.MEDIAHUB_PEERS || '').trim();
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      return arr
+        .filter((p) => p && typeof p.url === 'string' && p.url.trim())
+        .map((p) => ({
+          name: String(p.name || new URL(p.url).hostname.split('.')[0]),
+          label: String(p.label || p.name || new URL(p.url).hostname.split('.')[0]),
+          url: String(p.url).replace(/\/+$/, ''),
+          token: typeof p.token === 'string' ? p.token.trim() : undefined,
+        }));
+    }
+  } catch {
+    // Support simple comma-separated URLs or name=url entries
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .flatMap((entry) => {
+        try {
+          const eq = entry.indexOf('=');
+          const name = eq > 0 ? entry.slice(0, eq).trim() : '';
+          const url = (eq > 0 ? entry.slice(eq + 1) : entry).trim().replace(/\/+$/, '');
+          const parsed = new URL(url);
+          const fallbackName = parsed.hostname.split('.')[0];
+          return [{ name: name || fallbackName, label: name || fallbackName, url }];
+        } catch {
+          return [];
+        }
+      });
+  }
+  return [];
+}
+
+export function getVault(): VaultSecrets {
+  if (cachedVault) return cachedVault;
+  const secrets =
+    readJson<{
+      tmdbApiKey?: string;
+      prowlarrApiKey?: string;
+      agentRemoteToken?: string;
+      agent_remote_token?: string;
+      peerToken?: string;
+      nodeName?: string;
+      nodeLabel?: string;
+      peers?: PeerNodeConfig[];
+      transmissionRpcUrl?: string;
+    }>(path.join(MEDIAHUB_DIR, 'secrets.json')) ?? {};
+
+  const envPeers = parsePeersEnv();
+  const rawPeers = envPeers.length > 0 ? envPeers : Array.isArray(secrets.peers) ? secrets.peers : [];
+  const peers: PeerNodeConfig[] = rawPeers
+    .filter((p) => p && typeof p.url === 'string' && p.url.trim())
+    .map((p) => {
+      const cleanUrl = p.url.trim().replace(/\/+$/, '');
+      let fallbackName = 'peer';
+      try {
+        fallbackName = new URL(cleanUrl).hostname.split('.')[0];
+      } catch {}
+      return {
+        name: String(p.name || fallbackName).trim(),
+        label: String(p.label || p.name || fallbackName).trim(),
+        url: cleanUrl,
+        token: typeof p.token === 'string' && p.token.trim() ? p.token.trim() : undefined,
+      };
+    });
+
+  const defaultHost = os.hostname().replace(/\.local$/i, '');
+  cachedVault = {
+    tmdbApiKey: process.env.TMDB_API_KEY || secrets.tmdbApiKey || '',
+    prowlarrKey: process.env.PROWLARR_API_KEY || secrets.prowlarrApiKey || readProwlarrApiKey(),
+    agentRemoteToken:
+      process.env.MEDIAHUB_MCP_TOKEN ||
+      secrets.agentRemoteToken ||
+      secrets.agent_remote_token ||
+      '',
+    peerToken: (process.env.MEDIAHUB_PEER_TOKEN || secrets.peerToken || '').trim(),
+    nodeName: (process.env.MEDIAHUB_NODE_NAME || secrets.nodeName || defaultHost).trim(),
+    nodeLabel: (process.env.MEDIAHUB_NODE_LABEL || secrets.nodeLabel || defaultHost).trim(),
+    peers,
+    transmissionRpcUrl: (
+      process.env.TRANSMISSION_RPC_URL ||
+      secrets.transmissionRpcUrl ||
+      'http://127.0.0.1:9091/transmission/rpc'
+    ).trim(),
+  };
+  return cachedVault;
+}
+
+export function getPeerToken(): string {
+  const envTok = (process.env.MEDIAHUB_PEER_TOKEN || '').trim();
+  if (envTok) return envTok;
+  return (getVault().peerToken || '').trim();
+}
+
+export function getAgentRemoteToken(): string {
+  const envTok = (process.env.MEDIAHUB_MCP_TOKEN || '').trim();
+  if (envTok) return envTok;
+  return (getVault().agentRemoteToken || '').trim();
+}
+
+let cachedTransmissionSid = '';
+
+export async function transmissionRpc(method: string, args: Record<string, any> = {}): Promise<any> {
+  const url = process.env.TRANSMISSION_RPC_URL || getVault().transmissionRpcUrl || 'http://127.0.0.1:9091/transmission/rpc';
+  const payload = JSON.stringify({ method, arguments: args });
+  const callOnce = async (sid: string) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sid ? { 'X-Transmission-Session-Id': sid } : {}),
+      },
+      body: payload,
+      signal: AbortSignal.timeout(8000),
+    });
+
+  let resp = await callOnce(cachedTransmissionSid);
+  if (resp.status === 409) {
+    cachedTransmissionSid = resp.headers.get('x-transmission-session-id') ?? '';
+    resp = await callOnce(cachedTransmissionSid);
+  }
+  if (!resp.ok) throw new Error(`Transmission RPC ${resp.status}`);
+  return resp.json();
+}
+
+const FALLBACK_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://tracker.dler.org:6969/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://open.tracker.cl:1337/announce',
+];
+
+export const MAX_ENRICHED_TRACKERS = 200;
+
+export function readCachedTrackerLines(): string[] {
+  try {
+    const trFile = path.join(MEDIAHUB_DIR, 'trackers.txt');
+    if (fs.existsSync(trFile)) {
+      const parsed = fs
+        .readFileSync(trFile, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^(udp|https?):\/\//i.test(l));
+      if (parsed.length > 0) return parsed;
+    }
+  } catch {
+    // use fallback trackers
+  }
+  return [...FALLBACK_TRACKERS];
+}
+
+export function enrichMagnetWithTrackers(rawMagnet: string): string {
+  const trimmed = rawMagnet.trim();
+  if (!trimmed.toLowerCase().startsWith('magnet:')) return trimmed;
+  const lines = readCachedTrackerLines();
+  const lower = trimmed.toLowerCase();
+  const seen = new Set<string>();
+  let extra = '';
+  let added = 0;
+  for (const tr of lines) {
+    if (added >= MAX_ENRICHED_TRACKERS) break;
+    const key = tr.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const enc = encodeURIComponent(tr);
+    if (!lower.includes(enc.toLowerCase()) && !lower.includes(key)) {
+      extra += `&tr=${enc}`;
+      added++;
+    }
+  }
+  return trimmed + extra;
+}
+
+export async function fetchJson(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 12000,
+  retries = 1
+): Promise<any> {
+  const safeUrl = url.split('?')[0];
+  const maxAttempts = Math.max(1, Math.floor(retries) + 1);
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        if (res.status >= 502 && res.status <= 504 && attempt + 1 < maxAttempts) continue;
+        throw new Error(`HTTP ${res.status} on ${safeUrl}: ${text.slice(0, 180)}`);
+      }
+      return text.trim() ? JSON.parse(text) : {};
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt + 1 < maxAttempts && /timeout|503|502|504|reset/i.test(String(err?.message ?? ''))) continue;
+      throw err;
+    }
+  }
+  throw lastErr ?? new Error(`Failed to fetch ${safeUrl}`);
+}
+
+export function formatBytes(b: number): string {
+  if (!b || b <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let v = b;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`;
+}

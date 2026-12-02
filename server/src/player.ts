@@ -1,0 +1,598 @@
+import { spawn, type ChildProcess } from 'child_process';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import { getMediaById, listContinueWatching, listPlaybackHistory, upsertPlaybackProgress } from './db.js';
+import { emitHubEvent } from './events.js';
+import { getFederatedItemAndChildren, parsePeerItemId, recordRemotePlaybackProgress } from './peerMesh.js';
+import {
+  detectNativePlayer,
+  DOWNLOADS_ROOT,
+  IS_MAC,
+  IS_WINDOWS,
+  isPathInside,
+  MEDIA_ROOT,
+} from './platform.js';
+
+export interface ActivePlayerSession {
+  ipcPath: string;
+  itemId: string | null;
+  title: string;
+  filePath: string;
+  playerName: string;
+  startedAt: number;
+  managed: boolean;
+  child?: ChildProcess;
+  pollTimer?: NodeJS.Timeout;
+}
+
+let currentSession: ActivePlayerSession | null = null;
+let lastKnownExternalIpc: { ipcPath: string; itemId: string | null; updatedAt: number } | null = null;
+
+function isSafeIpcPath(ipcPath: string): boolean {
+  const trimmed = ipcPath.trim();
+  if (!trimmed) return false;
+  if (IS_WINDOWS) {
+    return /^\\\\\.\\pipe\\mediahub-mpv-[a-zA-Z0-9._-]+$/.test(trimmed);
+  }
+  const tmpPrefix = path.resolve(os.tmpdir());
+  const resolved = path.resolve(trimmed);
+  const base = path.basename(resolved);
+  return (
+    (resolved.startsWith('/tmp/') || resolved.startsWith(tmpPrefix + path.sep)) &&
+    /^mediahub-(iina|mpv)-[a-zA-Z0-9._-]+\.sock$/.test(base)
+  );
+}
+
+export function registerExternalIpcPath(itemId: string | null, ipcPath: string): void {
+  if (!isSafeIpcPath(ipcPath)) return;
+  lastKnownExternalIpc = {
+    ipcPath: ipcPath.trim(),
+    itemId: itemId ? String(itemId) : null,
+    updatedAt: Date.now(),
+  };
+}
+
+function discoverActiveIpcPath(): string | null {
+  if (currentSession?.ipcPath) {
+    if (IS_WINDOWS || fs.existsSync(currentSession.ipcPath)) {
+      return currentSession.ipcPath;
+    }
+    clearManagedSession();
+  }
+
+  if (lastKnownExternalIpc && Date.now() - lastKnownExternalIpc.updatedAt < 60 * 60_000) {
+    if (IS_WINDOWS || fs.existsSync(lastKnownExternalIpc.ipcPath)) {
+      return lastKnownExternalIpc.ipcPath;
+    }
+  }
+
+  if (!IS_WINDOWS) {
+    try {
+      const dirs = Array.from(new Set(['/tmp', os.tmpdir()]));
+      const candidates: Array<{ full: string; mtimeMs: number }> = [];
+      for (const d of dirs) {
+        if (!fs.existsSync(d)) continue;
+        for (const entry of fs.readdirSync(d)) {
+          if (/^mediahub-(iina|mpv)-.+\.sock$/.test(entry)) {
+            const full = path.join(d, entry);
+            try {
+              const st = fs.statSync(full);
+              candidates.push({ full, mtimeMs: st.mtimeMs });
+            } catch {}
+          }
+        }
+      }
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      if (candidates[0]) return candidates[0].full;
+    } catch {
+      // ignore discovery errors
+    }
+  }
+
+  return null;
+}
+
+export function sendMpvCommand(
+  ipcPath: string,
+  command: any[],
+  timeoutMs = 1500
+): Promise<{ ok: boolean; data?: any; error?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buffer = '';
+    const requestId = Math.floor(Math.random() * 1_000_000) + 1;
+    const finish = (result: { ok: boolean; data?: any; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.destroy();
+      } catch {}
+      resolve(result);
+    };
+
+    const socket = net.createConnection(ipcPath);
+    const timer = setTimeout(() => finish({ ok: false, error: 'mpv_ipc_timeout' }), timeoutMs);
+    timer.unref?.();
+
+    socket.on('connect', () => {
+      try {
+        socket.write(`${JSON.stringify({ command, request_id: requestId })}\n`);
+      } catch (err: any) {
+        finish({ ok: false, error: err?.message || 'mpv_ipc_write_failed' });
+      }
+    });
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.request_id === requestId || ('error' in msg && !('event' in msg))) {
+            if (msg.error === 'success') {
+              finish({ ok: true, data: msg.data });
+            } else {
+              finish({ ok: false, error: String(msg.error || 'mpv_error') });
+            }
+            return;
+          }
+        } catch {
+          // skip partial or non-JSON line
+        }
+      }
+    });
+
+    socket.on('error', (err: any) => {
+      finish({ ok: false, error: err?.message || 'mpv_ipc_connection_failed' });
+    });
+
+    socket.on('end', () => {
+      finish({ ok: false, error: 'mpv_ipc_closed' });
+    });
+  });
+}
+
+async function getMpvProp(ipcPath: string, prop: string): Promise<any> {
+  const res = await sendMpvCommand(ipcPath, ['get_property', prop], 1200);
+  return res.ok ? res.data : null;
+}
+
+function clearManagedSession(): void {
+  if (!currentSession) return;
+  if (currentSession.pollTimer) {
+    clearInterval(currentSession.pollTimer);
+  }
+  const oldIpc = currentSession.ipcPath;
+  currentSession = null;
+  if (!IS_WINDOWS && oldIpc && fs.existsSync(oldIpc)) {
+    try {
+      fs.unlinkSync(oldIpc);
+    } catch {}
+  }
+}
+
+export async function getPlaybackStatus() {
+  const player = detectNativePlayer();
+  const ipcPath = discoverActiveIpcPath();
+
+  if (ipcPath) {
+    const [paused, timePos, duration, volume, muted, mediaTitle, mediaPath, subVis, sid, trackList] =
+      await Promise.all([
+        getMpvProp(ipcPath, 'pause'),
+        getMpvProp(ipcPath, 'time-pos'),
+        getMpvProp(ipcPath, 'duration'),
+        getMpvProp(ipcPath, 'volume'),
+        getMpvProp(ipcPath, 'mute'),
+        getMpvProp(ipcPath, 'media-title'),
+        getMpvProp(ipcPath, 'path'),
+        getMpvProp(ipcPath, 'sub-visibility'),
+        getMpvProp(ipcPath, 'sid'),
+        getMpvProp(ipcPath, 'track-list'),
+      ]);
+
+    const connected =
+      paused !== null || timePos !== null || duration !== null || mediaTitle !== null || volume !== null;
+
+    if (connected) {
+      const posSec = typeof timePos === 'number' && Number.isFinite(timePos) ? Math.floor(timePos) : 0;
+      const durSec = typeof duration === 'number' && Number.isFinite(duration) ? Math.floor(duration) : 0;
+      const subtitles = Array.isArray(trackList)
+        ? trackList
+            .filter((t: any) => t?.type === 'sub')
+            .map((t: any) => ({
+              id: t.id,
+              title: t.title || t.lang || `Subtitle #${t.id}`,
+              lang: t.lang || '',
+              selected: Boolean(t.selected),
+              external: Boolean(t.external),
+            }))
+        : [];
+      return {
+        ok: true,
+        active: true,
+        ipcConnected: true,
+        state: paused ? 'paused' : 'playing',
+        player: {
+          name: currentSession?.playerName || player.name,
+          installed: player.installed,
+          ipcCapable: player.ipcCapable,
+        },
+        itemId: currentSession?.itemId ?? lastKnownExternalIpc?.itemId ?? null,
+        title: String(mediaTitle || currentSession?.title || ''),
+        filePath: String(mediaPath || currentSession?.filePath || ''),
+        positionSec: posSec,
+        durationSec: durSec,
+        progressPct: durSec > 0 ? Math.min(100, Math.round((posSec / durSec) * 100)) : 0,
+        volume: typeof volume === 'number' ? Math.round(volume) : null,
+        muted: Boolean(muted),
+        subtitlesVisible: subVis !== false,
+        activeSubtitleId: sid ?? null,
+        subtitles,
+      };
+    }
+
+    if (currentSession?.ipcPath === ipcPath) {
+      clearManagedSession();
+    }
+  }
+
+  const continueWatching = listContinueWatching(5).filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const recentHistory = listPlaybackHistory(5);
+
+  return {
+    ok: true,
+    active: false,
+    ipcConnected: false,
+    state: 'idle',
+    player: {
+      name: player.name,
+      installed: player.installed,
+      ipcCapable: player.ipcCapable,
+    },
+    continueWatching: continueWatching.map((c) => ({
+      id: c.id,
+      title: c.title,
+      subtitle: c.subtitle,
+      category: c.category,
+      positionSec: c.positionSec,
+      durationSec: c.durationSec,
+      progressPct: c.progressPct,
+    })),
+    lastPlayed: recentHistory[0] ?? null,
+  };
+}
+
+export async function startPlayback(opts: {
+  itemId?: string;
+  filePath?: string;
+  resumeSec?: number;
+  fromStart?: boolean;
+}) {
+  let targetItem: any = null;
+  let targetPath = '';
+  let targetSubtitles: string[] = [];
+  let title = 'MediaHub';
+  let resumeSec = typeof opts.resumeSec === 'number' && Number.isFinite(opts.resumeSec) ? Math.max(0, Math.floor(opts.resumeSec)) : 0;
+
+  if (opts.itemId) {
+    const fed = getFederatedItemAndChildren(String(opts.itemId));
+    targetItem = fed?.item ?? getMediaById(String(opts.itemId));
+    if (!targetItem) {
+      return { ok: false, error: 'item_not_found', message: `Library item ${opts.itemId} was not found.` };
+    }
+    if (targetItem.filesRemoved || !targetItem.filePath || String(targetItem.filePath).startsWith('archived://')) {
+      return {
+        ok: false,
+        error: 'files_removed',
+        message: `"${targetItem.title}" is marked watched in your library, but its media files have been removed.`,
+      };
+    }
+    targetPath = targetItem.filePath;
+    targetSubtitles = Array.isArray(targetItem.subtitleUrls) ? targetItem.subtitleUrls : [];
+    title = targetItem.title;
+    if (!opts.fromStart && opts.resumeSec === undefined && !targetItem.completed && targetItem.positionSec > 15) {
+      resumeSec = targetItem.positionSec;
+    }
+  } else if (opts.filePath) {
+    const resolved = path.resolve(opts.filePath);
+    if (!isPathInside(resolved, MEDIA_ROOT) && !isPathInside(resolved, DOWNLOADS_ROOT)) {
+      return { ok: false, error: 'forbidden_path', message: 'Only files inside MediaHub Media or Downloads roots can be played.' };
+    }
+    targetPath = resolved;
+    title = path.basename(resolved, path.extname(resolved));
+  } else {
+    return { ok: false, error: 'missing_target', message: 'Provide item_id or file_path to start playback.' };
+  }
+
+  const isLocalStreamUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/api\/hub\/(peer\/stream|file)\//i.test(targetPath);
+  if (!targetPath || targetPath.startsWith('virtual://') || (!isLocalStreamUrl && !fs.existsSync(targetPath))) {
+    return { ok: false, error: 'file_not_found', message: 'Target media file does not exist on disk.' };
+  }
+
+  const player = detectNativePlayer();
+  if (!player.installed || !player.executable) {
+    return {
+      ok: false,
+      error: 'player_not_installed',
+      message: `Native player (${player.name}) is not installed or not in PATH.`,
+    };
+  }
+
+  // Stop previous server-managed session cleanly if running
+  if (currentSession?.ipcPath) {
+    await sendMpvCommand(currentSession.ipcPath, ['quit'], 600).catch(() => {});
+    clearManagedSession();
+  }
+
+  const safeId = (targetItem?.id || 'media').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'media';
+  const ts = Math.floor(Date.now() / 1000);
+  const ipcPath = IS_WINDOWS
+    ? `\\\\.\\pipe\\mediahub-mpv-${safeId}-${ts}-${process.pid}`
+    : path.join('/tmp', `mediahub-mpv-${safeId}-${ts}-${process.pid}.sock`);
+
+  const args: string[] = [];
+  if (IS_MAC && player.name === 'IINA') {
+    args.push('--no-stdin', `--mpv-input-ipc-server=${ipcPath}`, `--mpv-force-media-title=${title}`);
+    if (resumeSec > 5) args.push(`--mpv-start=${resumeSec}`);
+    for (const sub of targetSubtitles) args.push(`--mpv-sub-file=${sub}`);
+    args.push(targetPath);
+  } else if (player.ipcCapable) {
+    if (!player.name.toLowerCase().includes('mpv.net')) {
+      args.push('--no-terminal');
+    }
+    args.push(`--input-ipc-server=${ipcPath}`, `--force-media-title=${title}`);
+    if (resumeSec > 5) args.push(`--start=${resumeSec}`);
+    for (const sub of targetSubtitles) args.push(`--sub-file=${sub}`);
+    args.push('--', targetPath);
+  } else {
+    if (player.name === 'VLC' && resumeSec > 5) {
+      args.push(`--start-time=${resumeSec}`);
+    }
+    args.push(targetPath);
+  }
+
+  const child = spawn(player.executable, args, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false,
+  });
+  child.unref();
+
+  const session: ActivePlayerSession = {
+    ipcPath: player.ipcCapable ? ipcPath : '',
+    itemId: targetItem?.id ?? null,
+    title,
+    filePath: targetPath,
+    playerName: player.name,
+    startedAt: Date.now(),
+    managed: true,
+    child,
+  };
+  currentSession = session;
+
+  if (player.ipcCapable && targetItem?.id) {
+    const itemId = targetItem.id;
+    const isPeer = Boolean(parsePeerItemId(itemId));
+    const pollTimer = setInterval(async () => {
+      if (currentSession !== session) {
+        clearInterval(pollTimer);
+        return;
+      }
+      const pos = await getMpvProp(ipcPath, 'time-pos');
+      const eofReached = (await getMpvProp(ipcPath, 'eof-reached')) === true;
+      if (typeof pos === 'number' && Number.isFinite(pos)) {
+        const dur = await getMpvProp(ipcPath, 'duration');
+        const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : targetItem?.durationSec ?? 0;
+        const doneFlag = eofReached ? true : undefined;
+        if (isPeer) {
+          recordRemotePlaybackProgress({
+            peerItemId: itemId,
+            positionSec: eofReached && durSec > 0 ? Math.max(pos, durSec) : pos,
+            durationSec: durSec,
+            completed: doneFlag,
+            source: IS_WINDOWS ? 'mpv' : 'iina',
+          }).catch(() => {});
+        } else {
+          upsertPlaybackProgress(itemId, eofReached && durSec > 0 ? Math.max(pos, durSec) : pos, durSec, doneFlag, IS_WINDOWS ? 'mpv' : 'iina');
+        }
+        emitHubEvent('playback', {
+          action: 'progress',
+          itemId,
+          title,
+          positionSec: Math.floor(pos),
+          durationSec: Math.floor(durSec),
+        });
+      }
+    }, 4000);
+    pollTimer.unref?.();
+    session.pollTimer = pollTimer;
+  }
+
+  child.on('exit', () => {
+    if (currentSession === session) {
+      clearManagedSession();
+      emitHubEvent('playback', { action: 'stopped', itemId: session.itemId, title: session.title });
+    }
+  });
+
+  emitHubEvent('playback', {
+    action: 'play',
+    itemId: targetItem?.id ?? null,
+    title,
+    player: player.name,
+    resumeSec,
+  });
+
+  return {
+    ok: true,
+    started: true,
+    player: player.name,
+    ipcCapable: player.ipcCapable,
+    itemId: targetItem?.id ?? null,
+    title,
+    filePath: targetPath,
+    resumeSec,
+  };
+}
+
+async function requireActiveIpc(): Promise<{ ipcPath: string } | { error: Record<string, any> }> {
+  const ipcPath = discoverActiveIpcPath();
+  if (!ipcPath) {
+    return {
+      error: {
+        ok: false,
+        error: 'no_active_player',
+        message: 'No active IINA / mpv IPC session was found. Call mediahub_playback(action="play", item_id=...) first.',
+      },
+    };
+  }
+  return { ipcPath };
+}
+
+export async function controlPlaybackAction(opts: {
+  action: 'pause' | 'resume' | 'toggle' | 'seek' | 'stop' | 'volume' | 'subtitles';
+  positionSec?: number;
+  deltaSec?: number;
+  volume?: number;
+  mute?: boolean;
+  subtitleAction?: 'list' | 'toggle' | 'select' | 'off' | 'load';
+  sid?: number | string;
+  subtitlePath?: string;
+}) {
+  const found = await requireActiveIpc();
+  if ('error' in found) return found.error;
+  const { ipcPath } = found;
+
+  if (opts.action === 'pause') {
+    const r = await sendMpvCommand(ipcPath, ['set_property', 'pause', true]);
+    if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+    emitHubEvent('playback', { action: 'pause' });
+    return { ok: true, state: 'paused' };
+  }
+
+  if (opts.action === 'resume') {
+    const r = await sendMpvCommand(ipcPath, ['set_property', 'pause', false]);
+    if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+    emitHubEvent('playback', { action: 'resume' });
+    return { ok: true, state: 'playing' };
+  }
+
+  if (opts.action === 'toggle') {
+    const r = await sendMpvCommand(ipcPath, ['cycle', 'pause']);
+    if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+    const paused = await getMpvProp(ipcPath, 'pause');
+    const state = paused ? 'paused' : 'playing';
+    emitHubEvent('playback', { action: 'toggle', state });
+    return { ok: true, state };
+  }
+
+  if (opts.action === 'seek') {
+    if (typeof opts.positionSec === 'number' && Number.isFinite(opts.positionSec)) {
+      const target = Math.max(0, opts.positionSec);
+      const r = await sendMpvCommand(ipcPath, ['seek', target, 'absolute']);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      emitHubEvent('playback', { action: 'seek', positionSec: Math.floor(target) });
+      return { ok: true, positionSec: Math.floor(target), mode: 'absolute' };
+    }
+    if (typeof opts.deltaSec === 'number' && Number.isFinite(opts.deltaSec)) {
+      const r = await sendMpvCommand(ipcPath, ['seek', opts.deltaSec, 'relative']);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      const pos = await getMpvProp(ipcPath, 'time-pos');
+      emitHubEvent('playback', { action: 'seek', deltaSec: opts.deltaSec, positionSec: typeof pos === 'number' ? Math.floor(pos) : null });
+      return { ok: true, deltaSec: opts.deltaSec, positionSec: typeof pos === 'number' ? Math.floor(pos) : null, mode: 'relative' };
+    }
+    return { ok: false, error: 'missing_seek_target', message: 'Provide position_sec (absolute) or delta_sec (relative).' };
+  }
+
+  if (opts.action === 'stop') {
+    const pos = await getMpvProp(ipcPath, 'time-pos');
+    const dur = await getMpvProp(ipcPath, 'duration');
+    const itemId = currentSession?.itemId ?? lastKnownExternalIpc?.itemId;
+    if (itemId && typeof pos === 'number' && pos > 2) {
+      upsertPlaybackProgress(itemId, pos, typeof dur === 'number' ? dur : 0, undefined, IS_WINDOWS ? 'mpv' : 'iina');
+    }
+    const r = await sendMpvCommand(ipcPath, ['quit']);
+    clearManagedSession();
+    emitHubEvent('playback', { action: 'stop', itemId: itemId ?? null });
+    return { ok: r.ok, state: 'stopped', savedPositionSec: typeof pos === 'number' ? Math.floor(pos) : null };
+  }
+
+  if (opts.action === 'volume') {
+    const applied: Record<string, any> = {};
+    if (typeof opts.volume === 'number' && Number.isFinite(opts.volume)) {
+      const clamped = Math.max(0, Math.min(100, Math.round(opts.volume)));
+      const r = await sendMpvCommand(ipcPath, ['set_property', 'volume', clamped]);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      applied.volume = clamped;
+    }
+    if (typeof opts.mute === 'boolean') {
+      const r = await sendMpvCommand(ipcPath, ['set_property', 'mute', opts.mute]);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      applied.mute = opts.mute;
+    }
+    if (Object.keys(applied).length === 0) {
+      const [vol, muted] = await Promise.all([getMpvProp(ipcPath, 'volume'), getMpvProp(ipcPath, 'mute')]);
+      return { ok: true, volume: typeof vol === 'number' ? Math.round(vol) : null, mute: Boolean(muted) };
+    }
+    emitHubEvent('playback', { action: 'volume', ...applied });
+    return { ok: true, ...applied };
+  }
+
+  if (opts.action === 'subtitles') {
+    const subAct = opts.subtitleAction || (opts.subtitlePath ? 'load' : opts.sid !== undefined ? 'select' : 'list');
+    if (subAct === 'toggle') {
+      const r = await sendMpvCommand(ipcPath, ['cycle', 'sub-visibility']);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      const vis = await getMpvProp(ipcPath, 'sub-visibility');
+      return { ok: true, subtitlesVisible: Boolean(vis) };
+    }
+    if (subAct === 'off') {
+      const r = await sendMpvCommand(ipcPath, ['set_property', 'sid', 'no']);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      return { ok: true, activeSubtitleId: 'no', subtitlesVisible: false };
+    }
+    if (subAct === 'select' && opts.sid !== undefined) {
+      const r = await sendMpvCommand(ipcPath, ['set_property', 'sid', opts.sid]);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      await sendMpvCommand(ipcPath, ['set_property', 'sub-visibility', true]);
+      return { ok: true, activeSubtitleId: opts.sid, subtitlesVisible: true };
+    }
+    if (subAct === 'load' && opts.subtitlePath) {
+      const resolved = path.resolve(opts.subtitlePath);
+      if (!isPathInside(resolved, MEDIA_ROOT) && !isPathInside(resolved, DOWNLOADS_ROOT)) {
+        return { ok: false, error: 'forbidden_path', message: 'Subtitle file must reside inside Media or Downloads directories.' };
+      }
+      if (!fs.existsSync(resolved)) {
+        return { ok: false, error: 'file_not_found', message: 'Subtitle file does not exist.' };
+      }
+      const r = await sendMpvCommand(ipcPath, ['sub-add', resolved, 'select']);
+      if (!r.ok) return { ok: false, error: r.error || 'ipc_failed' };
+      return { ok: true, loadedSubtitle: resolved };
+    }
+    const [trackList, sid, vis] = await Promise.all([
+      getMpvProp(ipcPath, 'track-list'),
+      getMpvProp(ipcPath, 'sid'),
+      getMpvProp(ipcPath, 'sub-visibility'),
+    ]);
+    const subtitles = Array.isArray(trackList)
+      ? trackList
+          .filter((t: any) => t?.type === 'sub')
+          .map((t: any) => ({
+            id: t.id,
+            title: t.title || t.lang || `Subtitle #${t.id}`,
+            lang: t.lang || '',
+            selected: Boolean(t.selected),
+            external: Boolean(t.external),
+          }))
+      : [];
+    return { ok: true, activeSubtitleId: sid, subtitlesVisible: vis !== false, subtitles };
+  }
+
+  return { ok: false, error: 'unknown_playback_action' };
+}

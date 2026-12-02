@@ -1,0 +1,511 @@
+import fs from 'fs';
+import path from 'path';
+import { getDb, getSetting, migrateMediaFilePath, recordOrganizerAction } from './db.js';
+import {
+  cloneOrMoveFile,
+  DOWNLOADS_TOR,
+  HOME,
+  IS_MAC,
+  IS_WINDOWS,
+  MEDIA_ROOT,
+  moveToTrash,
+} from './platform.js';
+import { scanAllLibraries } from './scanner.js';
+import { getActiveTorrentFiles } from './torrentClient.js';
+import { isAdultReleaseTitle } from './torrentIndex.js';
+import { fetchJson, getVault } from './vault.js';
+
+const MOVIES_DIR = path.join(MEDIA_ROOT, 'Movies');
+const TV_DIR = path.join(MEDIA_ROOT, 'TV');
+const BOOKS_DIR = path.join(MEDIA_ROOT, 'Books');
+const AUDIOBOOKS_DIR = path.join(MEDIA_ROOT, 'Audiobooks');
+const TRASH_NAME = IS_WINDOWS ? 'Recycle Bin' : IS_MAC ? 'macOS Trash' : 'Trash';
+const CLONE_NOTE = IS_WINDOWS
+  ? 'NTFS zero-copy hardlink (preserving seed)'
+  : IS_MAC
+  ? 'APFS zero-copy clone (preserving seed)'
+  : 'Zero-copy clone (preserving seed)';
+
+const VIDEO_EXTS = new Set(['.mkv', '.mp4', '.m4v', '.mov', '.avi', '.webm']);
+const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+const EBOOK_EXTS = new Set(['.epub', '.pdf', '.cbz', '.cbr', '.mobi', '.azw3']);
+const AUDIOBOOK_EXTS = new Set(['.m4b']);
+const JUNK_EXTS = new Set(['.nfo', '.txt', '.url', '.m3u', '.exe', '.lnk']);
+
+function sanitizeFilename(name: string): string {
+  return name
+    .replace(/[:/\\*?"<>|]/g, ' - ')
+    .replace(/\s+-\s+-\s+/g, ' - ')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+}
+
+function extractQualityTag(filename: string, videoRes?: string, videoCodec?: string): string {
+  const lower = filename.toLowerCase();
+  let res = videoRes || '';
+  if (!res) {
+    if (lower.includes('2160p') || lower.includes('4k')) res = '2160p';
+    else if (lower.includes('1080p')) res = '1080p';
+    else if (lower.includes('720p')) res = '720p';
+  }
+  let codec = videoCodec || '';
+  if (!codec) {
+    if (/x265|h\.?265|hevc/i.test(lower)) codec = 'HEVC';
+    else if (/x264|h\.?264/i.test(lower)) codec = 'H.264';
+    else if (/\bav1\b/i.test(lower)) codec = 'AV1';
+  }
+  const hdr = /\b(dv|dovi|dolby\.?vision)\b/i.test(lower)
+    ? 'DV'
+    : /\bhdr10\+?\b|\bhdr\b/i.test(lower)
+    ? 'HDR'
+    : '';
+  const source = /remux/i.test(lower)
+    ? 'REMUX'
+    : /bluray|blu-ray|bdrip/i.test(lower)
+    ? 'BluRay'
+    : /web-dl|webdl/i.test(lower)
+    ? 'WEB-DL'
+    : /webrip/i.test(lower)
+    ? 'WEBRip'
+    : '';
+  const parts = [res.replace('4K UHD', '2160p'), source, hdr, codec].filter(Boolean);
+  return parts.length > 0 ? ` [${parts.join(' ')}]` : '';
+}
+
+function parseMediaHint(filePath: string): {
+  title: string;
+  year: string;
+  season: number | null;
+  episode: number | null;
+  isTv: boolean;
+} {
+  const base = path.basename(filePath, path.extname(filePath));
+  const parentName = path.basename(path.dirname(filePath));
+  const grandParent = path.basename(path.dirname(path.dirname(filePath)));
+
+  // Strip release website prefixes like "www.Example.org - "
+  const cleanBase = base.replace(/^www\.[a-z0-9.-]+\s*-\s*/i, '').trim();
+  const cleanParent = parentName.replace(/^www\.[a-z0-9.-]+\s*-\s*/i, '').trim();
+
+  const epMatch = cleanBase.match(/^(.*?)[.\s_-]+[Ss](\d{1,2})[Ee](\d{1,3})/);
+  if (epMatch) {
+    const maxYr = new Date().getFullYear() + 2;
+    let rawShow = epMatch[1].replace(/[._]+/g, ' ').replace(/\s+-\s*$/, '').trim();
+    const yrMatch = rawShow.match(/\((\d{4})\)/) ?? rawShow.match(/\b((?:19|20)\d{2})\b/);
+    const candYr = yrMatch ? parseInt(yrMatch[1], 10) : 0;
+    let year = candYr >= 1920 && candYr <= maxYr ? String(candYr) : '';
+    if (year) {
+      rawShow = rawShow.replace(new RegExp(`\\(?${year}\\)?`), '').replace(/\s+/g, ' ').trim();
+    }
+    if (/^season\s*\d+$/i.test(cleanParent) && grandParent && !['TV', 'tor', 'Media'].includes(grandParent)) {
+      const gpYr = grandParent.match(/\((\d{4})\)/);
+      rawShow = grandParent.replace(/\(\d{4}\)/, '').trim();
+      if (gpYr) year = gpYr[1];
+    }
+    return {
+      title: rawShow || cleanBase,
+      year,
+      season: parseInt(epMatch[2], 10),
+      episode: parseInt(epMatch[3], 10),
+      isTv: true,
+    };
+  }
+
+  const sourceStr = !['Movies', 'tor', 'TV', 'Downloads'].includes(cleanParent) ? cleanParent : cleanBase;
+  const yrMatch = sourceStr.match(/(?:^|[.\s(_-])((?:19|20)\d{2})(?:$|[.\s)_\]-])/);
+  const year = yrMatch ? yrMatch[1] : '';
+  let titlePart = yrMatch && yrMatch.index != null ? sourceStr.slice(0, yrMatch.index) : sourceStr;
+  titlePart = titlePart
+    .replace(/\[.*?\]/g, ' ')
+    .replace(/\b(2160p|1080p|720p|480p|4k|uhd|webrip|web-dl|web|bluray|bdrip|remux|hdr10?|dv|x264|x265|h264|h265|hevc|av1|aac\d*\.?\d*|ac3|eac3|truehd|atmos|dts|multi)\b/gi, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return { title: titlePart || cleanBase, year, season: null, episode: null, isTv: false };
+}
+
+async function lookupCanonicalTmdb(kind: 'movie' | 'tv', title: string, year: string, season?: number | null, episode?: number | null) {
+  const key = getVault().tmdbApiKey;
+  if (!key) return null;
+  try {
+    const queries = [title];
+    const splitCamel = title.replace(/([a-z])([A-Z])/g, '$1 $2');
+    if (splitCamel !== title) queries.push(splitCamel);
+
+    for (const q of queries) {
+      const yrParam = year ? (kind === 'movie' ? `&year=${year}` : `&first_air_date_year=${year}`) : '';
+      let res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}${yrParam}`, {}, 7000);
+      let pick = (res.results ?? [])[0];
+      if (!pick && year) {
+        res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}`, {}, 7000);
+        pick = (res.results ?? [])[0];
+      }
+      if (!pick?.id) continue;
+      const canonTitle = String(pick.title || pick.name || title);
+      const canonYear = String(pick.release_date || pick.first_air_date || year || '').slice(0, 4);
+      let epTitle = '';
+      if (kind === 'tv' && season != null && episode != null) {
+        try {
+          const ep = await fetchJson(
+            `https://api.themoviedb.org/3/tv/${pick.id}/season/${season}/episode/${episode}?api_key=${key}`,
+            {},
+            7000
+          );
+          epTitle = String(ep.name || '');
+        } catch {}
+      }
+      return { tmdbId: Number(pick.id), title: canonTitle, year: canonYear, epTitle };
+    }
+  } catch {}
+  return null;
+}
+
+async function getActiveTransmissionFiles(): Promise<{ downloading: Set<string>; seeding: Set<string> }> {
+  return getActiveTorrentFiles();
+}
+
+function walkAllFiles(dir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    // Never touch Transmission's incomplete staging folder!
+    if (dir === DOWNLOADS_TOR && entry.name.toLowerCase() === 'incom') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkAllFiles(full, out);
+    } else if (entry.isFile()) {
+      if (full.endsWith('.part')) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+async function safeTrash(targetPath: string) {
+  await moveToTrash(targetPath);
+}
+
+function moveOrCloneFile(src: string, dst: string, keepSeeding: boolean): 'cloned' | 'moved' {
+  return cloneOrMoveFile(src, dst, keepSeeding);
+}
+
+function migrateSidecarSubtitles(srcVideoPath: string, dstVideoPath: string, keepSeeding: boolean) {
+  const srcDir = path.dirname(srcVideoPath);
+  const dstDir = path.dirname(dstVideoPath);
+  const srcStem = path.basename(srcVideoPath, path.extname(srcVideoPath));
+  const dstStem = path.basename(dstVideoPath, path.extname(dstVideoPath));
+
+  // Direct matching .srt/.vtt beside video
+  try {
+    for (const f of fs.readdirSync(srcDir)) {
+      const ext = path.extname(f).toLowerCase();
+      if (!SUB_EXTS.has(ext)) continue;
+      const stem = path.basename(f, ext);
+      if (stem === srcStem || stem.startsWith(srcStem + '.')) {
+        const suffix = stem.slice(srcStem.length); // e.g. ".en" or ""
+        const dstSub = path.join(dstDir, `${dstStem}${suffix}${ext}`);
+        const srcSub = path.join(srcDir, f);
+        if (srcSub !== dstSub && !fs.existsSync(dstSub)) {
+          moveOrCloneFile(srcSub, dstSub, keepSeeding);
+        }
+      }
+    }
+  } catch {}
+
+  // Subs/ folder for single-movie torrent folders
+  const subsFolder = path.join(srcDir, 'Subs');
+  const dstSubs = path.join(dstDir, 'Subs');
+  if (fs.existsSync(subsFolder) && fs.statSync(subsFolder).isDirectory() && srcDir !== dstDir && !fs.existsSync(dstSubs)) {
+    try {
+      if (keepSeeding) {
+        fs.mkdirSync(dstSubs, { recursive: true });
+        for (const sf of fs.readdirSync(subsFolder)) {
+          const sp = path.join(subsFolder, sf);
+          if (fs.statSync(sp).isFile()) {
+            cloneOrMoveFile(sp, path.join(dstSubs, sf), true);
+          }
+        }
+      } else {
+        fs.renameSync(subsFolder, dstSubs);
+      }
+    } catch {}
+  }
+}
+
+async function cleanupEmptyAndJunkFolders(roots: string[]) {
+  const trashed: string[] = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      if (root === DOWNLOADS_TOR && entry.name.toLowerCase() === 'incom') continue;
+      const full = path.join(root, entry.name);
+      if (!entry.isDirectory()) continue;
+
+      const files = walkAllFiles(full);
+      const hasRealMedia = files.some((f) => {
+        const ext = path.extname(f).toLowerCase();
+        return VIDEO_EXTS.has(ext) || EBOOK_EXTS.has(ext) || AUDIOBOOK_EXTS.has(ext) || ['.flac', '.mp3', '.m4a'].includes(ext);
+      });
+      if (!hasRealMedia) {
+        await safeTrash(full);
+        trashed.push(full);
+      } else {
+        // Inside folders that still hold media, trash obvious torrent site spam files
+        for (const f of files) {
+          const base = path.basename(f).toLowerCase();
+          const ext = path.extname(f).toLowerCase();
+          if (
+            JUNK_EXTS.has(ext) ||
+            base.includes('downloaded from') ||
+            base.includes('tracked_by_') ||
+            base.includes('readme_first')
+          ) {
+            await safeTrash(f);
+            trashed.push(f);
+          }
+        }
+      }
+    }
+  }
+  return trashed;
+}
+
+let organizing = false;
+
+export interface OrganizeSummary {
+  moved: number;
+  renamed: number;
+  cloned: number;
+  duplicatesTrashed: number;
+  junkCleaned: number;
+  skippedActive: number;
+  actions: Array<{ action: string; from: string; to: string }>;
+}
+
+export async function runMediaOrganizer(): Promise<OrganizeSummary> {
+  if (organizing) {
+    return { moved: 0, renamed: 0, cloned: 0, duplicatesTrashed: 0, junkCleaned: 0, skippedActive: 0, actions: [] };
+  }
+  organizing = true;
+  const summary: OrganizeSummary = {
+    moved: 0,
+    renamed: 0,
+    cloned: 0,
+    duplicatesTrashed: 0,
+    junkCleaned: 0,
+    skippedActive: 0,
+    actions: [],
+  };
+
+  try {
+    const { downloading, seeding } = await getActiveTransmissionFiles();
+    const db = getDb();
+
+    // Index existing DB rows by file_path for fast metadata reuse
+    const dbByPath = new Map<string, any>();
+    for (const r of db.prepare(`SELECT * FROM media_items`).all() as any[]) {
+      dbByPath.set(path.resolve(r.file_path), r);
+    }
+
+    const importDownloads = getSetting('import_downloads_videos', 'false') === 'true';
+    const candidates = [
+      ...(importDownloads ? walkAllFiles(DOWNLOADS_TOR) : []),
+      ...walkAllFiles(MOVIES_DIR),
+      ...walkAllFiles(TV_DIR),
+    ];
+
+    // Cache TMDB show/movie lookups during this run
+    const tmdbMemo = new Map<string, any>();
+
+    for (const rawFile of candidates) {
+      if (!fs.existsSync(rawFile)) continue;
+      const srcPath = path.resolve(rawFile);
+      if (isAdultReleaseTitle(srcPath)) continue;
+      const ext = path.extname(srcPath).toLowerCase();
+
+      // Handle loose eBooks/Audiobooks sitting in ~/Downloads/tor
+      if (srcPath.startsWith(DOWNLOADS_TOR + path.sep) && (EBOOK_EXTS.has(ext) || AUDIOBOOK_EXTS.has(ext))) {
+        if (downloading.has(srcPath)) {
+          summary.skippedActive++;
+          continue;
+        }
+        const dstBase = EBOOK_EXTS.has(ext) ? BOOKS_DIR : AUDIOBOOKS_DIR;
+        const dstPath = path.join(dstBase, sanitizeFilename(path.basename(srcPath, ext)) + ext);
+        if (srcPath !== dstPath && !fs.existsSync(dstPath)) {
+          const mode = moveOrCloneFile(srcPath, dstPath, seeding.has(srcPath));
+          recordOrganizerAction(mode, srcPath, dstPath, 'Moved download to Media library');
+          summary.actions.push({ action: mode, from: srcPath, to: dstPath });
+          if (mode === 'cloned') summary.cloned++;
+          else summary.moved++;
+        }
+        continue;
+      }
+
+      if (!VIDEO_EXTS.has(ext)) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(srcPath);
+      } catch {
+        continue;
+      }
+      if (stat.size < 25 * 1024 * 1024) continue; // skip sample clips
+
+      if (downloading.has(srcPath)) {
+        summary.skippedActive++;
+        continue;
+      }
+
+      const keepSeeding = seeding.has(srcPath);
+      const dbRow = dbByPath.get(srcPath);
+      const hint = parseMediaHint(srcPath);
+      const isTv = srcPath.startsWith(TV_DIR + path.sep) || hint.isTv;
+
+      let dstPath = srcPath;
+      const qualTag = extractQualityTag(path.basename(srcPath), dbRow?.video_res, dbRow?.video_codec);
+
+      if (isTv && hint.season != null && hint.episode != null) {
+        const showMemoKey = `tv:${hint.title.toLowerCase()}:${hint.year}`;
+        let showMeta = tmdbMemo.get(showMemoKey);
+        if (!showMeta) {
+          // Prefer parent show's already-enriched TMDB title if present in DB
+          let dbShow: any = null;
+          if (dbRow?.parent_id) {
+            dbShow = db.prepare(`SELECT title, year, tmdb_id FROM media_items WHERE id = ?`).get(dbRow.parent_id);
+          }
+          if (dbShow?.title) {
+            showMeta = { title: dbShow.title, year: dbShow.year || hint.year, tmdbId: dbShow.tmdb_id };
+          } else {
+            showMeta = (await lookupCanonicalTmdb('tv', hint.title, hint.year, hint.season, hint.episode)) ?? {
+              title: hint.title,
+              year: hint.year,
+            };
+          }
+          tmdbMemo.set(showMemoKey, showMeta);
+        }
+
+        let epTitle = dbRow?.category === 'tv_episode' && dbRow?.title && !/^Episode \d+$/i.test(dbRow.title) ? dbRow.title : '';
+        if (!epTitle && showMeta?.tmdbId) {
+          const epLookup = await lookupCanonicalTmdb('tv', showMeta.title, showMeta.year, hint.season, hint.episode);
+          if (epLookup?.epTitle) epTitle = epLookup.epTitle;
+        }
+
+        const cleanShow = sanitizeFilename(showMeta.title);
+        const showFolder = showMeta.year ? `${cleanShow} (${showMeta.year})` : cleanShow;
+        const sPad = String(hint.season).padStart(2, '0');
+        const ePad = String(hint.episode).padStart(2, '0');
+        const epPart = epTitle ? ` - ${sanitizeFilename(epTitle)}` : '';
+        const targetFilename = `${cleanShow} - S${sPad}E${ePad}${epPart}${qualTag}${ext}`;
+        dstPath = path.join(TV_DIR, showFolder, `Season ${sPad}`, targetFilename);
+      } else {
+        // Movie
+        const movMemoKey = `movie:${hint.title.toLowerCase()}:${hint.year}`;
+        let movMeta = tmdbMemo.get(movMemoKey);
+        if (!movMeta) {
+          if (dbRow?.category === 'movie' && dbRow?.enriched === 1 && dbRow?.title) {
+            movMeta = { title: dbRow.title, year: dbRow.year || hint.year };
+          } else {
+            movMeta = (await lookupCanonicalTmdb('movie', hint.title, hint.year)) ?? { title: hint.title, year: hint.year };
+          }
+          tmdbMemo.set(movMemoKey, movMeta);
+        }
+        const cleanMovie = sanitizeFilename(movMeta.title);
+        const movieFolder = movMeta.year ? `${cleanMovie} (${movMeta.year})` : cleanMovie;
+        const targetFilename = `${movieFolder}${qualTag}${ext}`;
+        dstPath = path.join(MOVIES_DIR, movieFolder, targetFilename);
+      }
+
+      if (path.resolve(dstPath) === srcPath) continue;
+
+      // Check for duplicate file already organized in destination folder (e.g. duplicate S01E03 in Downloads/tor)
+      const dstDir = path.dirname(dstPath);
+      let isDuplicate = false;
+      if (fs.existsSync(dstPath)) {
+        isDuplicate = true;
+      } else if (isTv && hint.season != null && hint.episode != null && fs.existsSync(dstDir)) {
+        const code = `S${String(hint.season).padStart(2, '0')}E${String(hint.episode).padStart(2, '0')}`;
+        const existingSameEp = fs.readdirSync(dstDir).find((f) => VIDEO_EXTS.has(path.extname(f).toLowerCase()) && f.includes(code));
+        if (existingSameEp) isDuplicate = true;
+      }
+
+      if (isDuplicate) {
+        if (!keepSeeding && srcPath.startsWith(DOWNLOADS_TOR + path.sep)) {
+          await safeTrash(srcPath);
+          recordOrganizerAction('dedup_trash', srcPath, dstPath, `Duplicate episode/movie moved to ${TRASH_NAME}`);
+          summary.duplicatesTrashed++;
+          summary.actions.push({ action: 'dedup_trash', from: srcPath, to: dstPath });
+        }
+        continue;
+      }
+
+      const mode = moveOrCloneFile(srcPath, dstPath, keepSeeding);
+      migrateSidecarSubtitles(srcPath, dstPath, keepSeeding);
+      if (mode === 'moved') {
+        migrateMediaFilePath(srcPath, dstPath);
+        if (srcPath.startsWith(DOWNLOADS_TOR + path.sep)) summary.moved++;
+        else summary.renamed++;
+      } else {
+        summary.cloned++;
+      }
+      recordOrganizerAction(mode, srcPath, dstPath, keepSeeding ? CLONE_NOTE : 'Moved & standardized filename');
+      summary.actions.push({ action: mode, from: srcPath, to: dstPath });
+    }
+
+    // Clean up release spam (.nfo, readme .txt) & empty leftover folders
+    const cleanupRoots = importDownloads ? [DOWNLOADS_TOR, TV_DIR, MOVIES_DIR] : [TV_DIR, MOVIES_DIR];
+    const trashedJunk = await cleanupEmptyAndJunkFolders(cleanupRoots);
+    summary.junkCleaned = trashedJunk.length;
+    for (const j of trashedJunk) {
+      recordOrganizerAction('trash_junk', j, TRASH_NAME, 'Cleaned torrent spam / empty folder');
+    }
+
+    if (summary.moved + summary.renamed + summary.cloned + summary.duplicatesTrashed > 0) {
+      await scanAllLibraries();
+    }
+  } finally {
+    organizing = false;
+  }
+
+  return summary;
+}
+
+export function getRetiredLeftovers(): Array<{ name: string; path: string; exists: boolean }> {
+  const targets: Array<{ name: string; path: string }> = [];
+  if (IS_WINDOWS) {
+    const programData = process.env.PROGRAMDATA || 'C:\\ProgramData';
+    const localAppData = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+    const appNames = ['Jellyfin', 'Jellyseerr', 'Radarr', 'Sonarr', 'Bazarr', 'Lidarr'];
+    for (const n of appNames) {
+      targets.push({ name: `ProgramData\\${n}`, path: path.join(programData, n) });
+      targets.push({ name: `AppData\\Local\\${n}`, path: path.join(localAppData, n) });
+    }
+  } else {
+    const share = path.join(HOME, '.local', 'share');
+    const appSup = path.join(HOME, 'Library', 'Application Support');
+    targets.push(
+      ...['jellyfin', 'jellyseerr', 'radarr', 'sonarr', 'bazarr', 'lidarr', 'navidrome', 'chaptarr', 'shelfmark', 'audiobookshelf', 'bitmagnet'].map(
+        (n) => ({ name: `~/.local/share/${n}`, path: path.join(share, n) })
+      ),
+      ...['Jellyfin', 'Jellyseerr', 'Radarr', 'Sonarr', 'Bazarr', 'Lidarr'].map((n) => ({
+        name: `Application Support/${n}`,
+        path: path.join(appSup, n),
+      }))
+    );
+  }
+  return targets.map((t) => ({ ...t, exists: fs.existsSync(t.path) })).filter((t) => t.exists);
+}
+
+export async function trashRetiredLeftovers(): Promise<{ trashed: string[]; count: number }> {
+  const existing = getRetiredLeftovers();
+  const trashed: string[] = [];
+  for (const item of existing) {
+    await safeTrash(item.path);
+    if (!fs.existsSync(item.path)) {
+      trashed.push(item.name);
+      recordOrganizerAction('trash_retired', item.path, TRASH_NAME, 'Reclaimed retired daemon leftover');
+    }
+  }
+  return { trashed, count: trashed.length };
+}
