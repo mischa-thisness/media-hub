@@ -718,38 +718,22 @@ interface SyncSenderContext {
 
 const MAX_TOMBSTONES_PER_SYNC = 1000;
 
-async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: SyncSenderContext): Promise<{
-  playbackMerged: number;
-  watchlistMerged: number;
-  ratingsMerged: number;
-  tombstonesApplied: number;
-  tombstonesQueued: number;
-  archivedMerged: number;
-}> {
-  ensurePeerTables();
-  const db = getDb();
-  let playbackMerged = 0;
-  let watchlistMerged = 0;
-  let ratingsMerged = 0;
-  let tombstonesApplied = 0;
-  let tombstonesQueued = 0;
-  let archivedMerged = 0;
+/** canonicalKey -> local (non-adult) media item id. */
+type LocalCanonicalIndex = Map<string, string>;
 
-  // Build canonicalKey -> local item id lookup
-  const localByCanonical = new Map<string, { id: string; lastPlayedAt: number }>();
-  const allLocal = db
+function buildLocalCanonicalIndex(): LocalCanonicalIndex {
+  const allLocal = getDb()
     .prepare(
-      `SELECT m.id, m.category, m.parent_id, m.title, m.year, m.tmdb_id, m.season_num, m.episode_num,
-              COALESCE(p.last_played_at, 0) AS last_played_at
-       FROM media_items m
-       LEFT JOIN playback_state p ON p.item_id = m.id
-       WHERE m.category != 'adult'`
+      `SELECT id, category, parent_id, title, year, tmdb_id, season_num, episode_num
+       FROM media_items
+       WHERE category != 'adult'`
     )
     .all() as any[];
   const parentById = new Map<string, any>();
   for (const r of allLocal) {
     if (r.category === 'tv_show' || r.category === 'music_album') parentById.set(r.id, r);
   }
+  const index: LocalCanonicalIndex = new Map();
   for (const r of allLocal) {
     const parent = r.parent_id ? parentById.get(r.parent_id) : null;
     const key = buildCanonicalKey({
@@ -763,11 +747,32 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
       seasonNum: r.season_num,
       episodeNum: r.episode_num,
     });
-    localByCanonical.set(key, { id: r.id, lastPlayedAt: Number(r.last_played_at ?? 0) });
+    index.set(key, String(r.id));
   }
+  return index;
+}
 
-  // 1. Merge playback records (Last-Write-Wins on lastPlayedAt)
-  for (const rec of Array.isArray(payload?.playback) ? payload.playback : []) {
+// The lightweight /remote/playback endpoint reuses one index for a while instead of scanning media_items on
+// every push; a key it does not know triggers a rebuild (rate-limited) so freshly scanned items still match.
+const CANONICAL_INDEX_TTL_MS = 5 * 60_000;
+const CANONICAL_INDEX_MISS_REBUILD_MS = 30_000;
+let cachedCanonicalIndex: { index: LocalCanonicalIndex; builtAt: number } | null = null;
+
+function getCachedLocalCanonicalIndex(keys: string[]): LocalCanonicalIndex {
+  const now = Date.now();
+  const age = cachedCanonicalIndex ? now - cachedCanonicalIndex.builtAt : Infinity;
+  const missing = cachedCanonicalIndex ? keys.some((k) => !cachedCanonicalIndex!.index.has(k)) : true;
+  if (age > CANONICAL_INDEX_TTL_MS || (missing && age > CANONICAL_INDEX_MISS_REBUILD_MS)) {
+    cachedCanonicalIndex = { index: buildLocalCanonicalIndex(), builtAt: now };
+  }
+  return cachedCanonicalIndex!.index;
+}
+
+/** Last-Write-Wins merge of incoming playback records into peer_progress and matching local items. */
+function mergePlaybackRecords(records: unknown, fromNode: string, localByCanonical: LocalCanonicalIndex): number {
+  const db = getDb();
+  let merged = 0;
+  for (const rec of Array.isArray(records) ? (records as any[]) : []) {
     const key = String(rec?.canonicalKey || '').trim();
     const ts = Number(rec?.lastPlayedAt ?? 0);
     if (!key || ts <= 0) continue;
@@ -796,11 +801,15 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
         ts,
         fromNode
       );
-      playbackMerged++;
+      merged++;
     }
 
-    const loc = localByCanonical.get(key);
-    if (loc && ts > loc.lastPlayedAt) {
+    const localId = localByCanonical.get(key);
+    if (!localId) continue;
+    const cur = db.prepare(`SELECT last_played_at FROM playback_state WHERE item_id = ?`).get(localId) as
+      | { last_played_at?: number }
+      | undefined;
+    if (ts > Number(cur?.last_played_at ?? 0)) {
       db.prepare(
         `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
          VALUES (?, ?, ?, ?, ?, ?)
@@ -811,7 +820,7 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
            play_count = MAX(playback_state.play_count, excluded.play_count),
            last_played_at = excluded.last_played_at`
       ).run(
-        loc.id,
+        localId,
         Math.max(0, Math.floor(Number(rec.positionSec ?? 0))),
         Math.max(0, Math.floor(Number(rec.durationSec ?? 0))),
         rec.completed ? 1 : 0,
@@ -820,6 +829,29 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
       );
     }
   }
+  return merged;
+}
+
+async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: SyncSenderContext): Promise<{
+  playbackMerged: number;
+  watchlistMerged: number;
+  ratingsMerged: number;
+  tombstonesApplied: number;
+  tombstonesQueued: number;
+  archivedMerged: number;
+}> {
+  ensurePeerTables();
+  const db = getDb();
+  let playbackMerged = 0;
+  let watchlistMerged = 0;
+  let ratingsMerged = 0;
+  let tombstonesApplied = 0;
+  let tombstonesQueued = 0;
+  let archivedMerged = 0;
+
+  // 1. Merge playback records (Last-Write-Wins on lastPlayedAt)
+  const localByCanonical = buildLocalCanonicalIndex();
+  playbackMerged = mergePlaybackRecords(payload?.playback, fromNode, localByCanonical);
 
   // 2. Merge watchlist (additive by key)
   for (const w of Array.isArray(payload?.watchlist) ? payload.watchlist : []) {
@@ -1294,13 +1326,38 @@ export async function recordRemotePlaybackProgress(opts: {
         }),
       },
       5000
-    ).catch(() => {});
+    )
+      .then(discardBody)
+      .catch(() => {});
   }
 
   return true;
 }
 
-export function pushLocalProgressToPeers(item: any): void {
+/** Releases a fire-and-forget response so undici can reuse the connection instead of waiting for GC. */
+async function discardBody(resp: globalThis.Response): Promise<void> {
+  try {
+    await resp.body?.cancel();
+  } catch {}
+}
+
+// --- Coalesced playback pushes to peers ---
+// Players report progress every few seconds. Peers only need the latest position per item, so ticks are
+// coalesced per item and sent at most once per window (trailing edge); stops, pauses and completions are
+// sent at once. Pushes go to the lightweight /remote/playback endpoint, which applies the records and
+// answers {ok:true} instead of rebuilding and returning the full sync state like /remote/sync does.
+
+function resolvePeerProgressPushDelayMs(): number {
+  const n = Number(process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 30_000;
+}
+
+const pendingProgressPushes = new Map<string, { record: SyncPlaybackRecord; timer: NodeJS.Timeout | null }>();
+/** Peers that answered 404 on /remote/playback (older hubs): name -> when; they get /remote/sync for a while. */
+const legacyPlaybackPeers = new Map<string, number>();
+const LEGACY_PLAYBACK_RECHECK_MS = 6 * 60 * 60_000;
+
+export function pushLocalProgressToPeers(item: any, opts: { immediate?: boolean } = {}): void {
   const peers = getVault().peers;
   if (peers.length === 0 || !item || item.category === 'adult') return;
   const parent = item.parentId ? getMediaById(item.parentId) : null;
@@ -1315,33 +1372,75 @@ export function pushLocalProgressToPeers(item: any): void {
     seasonNum: item.seasonNum,
     episodeNum: item.episodeNum,
   });
-  const payload = {
-    nodeName: getVault().nodeName,
-    playback: [
-      {
-        canonicalKey,
-        positionSec: item.positionSec,
-        durationSec: item.durationSec,
-        completed: item.completed,
-        playCount: item.playCount,
-        lastPlayedAt: item.lastPlayedAt || Date.now(),
-      },
-    ],
-    watchlist: [],
-    ratings: [],
+  const record: SyncPlaybackRecord = {
+    canonicalKey,
+    positionSec: item.positionSec,
+    durationSec: item.durationSec,
+    completed: item.completed,
+    playCount: item.playCount,
+    lastPlayedAt: item.lastPlayedAt || Date.now(),
   };
-  for (const peer of peers) {
-    peerFetch(
-      peer,
-      '/api/hub/peer/remote/sync',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
-      4500
-    ).catch(() => {});
+  const delayMs = resolvePeerProgressPushDelayMs();
+  const pending = pendingProgressPushes.get(canonicalKey);
+  if (opts.immediate || delayMs === 0) {
+    if (pending?.timer) clearTimeout(pending.timer);
+    pendingProgressPushes.delete(canonicalKey);
+    sendPlaybackRecordsToPeers([record]);
+    return;
   }
+  if (pending) {
+    pending.record = record;
+    return;
+  }
+  const timer = setTimeout(() => flushPendingProgressPush(canonicalKey), delayMs);
+  timer.unref?.();
+  pendingProgressPushes.set(canonicalKey, { record, timer });
+}
+
+function flushPendingProgressPush(canonicalKey: string): void {
+  const pending = pendingProgressPushes.get(canonicalKey);
+  if (!pending) return;
+  pendingProgressPushes.delete(canonicalKey);
+  sendPlaybackRecordsToPeers([pending.record]);
+}
+
+/** Sends every coalesced playback push now (shutdown and tests). */
+export function flushPendingPeerProgressPushes(): void {
+  for (const [key, pending] of Array.from(pendingProgressPushes.entries())) {
+    if (pending.timer) clearTimeout(pending.timer);
+    flushPendingProgressPush(key);
+  }
+}
+
+function sendPlaybackRecordsToPeers(playback: SyncPlaybackRecord[]): void {
+  const payload = { nodeName: getVault().nodeName, playback, watchlist: [], ratings: [] };
+  const body = JSON.stringify(payload);
+  for (const peer of getVault().peers) {
+    postPlaybackToPeer(peer, body).catch(() => {});
+  }
+}
+
+async function postPlaybackToPeer(peer: PeerNodeConfig, body: string): Promise<void> {
+  const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body };
+  const legacySince = legacyPlaybackPeers.get(peer.name);
+  if (legacySince === undefined || Date.now() - legacySince > LEGACY_PLAYBACK_RECHECK_MS) {
+    const resp = await peerFetch(peer, '/api/hub/peer/remote/playback', init, 4500);
+    if (resp.ok) {
+      const json = (await resp.json().catch(() => null)) as any;
+      if (json?.ok === true) {
+        legacyPlaybackPeers.delete(peer.name);
+        return;
+      }
+    } else {
+      await discardBody(resp);
+      // Only a missing route means "older hub"; auth or server errors would fail on /remote/sync too.
+      if (resp.status !== 404 && resp.status !== 405) return;
+    }
+    legacyPlaybackPeers.set(peer.name, Date.now());
+  }
+  // Older hubs only understand /remote/sync, which answers with its full state: discard it unread.
+  const legacy = await peerFetch(peer, '/api/hub/peer/remote/sync', init, 4500);
+  await discardBody(legacy);
 }
 
 // ============================================================
@@ -2983,6 +3082,22 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
       completed: typeof completed === 'boolean' ? completed : undefined,
     });
     res.json({ ok: true });
+  });
+
+  // Lightweight playback push (coalesced progress from a peer's players): merges the records by canonical key
+  // and answers {ok:true}. Unlike /remote/sync it never rebuilds or returns this hub's full state.
+  router.post('/remote/playback', requirePeerAuth, (req, res) => {
+    try {
+      ensurePeerTables();
+      const playback = Array.isArray(req.body?.playback) ? req.body.playback.slice(0, 200) : [];
+      const fromNode = String(req.body?.nodeName || 'peer');
+      const keys = playback.map((r: any) => String(r?.canonicalKey || '').trim()).filter(Boolean);
+      const merged = keys.length ? mergePlaybackRecords(playback, fromNode, getCachedLocalCanonicalIndex(keys)) : 0;
+      if (merged > 0) emitHubEvent('playback', { action: 'peer_sync', fromNode, merged });
+      res.json({ ok: true, merged });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
   });
 
   router.post('/remote/sync', requirePeerAuth, async (req, res) => {

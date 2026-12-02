@@ -83,8 +83,10 @@ libraryRouter.get('/item/:id', (req, res) => {
 
 // Two-way playback progress sync (called by native mpv IPC watcher on macOS/Windows AND inline audio player — local + streamed peer items!)
 libraryRouter.post('/progress', async (req, res) => {
-  const { itemId, positionSec, durationSec, completed, source, ipcPath } = req.body ?? {};
+  const { itemId, positionSec, durationSec, completed, source, ipcPath, event } = req.body ?? {};
   if (!itemId) return res.status(400).json({ error: 'Missing itemId' });
+  // Players add event: 'pause' | 'stop' | 'seek' to ticks that matter; plain ticks are coalesced for peers.
+  const playerEvent = typeof event === 'string' ? event : '';
   const idStr = String(itemId);
   const srcStr = String(source || (process.platform === 'win32' ? 'mpv' : 'iina'));
 
@@ -123,7 +125,11 @@ libraryRouter.post('/progress', async (req, res) => {
     registerExternalIpcPath(idStr, ipcPath);
   }
   const updated = getMediaById(idStr);
-  if (updated) pushLocalProgressToPeers(updated);
+  if (updated) {
+    const pushNow =
+      completed === true || playerEvent === 'stop' || playerEvent === 'pause' || (updated.completed && !item.completed);
+    pushLocalProgressToPeers(updated, { immediate: pushNow });
+  }
   emitHubEvent('playback', {
     action: 'progress',
     itemId: idStr,
@@ -163,7 +169,7 @@ libraryRouter.post('/watched', async (req, res) => {
         count++;
       } else if (!parsePeerItemId(showIdStr)) {
         const refreshed = getMediaById(ep.id);
-        if (refreshed) pushLocalProgressToPeers(refreshed);
+        if (refreshed) pushLocalProgressToPeers(refreshed, { immediate: true });
       }
     }
     emitHubEvent('library', { action: 'watched_batch', showId: showIdStr, seasonNum: Number(seasonNum), upToEpisode: Number(upToEpisode), watched: flag, updated: count });
@@ -188,7 +194,7 @@ libraryRouter.post('/watched', async (req, res) => {
   if (!item) return res.status(404).json({ error: 'Item not found' });
   setItemWatchedState(idStr, flag, 'manual');
   const refreshed = getMediaById(idStr);
-  if (refreshed) pushLocalProgressToPeers(refreshed);
+  if (refreshed) pushLocalProgressToPeers(refreshed, { immediate: true });
   emitHubEvent('library', { action: 'watched', itemId: idStr, title: item.title, watched: flag });
   res.json({ ok: true, itemId: idStr, watched: flag });
 });

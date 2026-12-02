@@ -76,6 +76,8 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
   let mockPeerPort = 0;
   let mockPeerRemoveCalls: any[] = [];
   let mockPeerCatalogItems: any[] = [];
+  let mockPeerPlaybackCalls: Array<{ path: string; body: any }> = [];
+  let mockPeerIsLegacy = false;
 
   before(async () => {
     mockTorrents = [
@@ -182,6 +184,14 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
             })
           );
           return;
+        }
+        if (u === '/api/hub/peer/remote/playback' || u === '/api/hub/peer/remote/sync') {
+          mockPeerPlaybackCalls.push({ path: u, body: body ? JSON.parse(body) : {} });
+          if (u === '/api/hub/peer/remote/playback' && mockPeerIsLegacy) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Not found' }));
+            return;
+          }
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
@@ -818,5 +828,103 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       headers: { Host: tsHost, Authorization: `Bearer ${PEER_TOKEN}`, Origin: 'https://evil.example' },
     });
     assert.equal(badOrigin.status, 403);
+  });
+
+  it('coalesces playback progress pushes to peers and applies them through the lightweight /remote/playback', async () => {
+    const db = dbMod.getDb();
+    db.prepare(
+      `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at)
+       VALUES ('mov_push_1', 'movie', 'Push Film', 'push film', '2026', 990011, ?, 10, 6000, 1000)`
+    ).run(path.join(MEDIA_DIR, 'Movies', 'Push Film (2026).mkv'));
+
+    const waitFor = async (cond: () => boolean, ms = 3000) => {
+      const start = Date.now();
+      while (!cond() && Date.now() - start < ms) await new Promise((r) => setTimeout(r, 25));
+      return cond();
+    };
+    const toMock = (p: string) => mockPeerPlaybackCalls.filter((c) => c.path === p);
+    const postProgress = (body: Record<string, unknown>) =>
+      rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: '/api/hub/library/progress',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId: 'mov_push_1', durationSec: 6000, source: 'mpv', ...body }),
+      });
+
+    peerMod.flushPendingPeerProgressPushes();
+    await new Promise((r) => setTimeout(r, 100));
+    mockPeerPlaybackCalls = [];
+    const prevDelay = process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS;
+    process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS = '400';
+    try {
+      // 1. Rapid ticks are coalesced into ONE trailing push carrying the latest position, via /remote/playback.
+      for (const pos of [100, 103, 106]) assert.equal((await postProgress({ positionSec: pos })).status, 200);
+      assert.equal(toMock('/api/hub/peer/remote/playback').length, 0);
+      assert.ok(await waitFor(() => toMock('/api/hub/peer/remote/playback').length === 1));
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(toMock('/api/hub/peer/remote/playback').length, 1);
+      assert.equal(toMock('/api/hub/peer/remote/sync').length, 0);
+      const pushed = toMock('/api/hub/peer/remote/playback')[0].body;
+      assert.equal(pushed.playback.length, 1);
+      assert.equal(pushed.playback[0].canonicalKey, 'tmdb:movie:990011');
+      assert.equal(pushed.playback[0].positionSec, 106);
+
+      // 2. A stop event is pushed at once, without waiting for the window.
+      process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS = '60000';
+      assert.equal((await postProgress({ positionSec: 140, event: 'stop' })).status, 200);
+      assert.ok(await waitFor(() => toMock('/api/hub/peer/remote/playback').length === 2, 1500));
+      assert.equal(toMock('/api/hub/peer/remote/playback')[1].body.playback[0].positionSec, 140);
+
+      // 3. Hubs without /remote/playback (404) get the legacy /remote/sync push instead.
+      mockPeerIsLegacy = true;
+      assert.equal((await postProgress({ positionSec: 150, event: 'pause' })).status, 200);
+      assert.ok(await waitFor(() => toMock('/api/hub/peer/remote/sync').length === 1, 1500));
+      assert.equal(toMock('/api/hub/peer/remote/sync')[0].body.playback[0].positionSec, 150);
+    } finally {
+      mockPeerIsLegacy = false;
+      if (prevDelay === undefined) delete process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS;
+      else process.env.MEDIAHUB_PEER_PROGRESS_PUSH_MS = prevDelay;
+    }
+
+    // 4. The receiving side: /remote/playback merges newer records onto the local item and answers {ok:true}
+    // without the full state that /remote/sync returns.
+    const newerTs = Date.now() + 60_000;
+    const recv = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/playback',
+      headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nodeName: 'remote-mac',
+        playback: [
+          { canonicalKey: 'tmdb:movie:990011', positionSec: 2222, durationSec: 6000, completed: false, playCount: 2, lastPlayedAt: newerTs },
+        ],
+      }),
+    });
+    assert.equal(recv.status, 200);
+    const recvBody = JSON.parse(recv.body);
+    assert.equal(recvBody.ok, true);
+    assert.equal(recvBody.merged, 1);
+    assert.equal('playback' in recvBody, false);
+    assert.equal('archivedItems' in recvBody, false);
+    const state = db.prepare(`SELECT position_sec, last_played_at FROM playback_state WHERE item_id = 'mov_push_1'`).get() as any;
+    assert.equal(Number(state.position_sec), 2222);
+    assert.equal(Number(state.last_played_at), newerTs);
+
+    // An older record does not overwrite it (last write wins).
+    const stale = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/peer/remote/playback',
+      headers: { Authorization: `Bearer ${PEER_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nodeName: 'remote-mac',
+        playback: [{ canonicalKey: 'tmdb:movie:990011', positionSec: 5, durationSec: 6000, completed: false, playCount: 1, lastPlayedAt: newerTs - 1000 }],
+      }),
+    });
+    assert.equal(JSON.parse(stale.body).merged, 0);
+    const afterStale = db.prepare(`SELECT position_sec FROM playback_state WHERE item_id = 'mov_push_1'`).get() as any;
+    assert.equal(Number(afterStale.position_sec), 2222);
   });
 });

@@ -24,7 +24,7 @@ MediaHub is engineered as a **strictly local-first** daemon (`127.0.0.1:3100`) w
      | Scope | Allows |
      | --- | --- |
      | `peer:read` | `GET /api/hub/peer/remote/*` (ping, catalog, streams, subtitles, thumbnails, index and playlist export) |
-     | `peer:sync` | `POST /api/hub/peer/remote/{progress,sync,torrent-index,playlists}` |
+     | `peer:sync` | `POST /api/hub/peer/remote/{progress,playback,sync,torrent-index,playlists}` |
      | `peer:remove` | May *request* file removal (`remove-files`, sync tombstones). Every request waits for approval on this hub |
      | `peer:remove:auto` | Opt-in: removal requests from this token are applied without asking |
      | `peer:download` | `POST /api/hub/peer/remote/download` (queue a torrent here) |

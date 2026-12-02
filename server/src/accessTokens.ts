@@ -32,7 +32,7 @@ export type AccessScope = (typeof ACCESS_SCOPES)[number];
 
 export const SCOPE_DESCRIPTIONS: Record<AccessScope, string> = {
   'peer:read': 'GET /api/hub/peer/remote/* (ping, catalog, streams, subtitles, thumbnails, index and playlist export)',
-  'peer:sync': 'POST /api/hub/peer/remote/{progress,sync,torrent-index,playlists} (watch state and shared index merges)',
+  'peer:sync': 'POST /api/hub/peer/remote/{progress,playback,sync,torrent-index,playlists} (watch state and shared index merges)',
   'peer:remove': 'May REQUEST file removal (remove-files and sync tombstones); every request waits for local approval',
   'peer:remove:auto': 'Removal requests from this token are applied without local approval (opt-in, trusted hubs only)',
   'peer:download': 'POST /api/hub/peer/remote/download (queue a torrent on this hub)',
@@ -302,7 +302,7 @@ function isReadMethod(method: string | undefined): boolean {
   return m === 'GET' || m === 'HEAD';
 }
 
-const PEER_SYNC_WRITES = new Set(['/progress', '/sync', '/torrent-index', '/playlists']);
+const PEER_SYNC_WRITES = new Set(['/progress', '/playback', '/sync', '/torrent-index', '/playlists']);
 
 /** Scope needed for a /api/hub/peer/remote/* request; null means "no token may do this". */
 export function requiredPeerRemoteScope(method: string | undefined, reqPath: string): AccessScope | null {
