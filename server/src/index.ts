@@ -19,6 +19,7 @@ import {
 } from './accessTokens.js';
 import { recordAudit } from './auditLog.js';
 import { ensureBuiltinPlaylists, warmEmptyBuiltinPlaylists } from './curatedLists.js';
+import { acquireInstanceLock } from './instanceLock.js';
 import {
   getPeerSurface,
   hasForwardingHeaders,
@@ -56,7 +57,7 @@ import {
   listPairedTvDevices,
   startTvDiscoveryBeacon,
 } from './tvPairing.js';
-import { getPeerListenerSettings, getVault } from './vault.js';
+import { getPeerListenerSettings, getVault, MEDIAHUB_DIR } from './vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -407,7 +408,88 @@ export function createPeerListenerHandler(
 const isEntrypoint =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
-if (isEntrypoint) {
+/**
+ * Everything that changes shared state on a timer or at boot: the library watcher, Peer-Mesh sync,
+ * index hygiene, IMDb import, tracker and torrent-index refresh, the initial scan and the media organizer.
+ * Runs only once the main listener is bound, in the process that holds the single-instance lock.
+ */
+function startBackgroundJobs(): void {
+  startLibraryWatcher();
+  startPeerMeshSyncLoop();
+  ensureBuiltinPlaylists();
+  const hygiene = cleanupTorrentIndexQuality();
+  if (hygiene.removedDuplicates + hygiene.removedSuspicious + hygiene.imdbEnriched > 0) {
+    console.log(
+      `[MediaHub v${MEDIAHUB_VERSION}] Index hygiene: -${hygiene.removedDuplicates} dups, -${hygiene.removedSuspicious} fake-seeder rows, +${hygiene.imdbEnriched} IMDb ratings linked.`
+    );
+  }
+  ensureImdbRatingsDataset().catch(() => {});
+  refreshPublicTrackers(false).catch(() => {});
+
+  // Peer-Mesh-first shared index & playlist warm-up: pull from online peer before hitting upstream catalogs!
+  const INDEX_REFRESH_MS = 24 * 3600_000;
+  const ensureSharedTorrentIndex = async (isBoot: boolean) => {
+    try {
+      if (getVault().peers.length > 0) {
+        const peerRes = await syncSharedIndexesWithPeers();
+        if (peerRes.torrentRowsMerged > 0) {
+          cleanupTorrentIndexQuality();
+        }
+        if (isBoot && peerRes.torrentRowsMerged > 0) {
+          console.log(
+            `[MediaHub v${MEDIAHUB_VERSION}] Shared torrent index hydrated from Peer Mesh (${peerRes.torrentRowsMerged} releases, ${peerRes.playlistsMerged} playlists) — skipping duplicate upstream download.`
+          );
+        }
+      }
+      const st = getTorrentIndexStats();
+      const isFresh = st.total > 0 && Date.now() - st.lastSyncedAt < INDEX_REFRESH_MS;
+      if (!isFresh) {
+        const startedAt = Date.now();
+        await syncTorrentIndex({ deep: false });
+        pushSharedIndexesToPeers({ since: startedAt - 1000, includeTorrentIndex: true, includePlaylists: false }).catch(() => {});
+      }
+      if (isBoot) {
+        const warmed = await warmEmptyBuiltinPlaylists();
+        if (warmed > 0) {
+          console.log(`[MediaHub v${MEDIAHUB_VERSION}] Warmed ${warmed} empty built-in curated playlists & syncing to peers.`);
+          pushSharedIndexesToPeers({ includeTorrentIndex: false, includePlaylists: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+  setTimeout(() => {
+    ensureSharedTorrentIndex(true).catch(() => {});
+  }, 1500);
+
+  scanAllLibraries()
+    .then((r) => console.log(`[MediaHub v${MEDIAHUB_VERSION}] Initial scan complete: ${r.scanned} items (${r.addedOrUpdated} enriched)`))
+    .catch((e) => console.error(`[MediaHub v${MEDIAHUB_VERSION}] Scan warning:`, e.message));
+
+  // Auto-refresh public trackers every 12 hours (checked every 6h)
+  setInterval(() => {
+    refreshPublicTrackers(false).catch(() => {});
+  }, 6 * 3600_000);
+
+  // Refresh local searchable torrent index once per day (only if peer hasn't already synced within 24h)
+  setInterval(() => {
+    ensureSharedTorrentIndex(false).catch(() => {});
+  }, 6 * 3600_000);
+
+  // Auto-organize & standardize completed downloads every 3 minutes (zero-copy APFS clone / NTFS hardlink for active seeds).
+  // MEDIAHUB_ORGANIZER_INTERVAL_MIN changes the interval; 0/off disables the timer.
+  const organizerIntervalMs = getOrganizerIntervalMs();
+  if (organizerIntervalMs) {
+    setInterval(() => {
+      runMediaOrganizer().catch((e) => console.warn(`[MediaHub] Organizer run failed: ${e?.message || e}`));
+    }, organizerIntervalMs);
+  } else {
+    console.log(`[MediaHub v${MEDIAHUB_VERSION}] Automatic organizer disabled (MEDIAHUB_ORGANIZER_INTERVAL_MIN=0).`);
+  }
+}
+
+async function startDaemon(): Promise<void> {
   // Decide the bind addresses before anything touches the vault: a non-loopback HOST is refused
   // unless MEDIAHUB_ALLOW_REMOTE=1 is set explicitly.
   const listenPlan = resolveListenerPlan(process.env, getPeerListenerSettings());
@@ -417,6 +499,23 @@ if (isEntrypoint) {
   if (listenPlan.fatal) {
     console.error(`[MediaHub v${MEDIAHUB_VERSION}] ${listenPlan.fatal}`);
     process.exit(1);
+  }
+
+  // Single-instance lock on the data directory, taken before createApp() opens the vault and before any
+  // background job can touch the database or media folders. A second daemon (GUI fallback racing the
+  // scheduled task, a manual `npm start` next to the LaunchAgent) exits here without changing anything.
+  try {
+    const lock = await acquireInstanceLock(MEDIAHUB_DIR);
+    if (!lock) {
+      console.error(
+        `[MediaHub v${MEDIAHUB_VERSION}] Another MediaHub daemon is already running for data directory ${MEDIAHUB_DIR}; exiting.`
+      );
+      process.exit(1);
+    }
+  } catch (e: any) {
+    // Never refuse to start over a lock-endpoint problem; the listen error handler below still stops a
+    // duplicate on the same port.
+    console.warn(`[MediaHub v${MEDIAHUB_VERSION}] Single-instance lock unavailable (${e?.code ?? e?.message ?? e}); continuing without it.`);
   }
 
   const app = createApp();
@@ -450,93 +549,47 @@ if (isEntrypoint) {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  // Not app.listen(PORT, HOST, cb): Express 5 registers that callback as the 'error' handler too, so a
+  // failed bind (EADDRINUSE) would still log "ready" and start every background job in a headless duplicate.
+  const server = http.createServer(app);
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (server.listening) {
+      console.error(`[MediaHub v${MEDIAHUB_VERSION}] Main listener error: ${err.code ?? err.message}`);
+      return;
+    }
+    console.error(
+      `[MediaHub v${MEDIAHUB_VERSION}] Main listener failed on ${HOST}:${PORT} (${err.code ?? err.message}); ` +
+        'no background jobs were started. Is another MediaHub daemon or program using this port? Set PORT to change it.'
+    );
+    process.exit(1);
+  });
+  server.once('listening', () => {
     const plat = getPlatformDescriptor();
     console.log(`[MediaHub v${MEDIAHUB_VERSION}] Sovereign local server ready on http://${HOST}:${PORT} (${plat.os} · ${plat.playerName})`);
 
-    // Secondary authenticated Private-LAN listener (:3101) + UDP/Bonjour discovery (:3102) for Apple TV (MediaHubTV)
+    // Secondary authenticated Private-LAN listener (:3101) + UDP/Bonjour discovery (:3102) for Apple TV (MediaHubTV).
+    // Same pattern as the main listener (not app.listen with a callback): the discovery beacon starts only
+    // once the port is really bound, and a busy port just skips the TV bridge.
     if (process.env.MEDIAHUB_TV_LAN !== '0' && process.env.NODE_ENV !== 'test') {
       const tvPort = getTvLanPort();
-      const tvServer = app.listen(tvPort, '0.0.0.0', () => {
+      const tvServer = http.createServer(app);
+      tvServer.on('error', (err: NodeJS.ErrnoException) => {
+        console.warn(`[MediaHub v${MEDIAHUB_VERSION}] TV LAN listener on :${tvPort} skipped:`, err?.message || err);
+      });
+      tvServer.once('listening', () => {
         startTvDiscoveryBeacon(tvPort);
         console.log(`[MediaHub v${MEDIAHUB_VERSION}] Apple TV authenticated LAN bridge ready on :${tvPort} (UDP discovery :${Number(process.env.MEDIAHUB_TV_DISCOVERY_PORT ?? 3102)})`);
       });
-      tvServer.on('error', (err: any) => {
-        console.warn(`[MediaHub v${MEDIAHUB_VERSION}] TV LAN listener on :${tvPort} skipped:`, err?.message || err);
-      });
+      tvServer.listen(tvPort, '0.0.0.0');
     }
-    startLibraryWatcher();
-    startPeerMeshSyncLoop();
-    ensureBuiltinPlaylists();
-    const hygiene = cleanupTorrentIndexQuality();
-    if (hygiene.removedDuplicates + hygiene.removedSuspicious + hygiene.imdbEnriched > 0) {
-      console.log(
-        `[MediaHub v${MEDIAHUB_VERSION}] Index hygiene: -${hygiene.removedDuplicates} dups, -${hygiene.removedSuspicious} fake-seeder rows, +${hygiene.imdbEnriched} IMDb ratings linked.`
-      );
-    }
-    ensureImdbRatingsDataset().catch(() => {});
-    refreshPublicTrackers(false).catch(() => {});
+    startBackgroundJobs();
+  });
+  server.listen(PORT, HOST);
+}
 
-    // Peer-Mesh-first shared index & playlist warm-up: pull from online peer before hitting upstream catalogs!
-    const INDEX_REFRESH_MS = 24 * 3600_000;
-    const ensureSharedTorrentIndex = async (isBoot: boolean) => {
-      try {
-        if (getVault().peers.length > 0) {
-          const peerRes = await syncSharedIndexesWithPeers();
-          if (peerRes.torrentRowsMerged > 0) {
-            cleanupTorrentIndexQuality();
-          }
-          if (isBoot && peerRes.torrentRowsMerged > 0) {
-            console.log(
-              `[MediaHub v${MEDIAHUB_VERSION}] Shared torrent index hydrated from Peer Mesh (${peerRes.torrentRowsMerged} releases, ${peerRes.playlistsMerged} playlists) — skipping duplicate upstream download.`
-            );
-          }
-        }
-        const st = getTorrentIndexStats();
-        const isFresh = st.total > 0 && Date.now() - st.lastSyncedAt < INDEX_REFRESH_MS;
-        if (!isFresh) {
-          const startedAt = Date.now();
-          await syncTorrentIndex({ deep: false });
-          pushSharedIndexesToPeers({ since: startedAt - 1000, includeTorrentIndex: true, includePlaylists: false }).catch(() => {});
-        }
-        if (isBoot) {
-          const warmed = await warmEmptyBuiltinPlaylists();
-          if (warmed > 0) {
-            console.log(`[MediaHub v${MEDIAHUB_VERSION}] Warmed ${warmed} empty built-in curated playlists & syncing to peers.`);
-            pushSharedIndexesToPeers({ includeTorrentIndex: false, includePlaylists: true }).catch(() => {});
-          }
-        }
-      } catch {
-        // non-fatal
-      }
-    };
-    setTimeout(() => {
-      ensureSharedTorrentIndex(true).catch(() => {});
-    }, 1500);
-
-    scanAllLibraries()
-      .then((r) => console.log(`[MediaHub v${MEDIAHUB_VERSION}] Initial scan complete: ${r.scanned} items (${r.addedOrUpdated} enriched)`))
-      .catch((e) => console.error(`[MediaHub v${MEDIAHUB_VERSION}] Scan warning:`, e.message));
-
-    // Auto-refresh public trackers every 12 hours (checked every 6h)
-    setInterval(() => {
-      refreshPublicTrackers(false).catch(() => {});
-    }, 6 * 3600_000);
-
-    // Refresh local searchable torrent index once per day (only if peer hasn't already synced within 24h)
-    setInterval(() => {
-      ensureSharedTorrentIndex(false).catch(() => {});
-    }, 6 * 3600_000);
-
-    // Auto-organize & standardize completed downloads every 3 minutes (zero-copy APFS clone / NTFS hardlink for active seeds).
-    // MEDIAHUB_ORGANIZER_INTERVAL_MIN changes the interval; 0/off disables the timer.
-    const organizerIntervalMs = getOrganizerIntervalMs();
-    if (organizerIntervalMs) {
-      setInterval(() => {
-        runMediaOrganizer().catch((e) => console.warn(`[MediaHub] Organizer run failed: ${e?.message || e}`));
-      }, organizerIntervalMs);
-    } else {
-      console.log(`[MediaHub v${MEDIAHUB_VERSION}] Automatic organizer disabled (MEDIAHUB_ORGANIZER_INTERVAL_MIN=0).`);
-    }
+if (isEntrypoint) {
+  startDaemon().catch((e) => {
+    console.error(`[MediaHub v${MEDIAHUB_VERSION}] Startup failed:`, e);
+    process.exit(1);
   });
 }
