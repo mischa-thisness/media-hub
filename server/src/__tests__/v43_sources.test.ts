@@ -467,4 +467,22 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
     });
     assert.equal(exeRes.status, 400);
   });
+
+  it('FEAT-1: the Torrent Index / Curated Playlists Grab body queues through POST /api/hub/download/grab', async () => {
+    transRpcCalls = [];
+    const hash = 'c'.repeat(40);
+    // Exactly the body TorrentIndexView and CuratedPlaylistsView send.
+    const res = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/download/grab',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ magnetUrl: `magnet:?xt=urn:btih:${hash}&dn=Grab+Test`, mediaType: 'movie', title: 'Grab Test 2001' }),
+    });
+    assert.equal(res.status, 200, res.body);
+    assert.equal(JSON.parse(res.body).ok, true);
+    const add = transRpcCalls.find((c) => c.method === 'torrent-add');
+    assert.ok(add, 'Grab must reach Transmission torrent-add');
+    assert.match(String(add!.args.filename), new RegExp(`btih:${hash}`));
+  });
 });

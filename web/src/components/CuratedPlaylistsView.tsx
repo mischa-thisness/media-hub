@@ -267,7 +267,7 @@ export const CuratedPlaylistsView: React.FC<Props> = ({
     if (!it.bestMagnet && !it.bestTorrentUrl) return;
     setGrabbingKey(it.itemKey);
     try {
-      await apiFetch('/api/hub/download/torrent', {
+      await apiFetch('/api/hub/download/grab', {
         method: 'POST',
         body: JSON.stringify({
           magnetUrl: it.bestMagnet || undefined,

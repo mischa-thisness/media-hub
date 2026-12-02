@@ -187,7 +187,7 @@ export const TorrentIndexView: React.FC<Props> = ({
     setGrabbingId(row.infoHash);
     try {
       const mediaType = row.category === 'other' ? 'movie' : row.category;
-      await apiFetch('/api/hub/download/torrent', {
+      await apiFetch('/api/hub/download/grab', {
         method: 'POST',
         body: JSON.stringify({
           magnetUrl: row.magnetUrl || undefined,
