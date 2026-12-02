@@ -68,8 +68,14 @@ export function withProwlarrApiKey(rawUrl: string, prowlarrBaseUrl: string, apiK
   }
   const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
   const sameOrigin = target.origin === base.origin;
-  const defaultLocal = loopbackHosts.has(target.hostname.toLowerCase()) && target.port === '9696';
-  if (!sameOrigin && !defaultLocal) return value;
+  // Another spelling of a loopback Prowlarr (localhost vs 127.0.0.1) is accepted only when the configured
+  // Prowlarr itself is on loopback at that port: a remote PROWLARR_URL never sends the key to a local listener.
+  const loopbackAlias =
+    loopbackHosts.has(base.hostname.toLowerCase()) &&
+    loopbackHosts.has(target.hostname.toLowerCase()) &&
+    target.protocol === base.protocol &&
+    target.port === base.port;
+  if (!sameOrigin && !loopbackAlias) return value;
   if (!/\/\d+\/download\/?$/.test(target.pathname)) return value;
   const hashIdx = value.indexOf('#');
   const head = hashIdx >= 0 ? value.slice(0, hashIdx) : value;

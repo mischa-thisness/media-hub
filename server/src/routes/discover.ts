@@ -1126,7 +1126,7 @@ discoverRouter.get('/books', async (req, res) => {
             seeders: r.seeders ?? 0,
             size: r.size ?? 0,
             indexer: r.indexer ?? '',
-            magnetUrl: r.magnetUrl || '',
+            magnetUrl: redactSecretUrl(r.magnetUrl || ''),
             downloadUrl: redactSecretUrl(r.downloadUrl || ''),
             poster: null,
           }));
@@ -1179,7 +1179,7 @@ discoverRouter.get('/books', async (req, res) => {
           seeders: r.seeders ?? 0,
           size: r.size ?? 0,
           indexer: r.indexer ?? '',
-          magnetUrl: r.magnetUrl || '',
+          magnetUrl: redactSecretUrl(r.magnetUrl || ''),
           downloadUrl: redactSecretUrl(r.downloadUrl || ''),
           poster: null,
         }));
@@ -1890,7 +1890,12 @@ export async function searchProwlarrTorrents(
       const prev = dedup.get(key);
       if (!prev || (r.seeders ?? 0) > (prev.seeders ?? 0)) {
         // SEC-6: never let Prowlarr's apikey leave this function (index, peers, REST, MCP); queueTorrent re-adds it.
-        dedup.set(key, { ...r, downloadUrl: redactSecretUrl(String(r.downloadUrl || '')) });
+        // Prowlarr proxies magnet links through the same /download?apikey= route, so magnetUrl is redacted too.
+        dedup.set(key, {
+          ...r,
+          downloadUrl: redactSecretUrl(String(r.downloadUrl || '')),
+          magnetUrl: redactSecretUrl(String(r.magnetUrl || '')),
+        });
       }
     }
 

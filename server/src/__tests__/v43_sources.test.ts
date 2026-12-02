@@ -90,6 +90,8 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
               seeders: 12,
               leechers: 1,
               downloadUrl: `http://127.0.0.1:${mockProwlarrPort}/7/download?apikey=${TEST_PROWLARR_KEY}&link=b64link&file=Keyed+Open+Movie`,
+              // Prowlarr proxies magnet links through the same keyed route
+              magnetUrl: `http://127.0.0.1:${mockProwlarrPort}/7/download?apikey=${TEST_PROWLARR_KEY}&link=b64magnet&file=Keyed+Open+Movie`,
               categories: [{ id: 2000, name: 'Movies' }],
             },
           ])
@@ -319,6 +321,21 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
       secretMod.withProwlarrApiKey('https://evil.example/1/download?link=a', 'http://127.0.0.1:9696', 'k'),
       'https://evil.example/1/download?link=a'
     );
+    // A loopback alias gets the key only when Prowlarr itself is configured on loopback at that port
+    assert.equal(
+      secretMod.withProwlarrApiKey('http://localhost:9696/1/download?link=a', 'http://127.0.0.1:9696', 'k'),
+      'http://localhost:9696/1/download?link=a&apikey=k'
+    );
+    assert.equal(
+      secretMod.withProwlarrApiKey('http://127.0.0.1:9696/1/download?link=a', 'http://prowlarr.example:9696', 'k'),
+      'http://127.0.0.1:9696/1/download?link=a'
+    );
+    // Prowlarr-proxied magnet links carry the same apikey parameter
+    assert.equal(
+      secretMod.redactSecretUrl('http://127.0.0.1:9696/7/download?apikey=k&link=m&file=x'),
+      'http://127.0.0.1:9696/7/download?link=m&file=x'
+    );
+    assert.equal(secretMod.redactSecretUrl('magnet:?xt=urn:btih:abc&dn=x'), 'magnet:?xt=urn:btih:abc&dn=x');
 
     // Live search output (REST /api/hub/discover/torrents + MCP share this function)
     const rels = await discoverMod.searchProwlarrTorrents('keyed', 'movies');
