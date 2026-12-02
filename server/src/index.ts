@@ -116,6 +116,11 @@ function requiredScopeFor(req: express.Request, peerRemoteRoute: boolean): Acces
   return requiredClientScope(req.method, req.path);
 }
 
+/** Machine namespaces that must never be answered with the SPA shell (matched case-insensitively, like Express). */
+export function isApiNamespacePath(reqPath: string): boolean {
+  return /^\/(api|torznab|mcp)(\/|$)/i.test(reqPath);
+}
+
 function auditPath(req: express.Request): string {
   // Path only: query strings can carry search terms and are never logged.
   return req.path.slice(0, 300);
@@ -375,9 +380,11 @@ export function createApp() {
   // Embedded AI-Native Streamable HTTP MCP, OpenAPI 3.1, Agent Manifest & Live SSE (/mcp, /.well-known/agent.json, /openapi.json, /api/v1/*)
   app.use(createMcpRouter());
 
-  // Explicit 404 JSON for unknown /api/* routes so they never fall through to index.html
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'Not found' });
+  // Unknown API paths get a JSON 404 instead of falling through to the SPA's index.html, which would read
+  // as a 200 success to apiFetch, agents and scripts and hide typos or removed endpoints.
+  app.use(function apiNotFound(req, res, next) {
+    if (!isApiNamespacePath(req.path)) return next();
+    res.status(404).json({ error: 'Unknown API route', method: req.method, path: req.path.slice(0, 300) });
   });
 
   // Serve built MediaHub React SPA
