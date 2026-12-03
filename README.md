@@ -259,6 +259,10 @@ cd media-hub
 .\scripts\build-windows.ps1 -SelfContained -Arch arm64
 ```
 
+- `-InstallDeps` prints the winget packages first and lets winget show and ask about each license; add `-AcceptAgreements` to accept them unattended.
+- `build-windows.ps1` installs dependencies with `npm ci` only and stops on any failure. It records the absolute `node.exe` it found on PATH in `node-path.txt` next to `MediaHub.exe`. The `MediaHubDaemon` logon task gets `--server-dir` and `--node` as absolute paths and never searches PATH, `MEDIAHUB_SERVER_DIR` or parent folders. After switching Node versions or installs, run `build-windows.ps1` or `setup-windows.ps1 -RegisterDaemon` again.
+- Release builds of `MediaHub.exe` have WebView2 DevTools turned off and ignore `ARR_VERIFY_DUMP_PATH`; both remain in Debug builds.
+
 ### Apple TV 4K (`MediaHubTV` from macOS)
 ```bash
 # Build, sign (Personal or Paid Apple Developer Team), and wirelessly deploy to your paired Apple TV 4K:

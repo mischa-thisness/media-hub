@@ -11,6 +11,8 @@ internal sealed class DaemonManager : IDisposable
     // How long to keep waiting for /api/hub/health when a daemon is evidently already there (port open or
     // supervisor running) but busy, e.g. during the synchronous initial scan, before ever spawning a second node.
     private const int BusyDaemonWaitMs = 20000;
+    // Written next to MediaHub.exe by build-windows.ps1 / setup-windows.ps1: the absolute node.exe chosen at install time.
+    internal const string NodePathFileName = "node-path.txt";
     private readonly string _healthUrl;
     private readonly string _host;
     private readonly int _port;
@@ -89,8 +91,11 @@ internal sealed class DaemonManager : IDisposable
     /// or flashes a console window, attaches <c>node.exe</c> to a KILL_ON_JOB_CLOSE Job Object so
     /// stopping the task never leaves orphaned Node processes, and captures logs to
     /// <c>%LOCALAPPDATA%\MediaHub\logs\daemon.log</c>.
+    /// Runs at every logon, so it only trusts absolute paths it was given (<c>--server-dir</c>, <c>--node</c>), the
+    /// node.exe recorded at install time and the install directory itself: never PATH, MEDIAHUB_SERVER_DIR or a
+    /// walk through parent directories, any of which a planted file could hijack (SEC-18).
     /// </summary>
-    public static int RunHeadlessDaemon(string? serverDirOverride = null)
+    public static int RunHeadlessDaemon(string? serverDirOverride = null, string? nodeOverride = null)
     {
         using var instanceMutex = new Mutex(initiallyOwned: true, name: SupervisorMutexName, out bool createdNew);
         if (!createdNew)
@@ -135,16 +140,18 @@ internal sealed class DaemonManager : IDisposable
             }
         }
 
-        string? serverEntry = LocateServerEntry(serverDirOverride);
-        string? nodeExe = LocateNodeExe();
+        string? serverEntry = LocateServerEntry(serverDirOverride, daemonMode: true);
+        string? nodeExe = LocateNodeExe(nodeOverride, daemonMode: true);
         if (serverEntry == null)
         {
-            WriteLog("ERROR: Could not locate MediaHub server/dist/index.js.");
+            WriteLog("ERROR: Could not locate MediaHub server/dist/index.js. --server-dir must be an absolute path to the " +
+                "server folder (or MediaHub.exe must sit next to server/dist/index.js); re-run scripts/setup-windows.ps1 -RegisterDaemon.");
             return 1;
         }
         if (nodeExe == null)
         {
-            WriteLog("ERROR: Could not locate node.exe.");
+            WriteLog($"ERROR: Could not locate node.exe. The daemon does not search PATH: pass --node with an absolute path, or " +
+                $"re-run scripts/build-windows.ps1 or scripts/setup-windows.ps1 -RegisterDaemon to record it in {NodePathFileName}.");
             return 1;
         }
 
@@ -264,8 +271,8 @@ internal sealed class DaemonManager : IDisposable
         if (WaitForBusyDaemon()) return;
 
         // 2. Spawn server/dist/index.js directly using node.exe (hidden)
-        string? serverEntry = LocateServerEntry();
-        string? nodeExe = LocateNodeExe();
+        string? serverEntry = LocateServerEntry(null, daemonMode: false);
+        string? nodeExe = LocateNodeExe(null, daemonMode: false);
         if (serverEntry == null || nodeExe == null) return;
 
         try
@@ -307,53 +314,92 @@ internal sealed class DaemonManager : IDisposable
         return IsHealthySync();
     }
 
-    private static string? LocateServerEntry(string? serverDirOverride = null)
+    private static string? LocateServerEntry(string? serverDirOverride, bool daemonMode)
     {
         if (!string.IsNullOrWhiteSpace(serverDirOverride))
         {
+            // Only an absolute path: a relative one would resolve against whatever the working directory is.
+            if (!Path.IsPathFullyQualified(serverDirOverride)) return null;
             string direct = Path.Combine(serverDirOverride, "dist", "index.js");
             if (File.Exists(direct)) return direct;
             if (File.Exists(serverDirOverride) && serverDirOverride.EndsWith(".js", StringComparison.OrdinalIgnoreCase))
             {
                 return serverDirOverride;
             }
+            return null;
         }
 
-        string? envDir = Environment.GetEnvironmentVariable("MEDIAHUB_SERVER_DIR");
-        if (!string.IsNullOrWhiteSpace(envDir))
-        {
-            string p = Path.Combine(envDir, "dist", "index.js");
-            if (File.Exists(p)) return p;
-        }
+        // The packaged layout that build-windows.ps1 installs: <install dir>\server\dist\index.js.
+        string packaged = Path.Combine(AppContext.BaseDirectory, "server", "dist", "index.js");
+        if (File.Exists(packaged)) return packaged;
 
-        // Walk upward from AppContext.BaseDirectory checking both packaged (server/dist/index.js)
-        // and repo checkout layouts
-        string? cur = AppContext.BaseDirectory;
-        for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(cur); depth++)
+#if DEBUG
+        // Developer conveniences for running the shell from a repo checkout. Release builds skip them because an
+        // environment variable or a server\dist\index.js planted in any parent folder would pick the code that runs.
+        if (!daemonMode)
         {
-            string candidate = Path.Combine(cur, "server", "dist", "index.js");
-            if (File.Exists(candidate)) return candidate;
-            cur = Directory.GetParent(cur)?.FullName;
+            string? envDir = Environment.GetEnvironmentVariable("MEDIAHUB_SERVER_DIR");
+            if (!string.IsNullOrWhiteSpace(envDir) && Path.IsPathFullyQualified(envDir))
+            {
+                string p = Path.Combine(envDir, "dist", "index.js");
+                if (File.Exists(p)) return p;
+            }
+
+            string? cur = Directory.GetParent(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))?.FullName;
+            for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(cur); depth++)
+            {
+                string candidate = Path.Combine(cur, "server", "dist", "index.js");
+                if (File.Exists(candidate)) return candidate;
+                cur = Directory.GetParent(cur)?.FullName;
+            }
         }
+#endif
         return null;
     }
 
-    private static string? LocateNodeExe()
+    /// <summary>An absolute path to an existing file named node.exe, or null.</summary>
+    private static string? ValidNodePath(string? candidate)
     {
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrWhiteSpace(pathEnv))
+        if (string.IsNullOrWhiteSpace(candidate)) return null;
+        string path = candidate.Trim().Trim('"');
+        try
         {
-            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                try
-                {
-                    string candidate = Path.Combine(dir.Trim(), "node.exe");
-                    if (File.Exists(candidate)) return candidate;
-                }
-                catch { }
-            }
+            if (!Path.IsPathFullyQualified(path)) return null;
+            if (!string.Equals(Path.GetFileName(path), "node.exe", StringComparison.OrdinalIgnoreCase)) return null;
+            return File.Exists(path) ? Path.GetFullPath(path) : null;
         }
+        catch
+        {
+            return null;
+        }
+    }
 
+    /// <summary>The node.exe recorded next to MediaHub.exe at install time (first line of node-path.txt).</summary>
+    private static string? RecordedNodePath()
+    {
+        try
+        {
+            string file = Path.Combine(AppContext.BaseDirectory, NodePathFileName);
+            if (!File.Exists(file)) return null;
+            using var reader = new StreamReader(file);
+            return ValidNodePath(reader.ReadLine());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? LocateNodeExe(string? nodeOverride, bool daemonMode)
+    {
+        // 1. An explicit --node path (the MediaHubDaemon task passes the node.exe chosen at registration).
+        if (!string.IsNullOrWhiteSpace(nodeOverride)) return ValidNodePath(nodeOverride);
+
+        // 2. The node.exe recorded by build-windows.ps1 / setup-windows.ps1.
+        string? recorded = RecordedNodePath();
+        if (recorded != null) return recorded;
+
+        // 3. The standard installer locations (Program Files needs admin rights to write).
         string[] fallbacks =
         {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
@@ -362,6 +408,25 @@ internal sealed class DaemonManager : IDisposable
         foreach (string f in fallbacks)
         {
             if (File.Exists(f)) return f;
+        }
+
+        // 4. PATH, only when the user opened the app themselves. The logon supervisor never searches PATH, so a
+        // node.exe dropped into a user-writable PATH entry cannot get itself started at every logon (SEC-18).
+        if (daemonMode) return null;
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    string trimmed = dir.Trim();
+                    if (!Path.IsPathFullyQualified(trimmed)) continue;
+                    string candidate = Path.Combine(trimmed, "node.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
         }
         return null;
     }

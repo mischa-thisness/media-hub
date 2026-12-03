@@ -6,6 +6,12 @@
 
 .PARAMETER InstallDeps
     Install recommended prerequisites via winget (Node.js, .NET 8 SDK, mpv.net, FFmpeg, Transmission).
+    The package list is printed first and winget shows each license/source agreement and asks before
+    accepting it.
+
+.PARAMETER AcceptAgreements
+    With -InstallDeps: run winget unattended, accepting the source and package agreements of the listed
+    packages on your behalf (the old behaviour). Only use it once you have read those agreements.
 
 .PARAMETER RegisterDaemon
     Register a Windows logon Scheduled Task named MediaHubDaemon to keep the local server running at 127.0.0.1:3100.
@@ -16,6 +22,7 @@
 [CmdletBinding()]
 param(
     [switch]$InstallDeps,
+    [switch]$AcceptAgreements,
     [switch]$RegisterDaemon,
     [string]$ServerDir = ""
 )
@@ -70,15 +77,38 @@ if ($InstallDeps) {
             @{ Id = "Gyan.FFmpeg"; Name = "FFmpeg / FFprobe" },
             @{ Id = "Transmission.Transmission"; Name = "Transmission BitTorrent" }
         )
+        Write-Host "==> winget will install these packages:" -ForegroundColor Cyan
+        foreach ($pkg in $packages) { Write-Host "    $($pkg.Id)  ($($pkg.Name))" }
+        if ($AcceptAgreements) {
+            Write-Host "    -AcceptAgreements: accepting the winget source agreement and each package's license unattended." -ForegroundColor Yellow
+        } else {
+            Write-Host "    winget shows each source/package agreement and asks before accepting it (use -AcceptAgreements to skip the prompts)."
+        }
         foreach ($pkg in $packages) {
             Write-Host "==> Installing $($pkg.Name) ($($pkg.Id))..." -ForegroundColor Cyan
-            winget install --id $pkg.Id -e --accept-source-agreements --accept-package-agreements --silent 2>$null
+            $wingetArgs = @("install", "--id", $pkg.Id, "-e")
+            if ($AcceptAgreements) {
+                $wingetArgs += @("--accept-source-agreements", "--accept-package-agreements", "--silent")
+            }
+            & winget @wingetArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "winget install $($pkg.Id) exited with code $LASTEXITCODE (it may already be installed or was declined)."
+            }
         }
     }
 }
 
 if ($RegisterDaemon) {
-    $null = Get-Command node -ErrorAction Stop
+    # Record the absolute node.exe in the task itself: the logon supervisor never searches PATH (SEC-18).
+    $nodeExe = (Get-Command node -CommandType Application -ErrorAction Stop |
+        Where-Object { $_.Source -like "*\node.exe" } | Select-Object -First 1).Source
+    if (-not $nodeExe) {
+        throw "node on PATH is not a node.exe file. Install Node.js 22+ (winget install OpenJS.NodeJS) and try again."
+    }
+    $nodeExe = (Resolve-Path $nodeExe).Path
+    if (-not [System.IO.Path]::IsPathRooted($ServerDir) -and -not [string]::IsNullOrWhiteSpace($ServerDir)) {
+        $ServerDir = (Resolve-Path $ServerDir).Path
+    }
     if ([string]::IsNullOrWhiteSpace($ServerDir)) {
         $installedServer = Join-Path $env:LOCALAPPDATA "Programs\MediaHub\server"
         $ServerDir = if (Test-Path (Join-Path $installedServer "dist\index.js")) {
@@ -108,7 +138,8 @@ if ($RegisterDaemon) {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 300
 
-    $action = New-ScheduledTaskAction -Execute $mediaHubExe -Argument "--daemon --server-dir `"$ServerDir`"" -WorkingDirectory $ServerDir
+    Set-Content -Path (Join-Path (Split-Path $mediaHubExe -Parent) "node-path.txt") -Value $nodeExe -Encoding ASCII
+    $action = New-ScheduledTaskAction -Execute $mediaHubExe -Argument "--daemon --server-dir `"$ServerDir`" --node `"$nodeExe`"" -WorkingDirectory $ServerDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet `
         -Hidden `

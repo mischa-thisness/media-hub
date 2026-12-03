@@ -58,6 +58,16 @@ $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCmd) { throw "Node.js 22+ is required. Install via: winget install OpenJS.NodeJS" }
 $nodeVer = (& node -v).Trim()
 Write-Host "    Node: $nodeVer"
+# The absolute node.exe recorded for MediaHub.exe and the MediaHubDaemon task: the logon supervisor never
+# searches PATH, so it must be told which node to run (SEC-18).
+$NodeExe = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -like "*\node.exe" } | Select-Object -First 1).Source
+if ($NodeExe) {
+    $NodeExe = (Resolve-Path $NodeExe).Path
+    Write-Host "    node.exe: $NodeExe"
+} else {
+    Write-Warning "node on PATH is not a node.exe file (a shim?); MediaHub.exe will only find Node.js in Program Files\nodejs or %LOCALAPPDATA%\Programs\nodejs."
+}
 
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
 if (-not $dotnetCmd) { throw ".NET 8 SDK is required. Install via: winget install Microsoft.DotNet.SDK.8" }
@@ -67,7 +77,7 @@ Write-Host "    .NET SDK: $dotnetVer"
 Write-Host "==> Building MediaHub server..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "server")
 try {
-    Invoke-Native "server npm install" { npm install --no-audit --no-fund }
+    Invoke-Native "server npm ci" { npm ci --no-audit --no-fund }
     Invoke-Native "server build (npm run build)" { npm run build }
 } finally {
     Pop-Location
@@ -76,7 +86,7 @@ try {
 Write-Host "==> Building MediaHub web UI..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "web")
 try {
-    Invoke-Native "web UI npm install" { npm install --no-audit --no-fund }
+    Invoke-Native "web UI npm ci" { npm ci --no-audit --no-fund }
     Invoke-Native "web UI build (npm run build)" { npm run build }
 } finally {
     Pop-Location
@@ -137,21 +147,18 @@ Copy-Item -Path (Join-Path $Root "web\dist\*") -Destination $DestWebDist -Recurs
 Write-Host "==> Installing production server dependencies in $DestServer..." -ForegroundColor Cyan
 Push-Location $DestServer
 try {
-    # Try the lockfile-exact install first and fall back to npm install.
-    # The local "Continue" keeps Windows PowerShell 5.1 from turning npm's
-    # stderr (redirected to $null) into a terminating error, which would
-    # otherwise skip the fallback.
-    $global:LASTEXITCODE = 0
-    & {
-        $ErrorActionPreference = "Continue"
-        npm ci --omit=dev --no-audit --no-fund 2>$null
-    }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "    npm ci failed (exit $LASTEXITCODE); falling back to npm install..." -ForegroundColor Yellow
-        Invoke-Native "production npm install" { npm install --omit=dev --no-audit --no-fund }
-    }
+    # Lockfile-exact only: no silent fallback to npm install, which could pull versions nobody reviewed.
+    Invoke-Native "production npm ci" { npm ci --omit=dev --no-audit --no-fund }
 } finally {
     Pop-Location
+}
+
+$NodePathFile = Join-Path $InstallDir "node-path.txt"
+if ($NodeExe) {
+    Set-Content -Path $NodePathFile -Value $NodeExe -Encoding ASCII
+    Write-Host "    Recorded $NodeExe in $NodePathFile"
+} elseif (Test-Path $NodePathFile) {
+    Remove-Item -Force $NodePathFile
 }
 
 if (-not $SkipInstall) {
@@ -175,6 +182,7 @@ if (-not $SkipInstall) {
     if ($task) {
         $mediaHubExe = Join-Path $InstallDir "MediaHub.exe"
         $desiredArgs = "--daemon --server-dir `"$DestServer`""
+        if ($NodeExe) { $desiredArgs += " --node `"$NodeExe`"" }
         $currentAction = $task.Actions | Select-Object -First 1
         $needsUpgrade = (-not $currentAction) -or
             ($currentAction.Execute -ne $mediaHubExe) -or

@@ -6,10 +6,10 @@ APP_BUNDLE="/Applications/MediaHub.app"
 PLIST="$HOME/Library/LaunchAgents/com.mediahub.daemon.plist"
 
 echo "==> Building MediaHub server..."
-(cd "$ROOT/server" && npm install --no-audit --no-fund && npm run build)
+(cd "$ROOT/server" && npm ci --no-audit --no-fund && npm run build)
 
 echo "==> Building MediaHub web UI..."
-(cd "$ROOT/web" && npm install --no-audit --no-fund && npm run build)
+(cd "$ROOT/web" && npm ci --no-audit --no-fund && npm run build)
 
 echo "==> Generating macOS app icon..."
 if [[ ! -f "$ROOT/MediaHub.icns" ]]; then

@@ -7,6 +7,7 @@ internal static class Program
     {
         bool daemonMode = false;
         string? serverDir = null;
+        string? nodePath = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -22,11 +23,19 @@ internal static class Program
             {
                 serverDir = args[i]["--server-dir=".Length..];
             }
+            else if (string.Equals(args[i], "--node", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                nodePath = args[++i];
+            }
+            else if (args[i].StartsWith("--node=", StringComparison.OrdinalIgnoreCase))
+            {
+                nodePath = args[i]["--node=".Length..];
+            }
         }
 
         if (daemonMode)
         {
-            return DaemonManager.RunHeadlessDaemon(serverDir);
+            return DaemonManager.RunHeadlessDaemon(serverDir, nodePath);
         }
 
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);

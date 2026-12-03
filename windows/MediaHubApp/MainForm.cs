@@ -104,7 +104,13 @@ internal sealed class MainForm : Form
 
     private async Task InitializeAsync()
     {
+        // The page-text dump hook (writes to any path named in ARR_VERIFY_DUMP_PATH, then exits) is a developer aid;
+        // Release builds ignore the variable so the environment cannot steer a file write (SEC-18).
+#if DEBUG
         string? verifyDumpPath = Environment.GetEnvironmentVariable("ARR_VERIFY_DUMP_PATH");
+#else
+        string? verifyDumpPath = null;
+#endif
         if (!string.IsNullOrWhiteSpace(verifyDumpPath))
         {
             WindowState = FormWindowState.Minimized;
@@ -146,7 +152,12 @@ internal sealed class MainForm : Form
 
         var core = _webView.CoreWebView2;
         core.Settings.AreDefaultContextMenusEnabled = true;
+        // DevTools would let anyone at the keyboard read page memory and call the native bridges: Debug builds only.
+#if DEBUG
         core.Settings.AreDevToolsEnabled = true;
+#else
+        core.Settings.AreDevToolsEnabled = false;
+#endif
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.IsWebMessageEnabled = true;
         core.Settings.AreBrowserAcceleratorKeysEnabled = true;
