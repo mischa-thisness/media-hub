@@ -55,6 +55,12 @@ async function probeProwlarrBest(q: string, cat: string) {
   return list;
 }
 
+/** YYYY-MM-DD of `d` in the daemon's local time zone. Exported for tests. */
+export function localDateString(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export async function runOnOpenScout(force = false): Promise<{ alerts: ScoutAlert[]; calendar: CalendarEntry[]; scannedAt: number }> {
   if (!force && cachedScout && cachedScout.exp > Date.now()) {
     return cachedScout.data;
@@ -62,7 +68,9 @@ export async function runOnOpenScout(force = false): Promise<{ alerts: ScoutAler
 
   const alerts: ScoutAlert[] = [];
   const calendar: CalendarEntry[] = [];
-  const today = new Date().toISOString().slice(0, 10);
+  // COR-42: TMDB air/release dates are calendar dates, so compare against the local calendar day;
+  // the UTC day was off by one near midnight for anyone not on UTC.
+  const today = localDateString(new Date());
 
   const localShows = listMediaByCategories(['tv_show'], 40).filter(
     (x): x is NonNullable<typeof x> => Boolean(x && !x.filesRemoved)
@@ -199,7 +207,7 @@ export async function runOnOpenScout(force = false): Promise<{ alerts: ScoutAler
 
   // 4. Upcoming Theatrical/Digital Movies + Watchlist TV air dates for Release Calendar
   try {
-    const endDate = new Date(Date.now() + 60 * 86400_000).toISOString().slice(0, 10);
+    const endDate = localDateString(new Date(Date.now() + 60 * 86400_000));
     const upRes = await fetchJson(
       tmdbUrl('/discover/movie', {
         region: 'US',

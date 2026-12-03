@@ -573,7 +573,15 @@ export async function controlPlaybackAction(opts: {
     const dur = await getMpvProp(ipcPath, 'duration');
     const itemId = currentSession?.itemId ?? lastKnownExternalIpc?.itemId;
     if (itemId && typeof pos === 'number' && pos > 2) {
-      upsertPlaybackProgress(itemId, pos, typeof dur === 'number' ? dur : 0, undefined, IS_WINDOWS ? 'mpv' : 'iina');
+      const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : 0;
+      const source = IS_WINDOWS ? 'mpv' : 'iina';
+      // COR-42: a peer stream's progress belongs to the peer item (as in the poll loop above); writing a
+      // peer: id into playback_state left an orphan row the scanner pruned, losing the stop position.
+      if (parsePeerItemId(itemId)) {
+        await recordRemotePlaybackProgress({ peerItemId: itemId, positionSec: pos, durationSec: durSec, source }).catch(() => false);
+      } else {
+        upsertPlaybackProgress(itemId, pos, durSec, undefined, source);
+      }
     }
     const r = await sendMpvCommand(ipcPath, ['quit']);
     clearManagedSession();
