@@ -6,7 +6,52 @@ If you discover a security issue in MediaHub — including CSRF/DNS-rebinding by
 
 ## Security Architecture & Guardrails
 
-MediaHub is engineered as a **strictly local-first** daemon (`127.0.0.1:3100`) with defense-in-depth protections:
+MediaHub is a **single-user, local-first** daemon. Its main listener stays on loopback (`127.0.0.1:3100`), but several features are reachable from other machines on purpose: the Peer Mesh between your own hubs, the Android app and the Apple TV, and remote AI agents. This section states who is trusted with what, then the controls that enforce it. Every guarantee below is covered by the tests listed under "Where each guarantee is tested"; anything not listed there is a design intent, not a tested promise.
+
+### Threat model and trust levels
+
+| Caller | How it is recognised | What it may do |
+| --- | --- | --- |
+| **Hub owner's desktop UI** (Windows / macOS shell, or a browser opened with the `session-url` link) | Loopback socket, no proxy headers, the listener's own `Origin`, and the per-user session secret (`X-MediaHub-Session`) | Everything on the client API, including deletion, settings, organizer and scans |
+| **Other local processes and other OS users on the same machine** | Loopback socket without the session secret | Read-only `GET`s of the client API and the agent routes (`/mcp`, `/api/v1/*`, loopback without a token by design). No state-changing client call. Anyone who can read your data directory (`secrets.json`, `session.key`) is you |
+| **Web pages in a local browser** | Foreign `Origin`, or no way to add the session header | Nothing: cross-origin requests get `403`, agent routes reject any `Origin`, and the daemon never grants CORS |
+| **Peer hubs** (Peer Mesh) | Their own scoped `peer` token on the peer listener (`:3110`), signed state-changing requests | Read the catalog and streams, sync state, *request* removals (applied only after local approval unless opted in) |
+| **Phone / Android app** | Its own `device` token (through the peer listener with the client API opted in) | Read, stream and report playback; downloads only with `--allow-downloads`; never admin routes or game downloads |
+| **Apple TV** | PIN pairing on the opt-in private-LAN bridge (`:3101`), then its own `device` token | Read, stream, playback and downloads; never admin, peer or agent routes |
+| **AI agents** | Local: loopback without `Origin`. Remote: `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` bearer | The MCP tools and `/api/v1/*` only; destructive tools need a two-step confirmation token. Config output never contains secrets |
+| **Third-party services** (TMDB, ratings sites, list sites, torrent sources) | Outbound only | Receive the searches and lookups you trigger (see "Privacy & outbound connections" in the README). Their responses are untrusted input |
+
+**Known limits.** `secrets.json` is plain JSON protected only by the file system. On macOS/Linux the files the daemon writes (`session.key`, `audit.log`, and `secrets.json` whenever `npm run tokens` updates it) get mode `0600`; check the mode of a `secrets.json` you created by hand (`chmod 600`). On Windows file modes are not enforced and protection comes from the per-user `%LOCALAPPDATA%` folder ACLs. Outbound peer tokens (`peers[].token`) must be stored in plain text because they are presented. A legacy TMDB v3 key can only be sent in the URL (use `tmdbReadAccessToken`). An SSH tunnel or a plain TCP forwarder to port 3100 makes remote callers look local, so only use one for people you would give a local shell. Transport security between hubs comes from the tailnet's HTTPS, not from MediaHub.
+
+### Safe remote exposure
+
+- Publish only the **peer listener** (`127.0.0.1:3110`) to your tailnet, for example `tailscale serve --bg --https=8446 http://127.0.0.1:3110`, and give every peer hub and device its own token (see section 2).
+- For remote AI agents, configure `MEDIAHUB_MCP_TOKEN` (or `agentRemoteToken` / `agentRemoteTokenSha256`) and publish `/mcp` through an HTTPS reverse proxy that adds forwarding headers (`tailscale serve --bg --https=8443 http://127.0.0.1:3100`); see [mcp/README.md](mcp/README.md).
+- Never bind the main listener to `0.0.0.0`, a LAN or a Tailscale address (the daemon refuses unless `MEDIAHUB_ALLOW_REMOTE=1`), and never put a forwarder that adds no forwarding headers in front of port 3100.
+- The Apple TV bridge (`:3101`) is off unless you opt in, and serves only RFC 1918 / Tailscale CGNAT addresses.
+
+### Where each guarantee is tested
+
+| Guarantee | Test |
+| --- | --- |
+| Locality from the socket, not `Host`; proxy headers make a request remote; peer listener is token-only | `server/src/__tests__/locality.test.ts` |
+| Local session secret, same-origin check, retired-folder cleanup needs a selection | `server/src/__tests__/local_session.test.ts` |
+| Per-device scoped tokens, hashed storage, signed peer requests, removal approval, audit trail, TV pairing admin | `server/src/__tests__/access_tokens.test.ts` |
+| Peer Mesh bearer auth, tombstone approval, adult items never cross the mesh | `server/src/__tests__/federation.test.ts` |
+| Agent routes: `Origin` rejected, timing-safe bearer, kill switch, secret redaction, SFW boundary | `server/src/__tests__/mcp.test.ts` |
+| MCP argument validation and two-step confirmation for destructive tools | `server/src/__tests__/mcp_guards.test.ts` |
+| AI CLI environment allowlist, fenced prompt data, profile opt-in | `server/src/__tests__/ai_guards.test.ts` |
+| SSRF guard on fetched URLs, redirects, size caps, peer playlists carry no source URL | `server/src/__tests__/safe_fetch.test.ts` |
+| Prowlarr and custom-source keys never stored, synced or returned | `server/src/__tests__/v43_sources.test.ts` |
+| No program launch over HTTP; game downloads quarantined | `server/src/__tests__/game_launch.test.ts` |
+| Metacritic / TMDB keys out of source and URLs; hashed agent token | `server/src/__tests__/secrets_config.test.ts` |
+| Privacy switches, generic User-Agent, log retention | `server/src/__tests__/privacy.test.ts` |
+| Python `--http` bridge: Host check, proxy headers, loopback-only bind, bearer token, hashed token | `python3 mcp/media_hub_mcp.py --self-test` |
+| No secrets or personal data committed | CI: gitleaks (`.gitleaks.toml`) and `python3 scripts/secret_audit.py` |
+
+`server/src/__tests__/security_docs.test.ts` checks that every test file named here exists.
+
+### Controls
 
 1. **Loopback-Only Binding, Socket-Based Locality & CSRF / DNS-Rebinding Defense**
    - The UI/REST/MCP listener binds to `127.0.0.1:3100`. The daemon refuses to start with a non-loopback `HOST` unless `MEDIAHUB_ALLOW_REMOTE=1` is set, and then every non-loopback request needs a bearer token.
@@ -15,7 +60,7 @@ MediaHub is engineered as a **strictly local-first** daemon (`127.0.0.1:3100`) w
    - **Dedicated peer listener:** when at least one access token (or the legacy `peerToken`) is configured, a second listener starts on `127.0.0.1:3110` (`MEDIAHUB_PEER_HOST` / `MEDIAHUB_PEER_PORT`, or `peerListenHost` / `peerListenPort` in `secrets.json`; set the port to `off` to disable it). Requests on it are never local, a bearer access token with the right scope is mandatory, and only `/api/hub/peer/remote/*` is served. Set `MEDIAHUB_PEER_CLIENT_API=1` (or `"peerClientApi": true`) to also serve the non-agent client API that the Android app needs (a PIN-paired Apple TV token is accepted for that client API too, never for `/api/hub/peer/remote/*`). It may bind to loopback or to a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); other addresses need `MEDIAHUB_ALLOW_REMOTE=1`.
    - **Point your Tailscale front end at the peer listener**, e.g. `tailscale serve --bg --https=8446 http://127.0.0.1:3110`, not at port 3100. A front end that still targets 3100 keeps working for token-bearing callers as long as it is an HTTP reverse proxy that adds forwarding headers; a plain TCP forwarder in front of 3100 would make remote callers look local and must not be used.
    - Core routes reject cross-origin browser requests (`403`). A local browser request must carry exactly the listener's own origin (`http://localhost:3100`, `http://127.0.0.1:3100` or `http://[::1]:3100`); a web app on another localhost port is a different site.
-   - **Local session secret.** Loopback is shared by every OS user and every process on the machine, so a local socket alone does not prove the caller is the hub owner's UI. The daemon keeps a random 256-bit secret in `session.key` in the data directory (owner-only file mode; the data directory is per-user) and every local state-changing request to the client API (any method other than `GET`, `HEAD` and `OPTIONS`) must send it in `X-MediaHub-Session`, otherwise it gets `401` with `"code": "local_session_required"`. A browser cannot attach that header cross-origin without a CORS preflight, which the daemon never grants, and an `<img>` or body-less form post cannot attach it at all. The same applies to the `GET` flags that do work (`/api/hub/peer/status?refresh=1`, and `force` / `generate` on `/api/hub/ai/concierge` and `force` on `/api/hub/scout`, which `GET` now ignores: generating a concierge brief is `POST /api/hub/ai/concierge` and a forced scout is `POST /api/hub/scout`). A request with a valid access token that carries the route's scope does not need the secret.
+   - **Local session secret.** Loopback is shared by every OS user and every process on the machine, so a local socket alone does not prove the caller is the hub owner's UI. The daemon keeps a random 256-bit secret in `session.key` in the data directory (mode `0600` on macOS/Linux; on Windows the per-user `%LOCALAPPDATA%` folder is what keeps other users out) and every local state-changing request to the client API (any method other than `GET`, `HEAD` and `OPTIONS`) must send it in `X-MediaHub-Session`, otherwise it gets `401` with `"code": "local_session_required"`. A browser cannot attach that header cross-origin without a CORS preflight, which the daemon never grants, and an `<img>` or body-less form post cannot attach it at all. The same applies to the `GET` flags that do work (`/api/hub/peer/status?refresh=1`, and `force` / `generate` on `/api/hub/ai/concierge` and `force` on `/api/hub/scout`, which `GET` now ignores: generating a concierge brief is `POST /api/hub/ai/concierge` and a forced scout is `POST /api/hub/scout`). A request with a valid access token that carries the route's scope does not need the secret.
      - The Windows shell adds the header to the hub page's own requests (page script never sees it) and to its mpv progress posts; the macOS shell hands it to the hub page only and sends it with its IINA progress posts.
      - In a plain browser on the same machine, run `cd server && npm run tokens -- session-url` and open the printed link once. The secret travels in the URL fragment (never sent to the server or written to its logs); the web UI keeps it in that origin's `localStorage` and removes it from the address bar. Do not share the link.
      - The secret survives restarts. To rotate it, stop the daemon, delete `session.key` and start it again (then reload the desktop app and re-open the `session-url` link in browsers).
