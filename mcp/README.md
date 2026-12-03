@@ -79,6 +79,11 @@ An SSH tunnel (`ssh -L 3100:127.0.0.1:3100 your-hub`) also works, but a tunnelle
 
 For the Python stdio bridge against a remote host, set `MEDIAHUB_URL=https://your-hub.example.ts.net:8443` and `MEDIAHUB_MCP_TOKEN=...`.
 
+The Python `--http` bridge applies the same rules as the daemon:
+- Without a bearer token it serves only genuinely local callers: a loopback socket, no reverse-proxy headers (`X-Forwarded-For`, `Forwarded`, `Via`, `Tailscale-User-*`, ...), and a `Host` of exactly `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` (`403 host_forbidden` otherwise, which stops DNS-rebinding pages). Browser `Origin` headers are still refused on `/mcp` and `/api/v1/status`.
+- `--host` other than loopback is refused unless `MEDIAHUB_MCP_TOKEN` (or `agentRemoteToken`) is configured; remote and proxied callers must then send `Authorization: Bearer <token>`.
+- The bridge forwards its own `MEDIAHUB_MCP_TOKEN` upstream only for requests that presented that token. An unauthenticated local agent is proxied without it, so with `MEDIAHUB_URL` pointing at a remote hub that agent has to send the token itself.
+
 ---
 
 ## MCP Capabilities

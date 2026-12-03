@@ -971,8 +971,80 @@ def _build_python_openapi(base_url: str) -> Dict[str, Any]:
     }
 
 
+# Headers that only exist when another hop relayed the request for someone else (same list as the daemon's
+# server/src/locality.ts). A loopback socket carrying one of them is a local reverse proxy, not a local caller.
+_FORWARDING_HEADERS = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "forwarded",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "via",
+)
+
+
+def _is_loopback_ip(addr: str) -> bool:
+    a = (addr or "").strip().lower().split("%", 1)[0]
+    if a in ("::1", "0:0:0:0:0:0:0:1"):
+        return True
+    if a.startswith("::ffff:"):
+        a = a[7:]
+    parts = a.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and int(p) <= 255 for p in parts):
+        return False
+    return int(parts[0]) == 127
+
+
+def _has_forwarding_headers(headers: Any) -> bool:
+    for name in headers.keys():
+        low = str(name).lower()
+        if low in _FORWARDING_HEADERS or low.startswith("tailscale-"):
+            return True
+    return False
+
+
+def _is_loopback_host_header(host_header: Optional[str], port: int) -> bool:
+    """Host must name this machine's loopback on the bridge's own port (DNS-rebinding defence)."""
+    h = (host_header or "").strip().lower()
+    names = ("localhost", "127.0.0.1", "[::1]")
+    if any(h == f"{n}:{port}" for n in names):
+        return True
+    return port == 80 and h in names
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h == "localhost" or _is_loopback_ip(h)
+
+
+def http_bind_error(host: str) -> Optional[str]:
+    """Refuse a non-loopback --host unless a bearer token (MEDIAHUB_MCP_TOKEN / agentRemoteToken) is configured."""
+    if is_loopback_bind_host(host) or _get_configured_remote_token():
+        return None
+    return (
+        f"Refusing to bind the --http bridge to {host}: without MEDIAHUB_MCP_TOKEN (or agentRemoteToken in "
+        "secrets.json) every client on that network would get unauthenticated MCP. Keep the default --host "
+        "127.0.0.1 or configure a token first."
+    )
+
+
 def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.server.ThreadingHTTPServer:
+    bind_error = http_bind_error(host)
+    if bind_error:
+        raise ValueError(bind_error)
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        # True once _check_security accepted a valid bearer token for this request. Only such requests are
+        # proxied upstream with the bridge's own MEDIAHUB_MCP_TOKEN.
+        token_authenticated = False
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -990,27 +1062,38 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
             if block_origin and self.headers.get("Origin"):
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
                 return False
+            self.token_authenticated = False
             tok = _get_configured_remote_token()
             auth = (self.headers.get("Authorization") or "").strip()
-            client_ip = (self.client_address[0] or "").lower()
-            is_loopback = client_ip in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
-            if not is_loopback:
-                if not tok:
-                    self._send_json(403, {"ok": False, "error": "loopback_only"})
-                    return False
+            if tok and auth:
                 provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
                 if not provided or not hmac.compare_digest(provided, tok):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return False
-            elif tok and auth:
-                provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-                if not provided or not hmac.compare_digest(provided, tok):
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                self.token_authenticated = True
+            else:
+                # Without a token only a genuinely local caller is served: loopback socket, no reverse-proxy
+                # headers (a local proxy relays remote clients from 127.0.0.1), and a Host naming loopback on
+                # this port (a DNS-rebinding page sends its own host name).
+                client_ip = str(self.client_address[0] or "")
+                if not _is_loopback_ip(client_ip) or _has_forwarding_headers(self.headers):
+                    if not tok:
+                        self._send_json(403, {"ok": False, "error": "loopback_only"})
+                    else:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return False
+                if not _is_loopback_host_header(self.headers.get("Host"), int(self.server.server_address[1])):
+                    self._send_json(403, {"ok": False, "error": "host_forbidden"})
                     return False
             if require_enabled and not _get_agent_mcp_enabled():
                 self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
                 return False
             return True
+
+        def _upstream_token(self) -> Optional[str]:
+            # None = the bridge's own MEDIAHUB_MCP_TOKEN; "" = no Authorization upstream, so the daemon applies
+            # its own loopback rule instead of lending the bridge's credential to an unauthenticated caller.
+            return None if self.token_authenticated else ""
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -1029,7 +1112,10 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
                 if not self._check_security(block_origin=True):
                     return
                 if proxy_enabled:
-                    prox = proxy_to_live_mcp(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mediahub_status", "arguments": {}}}))
+                    prox = proxy_to_live_mcp(
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mediahub_status", "arguments": {}}}),
+                        token=self._upstream_token(),
+                    )
                     if prox and prox[0] == 200:
                         try:
                             sc = json.loads(prox[1]).get("result", {}).get("structuredContent")
@@ -1052,7 +1138,7 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(min(length, 2 * 1024 * 1024)).decode("utf-8", errors="replace")
             if proxy_enabled:
-                prox = proxy_to_live_mcp(raw)
+                prox = proxy_to_live_mcp(raw, token=self._upstream_token())
                 if prox is not None:
                     code, body = prox
                     if code == 202 or not body.strip():
@@ -1253,10 +1339,115 @@ def run_self_test() -> int:
                     headers={"Content-Type": "application/json"},
                 )
                 assert c_mcp == 200 and json.loads(b_mcp)["result"] == {}
-                print(f"[PASS] Python --http mode on 127.0.0.1:{ep_port} (/mcp, /openapi.json, /.well-known/agent.json, Origin 403)")
+                # DNS rebinding: a foreign Host name on the loopback socket is refused, status included.
+                c_reb, b_reb, _ = _http_call(f"{base}/api/v1/status", headers={"Host": f"rebind.example:{ep_port}"})
+                assert c_reb == 403 and json.loads(b_reb)["error"] == "host_forbidden"
+                c_rport, _, _ = _http_call(f"{base}/.well-known/agent.json", headers={"Host": "localhost:1"})
+                assert c_rport == 403
+                c_lh, _, _ = _http_call(f"{base}/api/v1/status", headers={"Host": f"localhost:{ep_port}"})
+                assert c_lh == 200
+                # A local reverse proxy relays remote clients from 127.0.0.1: treated as remote, so it needs the
+                # agentRemoteToken the seeded secrets.json configures.
+                c_xff, b_xff, _ = _http_call(f"{base}/api/v1/status", headers={"X-Forwarded-For": "203.0.113.7"})
+                assert c_xff == 401 and json.loads(b_xff)["error"] == "unauthorized"
+                c_tsh, _, _ = _http_call(f"{base}/api/v1/status", headers={"Tailscale-User-Login": "someone"})
+                assert c_tsh == 401
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+            # 2a. No token configured: no unauthenticated non-loopback bind, proxied callers get loopback_only.
+            no_tok_dir = tmp_path / "no-token"
+            no_tok_dir.mkdir(exist_ok=True)
+            os.environ["MEDIAHUB_DATA_DIR"] = str(no_tok_dir)
+            try:
+                assert http_bind_error("0.0.0.0") and http_bind_error("192.168.1.20")
+                assert http_bind_error("127.0.0.1") is None and http_bind_error("localhost") is None
+                try:
+                    make_http_server("0.0.0.0", 0, proxy_enabled=False)
+                    raise AssertionError("non-loopback bind without a token must be refused")
+                except ValueError:
+                    pass
+                srv = make_http_server("127.0.0.1", 0, proxy_enabled=False)
+                nt_port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    c_xff, b_xff, _ = _http_call(f"http://127.0.0.1:{nt_port}/api/v1/status", headers={"X-Forwarded-For": "203.0.113.7"})
+                    assert c_xff == 403 and json.loads(b_xff)["error"] == "loopback_only"
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                os.environ["MEDIAHUB_DATA_DIR"] = str(tmp_path)
+            print(f"[PASS] Python --http mode on 127.0.0.1:{ep_port} (/mcp, /openapi.json, /.well-known/agent.json, Origin 403, Host 403, proxied caller 401/403, loopback-only bind)")
+
+            # 2b. Token-authenticated callers: any Host, forwarded headers allowed; wrong token refused.
+            os.environ["MEDIAHUB_MCP_TOKEN"] = "selftest_bridge_token_abcdef0123456789"
+            assert http_bind_error("0.0.0.0") is None
+            srv = make_http_server("127.0.0.1", 0, proxy_enabled=False)
+            tk_port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{tk_port}"
+                good = {"Authorization": "Bearer selftest_bridge_token_abcdef0123456789", "Host": "hub.example:8443", "X-Forwarded-For": "203.0.113.7"}
+                c_ok, _, _ = _http_call(f"{base}/api/v1/status", headers=good)
+                assert c_ok == 200
+                c_bad, _, _ = _http_call(f"{base}/api/v1/status", headers={"Authorization": "Bearer wrong", "Host": f"localhost:{tk_port}"})
+                assert c_bad == 401
+                c_none, _, _ = _http_call(f"{base}/api/v1/status", headers={"X-Forwarded-For": "203.0.113.7"})
+                assert c_none == 401
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 2c. The bridge lends its own token upstream only to callers that presented it.
+            seen_auth: List[str] = []
+
+            class _Upstream(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    seen_auth.append(self.headers.get("Authorization") or "")
+                    data = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+            threading.Thread(target=up.serve_forever, daemon=True).start()
+            old_url = os.environ.get("MEDIAHUB_URL")
+            os.environ["MEDIAHUB_URL"] = f"http://127.0.0.1:{up.server_address[1]}"
+            srv = make_http_server("127.0.0.1", 0, proxy_enabled=True)
+            px_port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                c_anon, _, _ = _http_call(f"http://127.0.0.1:{px_port}/mcp", method="POST", body=ping, headers={"Content-Type": "application/json"})
+                c_auth, _, _ = _http_call(
+                    f"http://127.0.0.1:{px_port}/mcp",
+                    method="POST",
+                    body=ping,
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer selftest_bridge_token_abcdef0123456789"},
+                )
+                assert c_anon == 200 and c_auth == 200
+                assert seen_auth == ["", "Bearer selftest_bridge_token_abcdef0123456789"], seen_auth
+                print(f"[PASS] Python --http bearer token on 127.0.0.1:{tk_port} (any Host with token, 401 without, upstream token only for token callers)")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                up.shutdown()
+                up.server_close()
+                if old_url is not None:
+                    os.environ["MEDIAHUB_URL"] = old_url
+                else:
+                    os.environ.pop("MEDIAHUB_URL", None)
+                os.environ.pop("MEDIAHUB_MCP_TOKEN", None)
 
             # 3. Embedded TypeScript MCP Server Live Proxy Smoke Test (Isolated Temp Dir)
             repo_root = Path(__file__).resolve().parent.parent
@@ -1342,6 +1533,8 @@ def run_self_test() -> int:
                 os.environ.pop("MEDIAHUB_DATA_DIR", None)
             if old_mcp_token is not None:
                 os.environ["MEDIAHUB_MCP_TOKEN"] = old_mcp_token
+            else:
+                os.environ.pop("MEDIAHUB_MCP_TOKEN", None)
             if old_mcp_enabled is not None:
                 os.environ["MEDIAHUB_MCP_ENABLED"] = old_mcp_enabled
 
@@ -1377,7 +1570,7 @@ def serve_stdio() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="MediaHub Universal Zero-Dependency MCP Server & Bridge")
     parser.add_argument("--http", action="store_true", help="Run loopback Streamable HTTP MCP server")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --http mode (default 127.0.0.1)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --http mode (default 127.0.0.1; any other address needs MEDIAHUB_MCP_TOKEN)")
     parser.add_argument("--port", type=int, default=3101, help="Bind port for --http mode (default 3101)")
     parser.add_argument("--print-config", choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"])
     parser.add_argument("--self-test", action="store_true", help="Run isolated zero-mutation self-test")
@@ -1389,7 +1582,11 @@ def main() -> None:
     if args.self_test:
         sys.exit(run_self_test())
     if args.http:
-        srv = make_http_server(args.host, args.port, proxy_enabled=True)
+        try:
+            srv = make_http_server(args.host, args.port, proxy_enabled=True)
+        except ValueError as exc:
+            print(f"[MediaHub Python MCP v{SERVER_VERSION}] {exc}", file=sys.stderr)
+            sys.exit(2)
         print(f"[MediaHub Python MCP v{SERVER_VERSION}] Listening on http://{args.host}:{args.port}/mcp", file=sys.stderr)
         try:
             srv.serve_forever()
