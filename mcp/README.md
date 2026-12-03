@@ -79,6 +79,8 @@ An SSH tunnel (`ssh -L 3100:127.0.0.1:3100 your-hub`) also works, but a tunnelle
 
 For the Python stdio bridge against a remote host, set `MEDIAHUB_URL=https://your-hub.example.ts.net:8443` and `MEDIAHUB_MCP_TOKEN=...`.
 
+The Python bridges (stdio and `--http`) answer from the read-only offline engine only when the server cannot be reached at all (connection refused, or no connection within 10 s). Once the server has the request they wait for its answer: up to 300 s for `tools/call` (AI dossiers, scans, organize runs and Prowlarr-backed downloads can take minutes; change it with `MEDIAHUB_MCP_PROXY_TIMEOUT`, in seconds) and 30 s for other methods. If that runs out, or the connection drops mid-call, the agent gets JSON-RPC error `-32001` with `data.mayStillBeRunning: true` rather than an "offline" answer: the call may still finish on the server, so check `mediahub_status` or the library before retrying it.
+
 The Python `--http` bridge applies the same rules as the daemon:
 - Without a bearer token it serves only genuinely local callers: a loopback socket, no reverse-proxy headers (`X-Forwarded-For`, `Forwarded`, `Via`, `Tailscale-User-*`, ...), and a `Host` of exactly `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` (`403 host_forbidden` otherwise, which stops DNS-rebinding pages). Browser `Origin` headers are still refused on `/mcp` and `/api/v1/status`.
 - `--host` other than loopback is refused unless `MEDIAHUB_MCP_TOKEN` (or `agentRemoteToken`) is configured; remote and proxied callers must then send `Authorization: Bearer <token>`.

@@ -22,11 +22,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import http.client
 import http.server
 import json
 import os
 import platform
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -656,28 +658,118 @@ PROMPTS_SPEC: List[Dict[str, Any]] = [
 # Live HTTP Proxy to Embedded MediaHub MCP Server
 # ---------------------------------------------------------------------------
 
-def proxy_to_live_mcp(raw_line: str, base_url: Optional[str] = None, token: Optional[str] = None) -> Optional[Tuple[int, str]]:
+PROXY_CONNECT_TIMEOUT_S = 10.0
+PROXY_DEFAULT_TIMEOUT_S = 30.0
+PROXY_TOOL_TIMEOUT_DEFAULT_S = 300.0
+UPSTREAM_TIMEOUT_CODE = -32001
+
+
+def _proxy_tool_timeout() -> float:
+    """MEDIAHUB_MCP_PROXY_TIMEOUT: seconds to wait for a proxied tools/call (default 300; AI and search tools are slow)."""
+    raw = os.environ.get("MEDIAHUB_MCP_PROXY_TIMEOUT", "").strip()
+    try:
+        val = float(raw) if raw else PROXY_TOOL_TIMEOUT_DEFAULT_S
+    except ValueError:
+        val = PROXY_TOOL_TIMEOUT_DEFAULT_S
+    return val if val > 0 else PROXY_TOOL_TIMEOUT_DEFAULT_S
+
+
+def _rpc_messages(raw_line: str) -> List[Dict[str, Any]]:
+    try:
+        parsed = json.loads(raw_line)
+    except Exception:
+        return []
+    items = parsed if isinstance(parsed, list) else [parsed]
+    return [m for m in items if isinstance(m, dict)]
+
+
+def _proxy_read_timeout(raw_line: str) -> float:
+    """Per-method upstream timeout: tools/call may run for minutes, protocol and list calls should not."""
+    if any(m.get("method") == "tools/call" for m in _rpc_messages(raw_line)):
+        return _proxy_tool_timeout()
+    return PROXY_DEFAULT_TIMEOUT_S
+
+
+def _upstream_timeout_reply(raw_line: str, waited_s: float, detail: str) -> Tuple[int, str]:
+    """JSON-RPC errors for a call the live server accepted but did not finish answering (COR-25).
+
+    The call may still be running server-side, so this must not fall back to the offline engine, and the
+    message tells the agent to check before retrying (a retried download or organize run would run twice).
+    """
+    errors = []
+    for m in _rpc_messages(raw_line):
+        if "id" not in m:
+            continue
+        errors.append({
+            "jsonrpc": "2.0",
+            "id": m.get("id"),
+            "error": {
+                "code": UPSTREAM_TIMEOUT_CODE,
+                "message": (
+                    f"The MediaHub server accepted this call but did not answer within {waited_s:g} s ({detail}). "
+                    "It may still be running on the server: check mediahub_status or the library before retrying. "
+                    "Raise MEDIAHUB_MCP_PROXY_TIMEOUT to wait longer."
+                ),
+                "data": {"mayStillBeRunning": True, "timeoutSeconds": waited_s},
+            },
+        })
+    if not errors:
+        return 202, ""
+    return 200, json.dumps(errors if raw_line.lstrip().startswith("[") else errors[0])
+
+
+def proxy_to_live_mcp(
+    raw_line: str,
+    base_url: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> Optional[Tuple[int, str]]:
+    """Forward one JSON-RPC message to the live server's /mcp.
+
+    Returns None only when the server cannot be reached (connection refused or not answering the connect),
+    which is when the caller may answer from the offline engine. Once connected, a slow or dropped answer
+    becomes a JSON-RPC error instead, because the server may still be executing the call (COR-25).
+    """
     target = (base_url or os.environ.get("MEDIAHUB_URL") or "http://127.0.0.1:3100").rstrip("/")
     tok = (token if token is not None else os.environ.get("MEDIAHUB_MCP_TOKEN", "")).strip()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
-    req = urllib.request.Request(
-        f"{target}/mcp",
-        data=raw_line.encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+    read_timeout = timeout if timeout is not None else _proxy_read_timeout(raw_line)
     try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        if exc.code in (400, 401, 403, 503):
-            return exc.code, body
-        return None
+        parts = urllib.parse.urlsplit(target)
+        if parts.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                parts.hostname or "127.0.0.1", parts.port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                parts.hostname or "127.0.0.1", parts.port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
+            )
+        path = (parts.path or "").rstrip("/") + "/mcp"
     except Exception:
         return None
+    try:
+        try:
+            conn.connect()
+        except Exception:
+            return None  # nothing listening (or unreachable): offline fallback is safe, nothing was sent
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        try:
+            conn.request("POST", path, body=raw_line.encode("utf-8"), headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            body = resp.read().decode("utf-8", errors="replace")
+        except (TimeoutError, socket.timeout):
+            return _upstream_timeout_reply(raw_line, read_timeout, "timed out")
+        except (OSError, http.client.HTTPException) as exc:
+            return _upstream_timeout_reply(raw_line, read_timeout, f"connection lost: {type(exc).__name__}")
+        if 200 <= status < 300 or status in (400, 401, 403, 503):
+            return status, body
+        return None
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1500,6 +1592,42 @@ def run_self_test() -> int:
             assert _call("mediahub_remove_files", {"item_id": "mov_selftest"})["error"] == "server_offline"
             assert _call("mediahub_library_search", {"query": None})["count"] == 1
             print("[PASS] Python offline stdio MCP (13 tools, 5 resources, 4 prompts, SFW-only guardrail, secret redaction, schema validation)")
+
+            # 1b. Proxy timeouts (COR-25): refused connection -> offline fallback; slow upstream -> "may still be running".
+            assert _proxy_read_timeout(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})) == PROXY_TOOL_TIMEOUT_DEFAULT_S
+            assert _proxy_read_timeout(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})) == PROXY_DEFAULT_TIMEOUT_S
+            free_sock = socket.socket()
+            free_sock.bind(("127.0.0.1", 0))
+            free_port = free_sock.getsockname()[1]
+            free_sock.close()
+            slow_call = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "mediahub_status", "arguments": {}}})
+            assert proxy_to_live_mcp(slow_call, base_url=f"http://127.0.0.1:{free_port}", timeout=2.0) is None
+
+            release_slow = threading.Event()
+
+            class _SlowHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    release_slow.wait(5.0)
+
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    pass
+
+            slow_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+            slow_srv.daemon_threads = True
+            threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+            try:
+                slow_url = f"http://127.0.0.1:{slow_srv.server_address[1]}"
+                to_code, to_body = proxy_to_live_mcp(slow_call, base_url=slow_url, timeout=0.5)
+                to_obj = json.loads(to_body)
+                assert to_code == 200 and to_obj["id"] == 77
+                assert to_obj["error"]["code"] == UPSTREAM_TIMEOUT_CODE and to_obj["error"]["data"]["mayStillBeRunning"] is True
+                assert proxy_to_live_mcp(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), base_url=slow_url, timeout=0.5) == (202, "")
+            finally:
+                release_slow.set()
+                slow_srv.shutdown()
+                slow_srv.server_close()
+            print("[PASS] Python bridge proxy timeouts (refused -> offline fallback, slow upstream -> JSON-RPC 'may still be running')")
 
             # 2. Python --http Mode Smoke Test (Ephemeral Loopback Port)
             srv = make_http_server("127.0.0.1", 0, proxy_enabled=False)
