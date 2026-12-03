@@ -22,6 +22,7 @@ import {
   resolveFfmpeg,
   resolveFfprobe,
 } from './platform.js';
+import { parseEpisodeName, type EpisodeKind } from './episodeName.js';
 import { isAdultReleaseTitle } from './torrentIndex.js';
 import { fetchJson, hasTmdbCredentials, THUMBS_DIR } from './vault.js';
 import { readZipEntryBuffer, readZipEntryText } from './zip.js';
@@ -145,45 +146,33 @@ function walkFiles(dir: string, out: string[] = [], rootDir = dir, unreadable?: 
   return out;
 }
 
-function parseVideoFilename(filePath: string): {
+function parseVideoFilename(
+  filePath: string,
+  inTvFolder = false
+): {
   cleanTitle: string;
   year: string;
   season: number | null;
   episode: number | null;
   isTv: boolean;
+  /** How the episode number was found (COR-5); only set for TV. */
+  episodeKind?: EpisodeKind;
+  airDate?: string;
 } {
   const base = path.basename(filePath, path.extname(filePath));
   const parentName = path.basename(path.dirname(filePath));
-  const grandParent = path.basename(path.dirname(path.dirname(filePath)));
 
-  // Detect S01E02 or 1x02 pattern
-  const epMatch = base.match(/^(.*?)[.\s_-]+[Ss](\d{1,2})[Ee](\d{1,3})/);
-  if (epMatch) {
-    const maxYr = new Date().getFullYear() + 2;
-    let rawShow = epMatch[1].replace(/[._]+/g, ' ').replace(/\s+-\s*$/, '').trim();
-    const yrMatch = rawShow.match(/\((\d{4})\)/) ?? rawShow.match(/\b((?:19|20)\d{2})\b/);
-    const candYr = yrMatch ? parseInt(yrMatch[1], 10) : 0;
-    const year = candYr >= 1920 && candYr <= maxYr ? String(candYr) : '';
-    if (year) {
-      rawShow = rawShow.replace(new RegExp(`\\(?${year}\\)?`), '').replace(/\s+/g, ' ').trim();
-    }
-    if (/^season\s*\d+$/i.test(parentName) && grandParent && !['TV', 'tor', 'Media'].includes(grandParent)) {
-      const gpYr = grandParent.match(/\((\d{4})\)/);
-      const gpTitle = grandParent.replace(/\(\d{4}\)/, '').trim();
-      return {
-        cleanTitle: gpTitle || rawShow || base,
-        year: gpYr ? gpYr[1] : year,
-        season: parseInt(epMatch[2], 10),
-        episode: parseInt(epMatch[3], 10),
-        isTv: true,
-      };
-    }
+  // S01E02, 1x02, a bare S01E02, and inside TV also Season NN/02, absolute numbers and air dates.
+  const ep = parseEpisodeName(filePath, { inTvFolder });
+  if (ep) {
     return {
-      cleanTitle: rawShow || base,
-      year,
-      season: parseInt(epMatch[2], 10),
-      episode: parseInt(epMatch[3], 10),
+      cleanTitle: ep.show || base,
+      year: ep.year,
+      season: ep.season,
+      episode: ep.episode,
       isTv: true,
+      episodeKind: ep.kind,
+      ...(ep.airDate ? { airDate: ep.airDate } : {}),
     };
   }
 
@@ -646,7 +635,7 @@ async function runScan(): Promise<ScanResult> {
         const st = safeStat(filePath);
         if (!st || st.size < 25 * 1024 * 1024) continue;
         if (seedCopies.has(seedKey(filePath))) continue;
-        const parsed = parseVideoFilename(filePath);
+        const parsed = parseVideoFilename(filePath, src.hint === 'tv');
         // Strictly SFW-only: never index adult/NSFW release filenames into Movies/TV
         if (isAdultReleaseTitle(filePath) || isAdultReleaseTitle(parsed.cleanTitle)) continue;
         seenPaths.add(filePath);
@@ -711,7 +700,9 @@ async function runScan(): Promise<ScanResult> {
           // Re-process only a new or changed file, or an unmatched episode whose TMDB retry is due. An
           // unchanged file keeps its stored ffprobe data, so a retry costs TMDB requests only.
           const epShowTmdbId = showEntry.tmdbId;
-          const epCanLookup = !!epShowTmdbId && parsed.season != null && parsed.episode != null;
+          // Absolute numbers and air dates do not name a TMDB season, so they are not looked up as SxxEyy.
+          const epCanLookup =
+            !!epShowTmdbId && parsed.season != null && parsed.episode != null && parsed.episodeKind !== 'absolute' && parsed.episodeKind !== 'date';
           const epUnchanged = isUnchanged(existing, st);
           const epLookupDue = !existing || existing.enriched ? epCanLookup : epCanLookup && tmdbRetryDue(existing.enrich_attempted_at);
           if (!epUnchanged || (!existing.enriched && epLookupDue)) {
@@ -722,7 +713,7 @@ async function runScan(): Promise<ScanResult> {
               ? await askTmdb(() => fetchTmdbEpisodeInfo(epShowTmdbId!, parsed.season!, parsed.episode!))
               : TMDB_NO_KEY;
             const epMeta = epAnswer.meta;
-            const epTitle = epMeta?.title || `Episode ${parsed.episode ?? 1}`;
+            const epTitle = epMeta?.title || parsed.airDate || `Episode ${parsed.episode ?? 1}`;
             upsertItem(
               epId,
               'tv_episode',

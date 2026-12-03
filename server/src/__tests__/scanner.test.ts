@@ -171,4 +171,35 @@ describe('library scanner (PERF-1 / COR-30)', () => {
     assert.equal(scannerMod.mayCreateLibraryFolders(custom, true), true, 'custom root with content');
     assert.equal(scannerMod.mayCreateLibraryFolders(path.join(TEST_ROOT, 'nope'), false), true, 'default layout is created as before');
   });
+
+  it('reads 1x02, season-folder, absolute and dated episode names instead of collapsing them to S01E01 (COR-5)', async () => {
+    const tv = path.join(MEDIA_DIR, 'TV');
+    const files: Array<[string, number, number]> = [
+      [path.join(tv, 'Cross Show', 'Cross.Show.2x05.mkv'), 2, 5],
+      [path.join(tv, 'Cross Show', 'Season 03', 'E07.mkv'), 3, 7],
+      [path.join(tv, 'Cross Show', 'Season 03', 'S03E08.mkv'), 3, 8],
+      [path.join(tv, 'Anime Show', '[Group] Anime Show - 12 [1080p].mkv'), 1, 12],
+      [path.join(tv, 'Daily Show', 'Daily.Show.2024.03.09.mkv'), 2024, 309],
+    ];
+    for (const [p] of files) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, '');
+      fs.truncateSync(p, 26 * 1024 * 1024);
+    }
+    await scannerMod.scanAllLibraries();
+    const db = dbMod.getDb();
+    for (const [p, season, episode] of files) {
+      const row = db.prepare(`SELECT season_num, episode_num FROM media_items WHERE file_path = ?`).get(p) as
+        | { season_num: number; episode_num: number }
+        | undefined;
+      assert.deepEqual(row && [row.season_num, row.episode_num], [season, episode], path.basename(p));
+    }
+    const shows = db
+      .prepare(`SELECT title FROM media_items WHERE category = 'tv_show' ORDER BY title`)
+      .all()
+      .map((r: any) => r.title);
+    assert.deepEqual(shows, ['Anime Show', 'Cross Show', 'Daily Show']);
+    const daily = db.prepare(`SELECT title FROM media_items WHERE file_path = ?`).get(files[4][0]) as { title: string };
+    assert.equal(daily.title, '2024-03-09');
+  });
 });

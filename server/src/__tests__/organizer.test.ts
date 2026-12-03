@@ -127,6 +127,15 @@ describe('Media organizer', () => {
         [path.join(TOR_DIR, 'Some.Film.1999.1080p.mkv'), { title: 'Some Film', year: '1999', isTv: false }],
         [path.join(TOR_DIR, 'www.site.net - Other Film (2010) [1080p]', 'other.mkv'), { title: 'Other Film', year: '2010', isTv: false }],
         [path.join(MOVIES_DIR, 'Untitled Home Video.mkv'), { title: 'Untitled Home Video', year: '', isTv: false }],
+        // COR-5: other episode names
+        [path.join(TOR_DIR, 'Show Name 1x05 HDTV.mkv'), { title: 'Show Name', season: 1, episode: 5, isTv: true, episodeKind: 'x' }],
+        [path.join(TV_DIR, 'Bare Show (2020)', 'Season 02', 'S02E07.mkv'), { title: 'Bare Show', year: '2020', season: 2, episode: 7, episodeKind: 'sxe' }],
+        [path.join(TV_DIR, 'Folder Show', 'Season 03', '04 - The Title.mkv'), { title: 'Folder Show', season: 3, episode: 4, episodeKind: 'season-folder' }],
+        [path.join(TV_DIR, 'Anime Show', '[Group] Anime Show - 105 [1080p].mkv'), { title: 'Anime Show', season: 1, episode: 105, episodeKind: 'absolute' }],
+        [path.join(TV_DIR, 'Daily Show', 'Daily.Show.2024.01.05.720p.mkv'), { title: 'Daily Show', season: 2024, episode: 105, episodeKind: 'date' }],
+        // A resolution is not an episode, and loose patterns are not used outside TV.
+        [path.join(MOVIES_DIR, 'Wide.Film.2015.1920x1080.mkv'), { title: 'Wide Film', year: '2015', isTv: false }],
+        [path.join(MOVIES_DIR, 'Film Part - 2.mkv'), { isTv: false }],
       ];
       for (const [input, expected] of cases) {
         const got = organizer.parseMediaHint(input);
@@ -347,6 +356,23 @@ describe('Media organizer', () => {
       assert.equal(summary.duplicatesTrashed, 0);
       assert.equal(fs.existsSync(dst), true);
       assert.equal(fs.existsSync(other), true);
+    });
+
+    it('renames 1x02 and season-folder episodes inside TV and never moves an episode into Movies (COR-5)', async () => {
+      const nx = writeFile(path.join(TV_DIR, 'Cross Show', 'Cross.Show.1x05.720p.mkv'), BIG);
+      const bare = writeFile(path.join(TV_DIR, 'Bare Show (2020)', 'Season 02', 'S02E07.mkv'), BIG);
+      const anime = writeFile(path.join(TV_DIR, 'Anime Show', '[Group] Anime Show - 105 [1080p].mkv'), BIG);
+      const daily = writeFile(path.join(TV_DIR, 'Daily Show', 'Daily.Show.2024.01.05.mkv'), BIG);
+      const odd = writeFile(path.join(TV_DIR, 'Odd Show', 'Odd Show - Pilot.mkv'), BIG);
+
+      await organizer.runMediaOrganizer();
+
+      assert.equal(fs.existsSync(nx), false);
+      assert.equal(fs.existsSync(path.join(TV_DIR, 'Cross Show', 'Season 01', 'Cross Show - S01E05 [720p].mkv')), true);
+      assert.equal(fs.existsSync(path.join(TV_DIR, 'Bare Show (2020)', 'Season 02', 'Bare Show - S02E07.mkv')), true);
+      assert.equal(fs.existsSync(bare), false);
+      for (const p of [anime, daily, odd]) assert.equal(fs.existsSync(p), true, `${path.basename(p)} stays in place`);
+      assert.deepEqual(fs.readdirSync(MOVIES_DIR), [], 'nothing from TV lands in Movies');
     });
 
     it('leaves Downloads/tor alone (no import, no cleanup) while import_downloads_videos is off', async () => {

@@ -19,6 +19,7 @@ import {
   moveToTrash,
 } from './platform.js';
 import { scanAllLibraries } from './scanner.js';
+import { parseEpisodeName, type EpisodeKind } from './episodeName.js';
 import { getActiveTorrentFiles, type ActiveTorrentFiles } from './torrentClient.js';
 import { isAdultReleaseTitle } from './torrentIndex.js';
 import { fetchJson, hasTmdbCredentials } from './vault.js';
@@ -87,36 +88,26 @@ export function parseMediaHint(filePath: string): {
   season: number | null;
   episode: number | null;
   isTv: boolean;
+  /** How the episode number was found (see parseEpisodeName); only set for TV. */
+  episodeKind?: EpisodeKind;
 } {
   const base = path.basename(filePath, path.extname(filePath));
   const parentName = path.basename(path.dirname(filePath));
-  const grandParent = path.basename(path.dirname(path.dirname(filePath)));
 
   // Strip release website prefixes like "www.Example.org - "
   const cleanBase = base.replace(/^www\.[a-z0-9.-]+\s*-\s*/i, '').trim();
   const cleanParent = parentName.replace(/^www\.[a-z0-9.-]+\s*-\s*/i, '').trim();
 
-  const epMatch = cleanBase.match(/^(.*?)[.\s_-]+[Ss](\d{1,2})[Ee](\d{1,3})/);
-  if (epMatch) {
-    const maxYr = new Date().getFullYear() + 2;
-    let rawShow = epMatch[1].replace(/[._]+/g, ' ').replace(/\s+-\s*$/, '').trim();
-    const yrMatch = rawShow.match(/\((\d{4})\)/) ?? rawShow.match(/\b((?:19|20)\d{2})\b/);
-    const candYr = yrMatch ? parseInt(yrMatch[1], 10) : 0;
-    let year = candYr >= 1920 && candYr <= maxYr ? String(candYr) : '';
-    if (year) {
-      rawShow = rawShow.replace(new RegExp(`\\(?${year}\\)?`), '').replace(/\s+/g, ' ').trim();
-    }
-    if (/^season\s*\d+$/i.test(cleanParent) && grandParent && !['TV', 'tor', 'Media'].includes(grandParent)) {
-      const gpYr = grandParent.match(/\((\d{4})\)/);
-      rawShow = grandParent.replace(/\(\d{4}\)/, '').trim();
-      if (gpYr) year = gpYr[1];
-    }
+  const inTvFolder = path.resolve(filePath).startsWith(TV_DIR + path.sep);
+  const ep = parseEpisodeName(filePath, { inTvFolder });
+  if (ep) {
     return {
-      title: rawShow || cleanBase,
-      year,
-      season: parseInt(epMatch[2], 10),
-      episode: parseInt(epMatch[3], 10),
+      title: ep.show || cleanBase,
+      year: ep.year,
+      season: ep.season,
+      episode: ep.episode,
       isTv: true,
+      episodeKind: ep.kind,
     };
   }
 
@@ -386,6 +377,8 @@ async function cleanupEmptyAndJunkFolders(roots: string[], torrents: ActiveTorre
 }
 
 let organizing = false;
+/** TV files the organizer could not rename (logged once per daemon run, not every pass). */
+const unparsedTvLogged = new Set<string>();
 
 export interface OrganizeSummary {
   moved: number;
@@ -500,7 +493,21 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
       const keepSeeding = seeding.has(srcPath);
       const dbRow = dbByPath.get(srcPath);
       const hint = parseMediaHint(srcPath);
-      const isTv = srcPath.startsWith(TV_DIR + path.sep) || hint.isTv;
+      const inTvFolder = srcPath.startsWith(TV_DIR + path.sep);
+      const isTv = inTvFolder || hint.isTv;
+      // Only a name that says which season the episode is in can be renamed into a Season NN folder.
+      const hasSeasonEpisode =
+        hint.season != null && hint.episode != null && (hint.episodeKind === 'sxe' || hint.episodeKind === 'x' || hint.episodeKind === 'season-folder');
+
+      if (isTv && !hasSeasonEpisode) {
+        // Never move a file out of TV into Movies because its episode name is unusual (COR-5): an absolute
+        // number, an air date or no number at all stays where it is.
+        if (!unparsedTvLogged.has(srcPath)) {
+          unparsedTvLogged.add(srcPath);
+          console.log(`[MediaHub] Organizer left ${path.basename(srcPath)} in place: no season/episode number in its name.`);
+        }
+        continue;
+      }
 
       let dstPath = srcPath;
       const qualTag = extractQualityTag(path.basename(srcPath), dbRow?.video_res, dbRow?.video_codec);
