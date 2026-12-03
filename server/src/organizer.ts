@@ -1,6 +1,14 @@
 import fs from 'fs';
 import path from 'path';
-import { getDb, getSetting, migrateMediaFilePath, recordOrganizerAction } from './db.js';
+import {
+  forgetSeedClone,
+  getDb,
+  getSetting,
+  listSeedClones,
+  migrateMediaFilePath,
+  recordOrganizerAction,
+  recordSeedClone,
+} from './db.js';
 import {
   cloneOrMoveFile,
   DOWNLOADS_TOR,
@@ -209,8 +217,8 @@ function listEveryFile(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-async function safeTrash(targetPath: string) {
-  await moveToTrash(targetPath);
+async function safeTrash(targetPath: string): Promise<boolean> {
+  return moveToTrash(targetPath);
 }
 
 function moveOrCloneFile(src: string, dst: string, keepSeeding: boolean): 'cloned' | 'moved' {
@@ -297,6 +305,25 @@ function isPartialFile(file: string): boolean {
 function pathKey(p: string): string {
   const resolved = path.resolve(p);
   return IS_WINDOWS ? resolved.toLowerCase() : resolved;
+}
+
+/** True when both paths are the same file on disk (one inode: the same path or an NTFS/APFS hardlink). */
+function isSameInode(a: string, b: string): boolean {
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    return sa.ino !== 0 && sa.ino === sb.ino && sa.dev === sb.dev;
+  } catch {
+    return false;
+  }
+}
+
+function fileSize(p: string): number {
+  try {
+    return fs.statSync(p).size;
+  } catch {
+    return -1;
+  }
 }
 
 /**
@@ -414,6 +441,20 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
       ...walkAllFiles(TV_DIR),
     ];
 
+    // Seed copies the organizer hardlinked/cloned earlier (COR-4), keyed by source path. Records whose source is
+    // gone are dropped here, so the table only lists release copies that still exist.
+    const seedClones = new Map<string, string>();
+    for (const c of listSeedClones()) {
+      if (fs.existsSync(c.srcPath)) seedClones.set(pathKey(c.srcPath), c.dstPath);
+      else forgetSeedClone(c.srcPath);
+    }
+    /** The release copy at src is a seed hardlink/clone of the organized file at dst (same file, or recorded with equal size). */
+    const isSeedCopyOf = (src: string, dst: string): boolean => {
+      if (isSameInode(src, dst)) return true;
+      const recorded = seedClones.get(pathKey(src));
+      return !!recorded && pathKey(recorded) === pathKey(dst) && fileSize(src) === fileSize(dst) && fileSize(src) > 0;
+    };
+
     // Cache TMDB show/movie lookups during this run
     const tmdbMemo = new Map<string, any>();
 
@@ -518,27 +559,48 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
 
       // Check for duplicate file already organized in destination folder (e.g. duplicate S01E03 in Downloads/tor)
       const dstDir = path.dirname(dstPath);
-      let isDuplicate = false;
+      let existingPath: string | null = null;
       if (fs.existsSync(dstPath)) {
-        isDuplicate = true;
+        existingPath = dstPath;
       } else if (isTv && hint.season != null && hint.episode != null && fs.existsSync(dstDir)) {
         const code = `S${String(hint.season).padStart(2, '0')}E${String(hint.episode).padStart(2, '0')}`;
         const existingSameEp = fs.readdirSync(dstDir).find((f) => VIDEO_EXTS.has(path.extname(f).toLowerCase()) && f.includes(code));
-        if (existingSameEp) isDuplicate = true;
+        if (existingSameEp) existingPath = path.join(dstDir, existingSameEp);
       }
 
-      if (isDuplicate) {
-        if (!keepSeeding && srcPath.startsWith(DOWNLOADS_TOR + path.sep)) {
-          await safeTrash(srcPath);
-          recordOrganizerAction('dedup_trash', srcPath, dstPath, `Duplicate episode/movie moved to ${TRASH_NAME}`);
-          summary.duplicatesTrashed++;
-          summary.actions.push({ action: 'dedup_trash', from: srcPath, to: dstPath });
+      if (existingPath) {
+        if (keepSeeding) {
+          // Seed copy whose organized hardlink/clone already exists (e.g. made before clones were recorded):
+          // remember the pair so the scanner lists this download once (COR-4).
+          if (isSeedCopyOf(srcPath, existingPath) || fileSize(srcPath) === fileSize(existingPath)) {
+            recordSeedClone(srcPath, existingPath);
+            seedClones.set(pathKey(srcPath), existingPath);
+          }
+        } else if (srcPath.startsWith(DOWNLOADS_TOR + path.sep) || isSeedCopyOf(srcPath, existingPath)) {
+          // A duplicate in Downloads/tor, or the release copy of a download that has stopped seeding and is
+          // only a hardlink/clone of the organized file: it frees the release folder, the library keeps the file.
+          const seedCopy = !srcPath.startsWith(DOWNLOADS_TOR + path.sep);
+          if (await safeTrash(srcPath)) {
+            forgetSeedClone(srcPath);
+            recordOrganizerAction(
+              'dedup_trash',
+              srcPath,
+              existingPath,
+              seedCopy ? `Finished seed copy of an organized file moved to ${TRASH_NAME}` : `Duplicate episode/movie moved to ${TRASH_NAME}`
+            );
+            summary.duplicatesTrashed++;
+            summary.actions.push({ action: 'dedup_trash', from: srcPath, to: existingPath });
+          }
         }
         continue;
       }
 
       const mode = moveOrCloneFile(srcPath, dstPath, keepSeeding);
       migrateSidecarSubtitles(srcPath, dstPath, keepSeeding);
+      if (mode === 'cloned') {
+        recordSeedClone(srcPath, dstPath);
+        seedClones.set(pathKey(srcPath), dstPath);
+      }
       if (mode === 'moved') {
         migrateMediaFilePath(srcPath, dstPath);
         if (srcPath.startsWith(DOWNLOADS_TOR + path.sep)) summary.moved++;

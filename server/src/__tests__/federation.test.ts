@@ -500,6 +500,54 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(rehydrated.completed, true);
   });
 
+  it('also trashes the seed copy inside Media/Movies/<Release> when files are removed (COR-4)', async () => {
+    const db = dbMod.getDb();
+    const movDir = path.join(MEDIA_DIR, 'Movies', 'Linked Film (2026)');
+    const releaseDir = path.join(MEDIA_DIR, 'Movies', 'Linked.Film.2026.1080p');
+    fs.mkdirSync(movDir, { recursive: true });
+    fs.mkdirSync(releaseDir, { recursive: true });
+    const movPath = path.join(movDir, 'Linked Film (2026) [1080p].mkv');
+    const seedPath = path.join(releaseDir, 'Linked.Film.2026.1080p.mkv');
+    const seedNfo = path.join(releaseDir, 'Linked.Film.2026.1080p.nfo');
+    fs.writeFileSync(movPath, 'LINKED-VIDEO-BYTES-0987654321');
+    fs.linkSync(movPath, seedPath);
+    fs.writeFileSync(seedNfo, 'release info');
+    mockTorrents.push({
+      id: 44,
+      name: 'Linked.Film.2026.1080p',
+      status: 6,
+      percentDone: 1,
+      downloadDir: path.join(MEDIA_DIR, 'Movies'),
+      files: [
+        { name: 'Linked.Film.2026.1080p/Linked.Film.2026.1080p.mkv', length: 29 },
+        { name: 'Linked.Film.2026.1080p/Linked.Film.2026.1080p.nfo', length: 12 },
+      ],
+    });
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, enriched)
+       VALUES ('mov_linked_1', 'movie', 'Linked Film', 'linked film', '2026', 445566, ?, 29, 5400, 1000, 1)`
+    ).run(movPath);
+    transActions = [];
+    try {
+      const remRes = await rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: '/api/hub/library/remove-files',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId: 'mov_linked_1', keepWatched: false, scope: 'local' }),
+      });
+      const body = JSON.parse(remRes.body);
+      assert.equal(body.ok, true, remRes.body);
+      assert.ok(transActions.some((a) => a.startsWith('torrent-remove:[44]')));
+      assert.equal(fs.existsSync(movPath), false);
+      assert.equal(fs.existsSync(seedPath), false, 'seed copy in Media/Movies is trashed too');
+      assert.equal(fs.existsSync(releaseDir), false, 'release folder is cleaned up');
+      assert.equal(fs.existsSync(movDir), false);
+    } finally {
+      mockTorrents = mockTorrents.filter((t) => t.id !== 44);
+    }
+  });
+
   it('keeps the seeding torrent attached when the file cannot be moved to the trash (COR-33)', async () => {
     const db = dbMod.getDb();
     const movDir = path.join(MEDIA_DIR, 'Movies', 'Locked Film (2026)');

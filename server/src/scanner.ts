@@ -4,7 +4,14 @@ import fs from 'fs';
 import path from 'path';
 import type { SQLInputValue } from 'node:sqlite';
 import { promisify } from 'util';
-import { buildCanonicalKey, getDb, getSetting, rehydrateArchivedItemIfPresent, retireMissingMediaItem } from './db.js';
+import {
+  buildCanonicalKey,
+  getDb,
+  getSetting,
+  listSeedClones,
+  rehydrateArchivedItemIfPresent,
+  retireMissingMediaItem,
+} from './db.js';
 import {
   DOWNLOADS_TOR,
   GAME_DOWNLOADS_ROOT,
@@ -622,6 +629,15 @@ async function runScan(): Promise<ScanResult> {
 
     const tvShowsMap = new Map<string, { id: string; title: string; year: string; folderPath: string; tmdbId: number | null }>();
 
+    // Release copies of seeding downloads that the organizer hardlinked/cloned into place (COR-4). While the
+    // organized copy exists the seed copy is not indexed, so one download is one library item; if the
+    // organized copy is gone the seed copy is the only one and is indexed as usual.
+    const seedKey = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const seedCopies = new Set<string>();
+    for (const c of listSeedClones()) {
+      if (fs.existsSync(c.dstPath)) seedCopies.add(seedKey(c.srcPath));
+    }
+
     for (const src of videoSources) {
       for (const filePath of walkRoot(src.dir)) {
         const ext = path.extname(filePath).toLowerCase();
@@ -629,6 +645,7 @@ async function runScan(): Promise<ScanResult> {
         // Skip tiny sample clips (< 25 MB)
         const st = safeStat(filePath);
         if (!st || st.size < 25 * 1024 * 1024) continue;
+        if (seedCopies.has(seedKey(filePath))) continue;
         const parsed = parseVideoFilename(filePath);
         // Strictly SFW-only: never index adult/NSFW release filenames into Movies/TV
         if (isAdultReleaseTitle(filePath) || isAdultReleaseTitle(parsed.cleanTitle)) continue;

@@ -374,7 +374,7 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
   const failedPrimary = new Set<string>();
   const normKey = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
 
-  const trashOne = async (rawTarget: string) => {
+  const trashOne = async (rawTarget: string, countBytes = true) => {
     const resolved = path.resolve(rawTarget);
     const nk = normKey(resolved);
     if (seenTrash.has(nk)) return;
@@ -389,7 +389,7 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
     let targetBytes = 0;
     try {
       const st = fs.statSync(resolved);
-      targetBytes = st.isDirectory() ? await getDirSizeBytes(resolved) : st.size;
+      if (countBytes) targetBytes = st.isDirectory() ? await getDirSizeBytes(resolved) : st.size;
     } catch {
       targetBytes = 0;
     }
@@ -426,6 +426,18 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
       result.trashedTorrents.push(t.name);
       if (t.seedPath && isPathInside(t.seedPath, DOWNLOADS_ROOT) && !isProtectedDir(t.seedPath, protectedDirs)) {
         await trashOne(t.seedPath);
+      }
+      // Release copies inside Media (e.g. Media/Movies/<Release>/) that the organizer hardlinked/cloned into
+      // place while seeding (COR-4). They share their data with the file just trashed, so they add no bytes
+      // to the freed total, and their folder is cleaned up below like the organized one.
+      for (const copy of t.seedFiles ?? []) {
+        const resolved = path.resolve(copy);
+        if (!isPathInside(resolved, MEDIA_ROOT) || isProtectedDir(resolved, protectedDirs)) continue;
+        await trashOne(resolved, false);
+        for (const sp of collectMatchingSidecarSubtitles(resolved)) {
+          if (isPathInside(path.resolve(sp), MEDIA_ROOT)) await trashOne(sp, false);
+        }
+        candidateParentDirs.add(path.dirname(resolved));
       }
     }
   }

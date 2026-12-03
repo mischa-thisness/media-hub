@@ -307,6 +307,48 @@ describe('Media organizer', () => {
       assert.equal(fs.existsSync(release), false);
     });
 
+    it('lists a seeding download once and trashes its release copy after seeding stops (COR-4)', async () => {
+      const releaseDir = path.join(MOVIES_DIR, 'Seed.Film.2022.1080p.WEB-DL');
+      const release = writeFile(path.join(releaseDir, 'Seed.Film.2022.1080p.WEB-DL.mkv'), BIG);
+      mockTorrents = [
+        { status: 6, percentDone: 1, downloadDir: MOVIES_DIR, files: [{ name: 'Seed.Film.2022.1080p.WEB-DL/Seed.Film.2022.1080p.WEB-DL.mkv' }] },
+      ];
+      const dst = path.join(MOVIES_DIR, 'Seed Film (2022)', 'Seed Film (2022) [1080p WEB-DL].mkv');
+      const activeSeedFilmRows = () =>
+        (dbMod
+          .getDb()
+          .prepare(`SELECT file_path FROM media_items WHERE category = 'movie' AND COALESCE(archived_at, 0) = 0`)
+          .all() as Array<{ file_path: string }>)
+          .map((r) => r.file_path)
+          .filter((p) => p.includes('Seed'));
+
+      const first = await organizer.runMediaOrganizer();
+      assert.equal(first.cloned, 1);
+      assert.equal(fs.existsSync(release), true, 'seed copy stays while seeding');
+      assert.equal(fs.existsSync(dst), true);
+      assert.deepEqual(activeSeedFilmRows(), [dst], 'only the organized copy is a library item');
+
+      const again = await organizer.runMediaOrganizer();
+      assert.equal(again.cloned + again.duplicatesTrashed, 0);
+      assert.equal(fs.existsSync(release), true);
+
+      mockTorrents = [];
+      const done = await organizer.runMediaOrganizer();
+      assert.equal(done.duplicatesTrashed, 1);
+      assert.equal(fs.existsSync(release), false, 'finished seed copy goes to the trash');
+      assert.equal(fs.existsSync(releaseDir), false, 'empty release folder is cleaned up');
+      assert.equal(fs.existsSync(dst), true, 'organized copy is kept');
+    });
+
+    it('does not trash an unrelated file that merely has the same target name (COR-4)', async () => {
+      const dst = writeFile(path.join(MOVIES_DIR, 'Other Film (2019)', 'Other Film (2019) [720p].mkv'), BIG);
+      const other = writeFile(path.join(MOVIES_DIR, 'Other.Film.2019.720p', 'Other.Film.2019.720p.mkv'), BIG + 1024);
+      const summary = await organizer.runMediaOrganizer();
+      assert.equal(summary.duplicatesTrashed, 0);
+      assert.equal(fs.existsSync(dst), true);
+      assert.equal(fs.existsSync(other), true);
+    });
+
     it('leaves Downloads/tor alone (no import, no cleanup) while import_downloads_videos is off', async () => {
       dbMod.setSetting('import_downloads_videos', 'false');
       const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);

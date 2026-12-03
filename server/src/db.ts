@@ -154,6 +154,14 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
 
+  -- COR-4: a seeding file the organizer hardlinked/cloned into its organized place. The scanner skips the
+  -- seed copy while the organized copy exists, so one download is one library item.
+  CREATE TABLE IF NOT EXISTS organizer_clones (
+    src_path TEXT PRIMARY KEY,
+    dst_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS ai_cache (
     cache_key TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL,
@@ -1005,6 +1013,33 @@ export function recordOrganizerAction(action: string, fromPath: string, toPath: 
     db.prepare(`INSERT INTO organizer_log (action, from_path, to_path, note, created_at) VALUES (?, ?, ?, ?, ?)`)
       .run(action, fromPath, toPath, note, Date.now());
   } catch {}
+}
+
+/** Remember that `srcPath` (a seeding file) has an organized hardlink/clone at `dstPath` (COR-4). */
+export function recordSeedClone(srcPath: string, dstPath: string) {
+  try {
+    db.prepare(
+      `INSERT INTO organizer_clones (src_path, dst_path, created_at) VALUES (?, ?, ?)
+       ON CONFLICT(src_path) DO UPDATE SET dst_path = excluded.dst_path`
+    ).run(path.resolve(srcPath), path.resolve(dstPath), Date.now());
+  } catch {}
+}
+
+export function forgetSeedClone(srcPath: string) {
+  try {
+    db.prepare(`DELETE FROM organizer_clones WHERE src_path = ?`).run(path.resolve(srcPath));
+  } catch {}
+}
+
+export function listSeedClones(): Array<{ srcPath: string; dstPath: string }> {
+  try {
+    return (db.prepare(`SELECT src_path, dst_path FROM organizer_clones`).all() as any[]).map((r) => ({
+      srcPath: String(r.src_path),
+      dstPath: String(r.dst_path),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export function listOrganizerLog(limit = 60) {

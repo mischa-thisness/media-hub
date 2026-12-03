@@ -6,6 +6,7 @@ import {
   DOWNLOADS_TOR,
   IS_WINDOWS,
   isPathInside,
+  MEDIA_ROOT,
   startTransmissionBackground,
 } from './platform.js';
 import { listCustomSources } from './customSources.js';
@@ -498,6 +499,11 @@ export interface MatchedTransmissionTorrent {
   matchedFiles: string[];
   /** Top-level file or folder of the torrent inside Downloads/tor (its seed copy), if any. */
   seedPath: string | null;
+  /**
+   * The torrent's own media files inside the Media library that are not themselves among the removal files:
+   * release copies the organizer hardlinked/cloned into place while seeding (COR-4). Empty when seedPath is set.
+   */
+  seedFiles: string[];
 }
 
 /**
@@ -563,6 +569,7 @@ export async function findMatchingTransmissionTorrents(removedFiles: string[]): 
 
     let matchedCount = 0;
     const matchedFiles = new Set<string>();
+    const copiesInLibrary: string[] = [];
     for (const mf of mediaEntries) {
       const full = path.resolve(path.join(dir, String(mf.name || '')));
       const byPath = targetPaths.get(normPath(full));
@@ -577,12 +584,14 @@ export async function findMatchingTransmissionTorrents(removedFiles: string[]): 
         if (byInode) {
           matchedCount++;
           matchedFiles.add(byInode);
+          if (isPathInside(full, MEDIA_ROOT)) copiesInLibrary.push(full);
           continue;
         }
         // APFS copy-on-write clones have distinct inodes but identical exact byte length (>25MB)
         if (st.isFile() && st.size >= 25 * 1024 * 1024 && targetSizes.has(st.size)) {
           matchedCount++;
           for (const f of targetSizes.get(st.size) ?? []) matchedFiles.add(f);
+          if (isPathInside(full, MEDIA_ROOT)) copiesInLibrary.push(full);
           continue;
         }
       } catch {
@@ -601,7 +610,13 @@ export async function findMatchingTransmissionTorrents(removedFiles: string[]): 
         const topTarget = path.resolve(path.join(dir, firstRel));
         if (fs.existsSync(topTarget) && isPathInside(topTarget, DOWNLOADS_TOR)) seedPath = topTarget;
       }
-      matches.push({ id: tid, name: String(t.name || `Torrent ${tid}`), matchedFiles: Array.from(matchedFiles), seedPath });
+      matches.push({
+        id: tid,
+        name: String(t.name || `Torrent ${tid}`),
+        matchedFiles: Array.from(matchedFiles),
+        seedPath,
+        seedFiles: seedPath ? [] : copiesInLibrary,
+      });
     }
   }
 
