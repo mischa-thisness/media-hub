@@ -622,6 +622,71 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.equal(rm.status, 403);
   });
 
+  it('COR-10: never removes music, books or games by colliding canonical key, only by exact item id', async () => {
+    const now = Date.now();
+    const db = dbMod.getDb();
+    const musicDir = path.join(MEDIA_DIR, 'Music');
+    const albumFiles: Record<string, string> = {};
+    for (const [albumId, artist] of [
+      ['alb_cor10_a', 'Artist One'],
+      ['alb_cor10_b', 'Artist Two'],
+    ] as const) {
+      const dir = path.join(musicDir, artist, 'Greatest Hits (2004)');
+      fs.mkdirSync(dir, { recursive: true });
+      const track = path.join(dir, '01 Opening.flac');
+      fs.writeFileSync(track, `${albumId}-BYTES`);
+      albumFiles[albumId] = track;
+      db.prepare(
+        `INSERT INTO media_items (id, category, title, sort_title, subtitle, year, file_path, added_at, mtime_ms)
+         VALUES (?, 'music_album', 'Greatest Hits', 'greatest hits', ?, '2004', ?, ?, ?)`
+      ).run(albumId, artist, `virtual://music/${albumId}`, now - 60_000, now - 60_000);
+      db.prepare(
+        `INSERT INTO media_items (id, category, parent_id, title, sort_title, subtitle, year, file_path, size_bytes, added_at, mtime_ms)
+         VALUES (?, 'music_track', ?, 'Opening', 'opening', ?, '2004', ?, 20, ?, ?)`
+      ).run(`${albumId}_t1`, albumId, artist, track, now - 60_000, now - 60_000);
+    }
+    const collidingKey = dbMod.buildCanonicalKey({ category: 'music_album', title: 'Greatest Hits', year: '2004' });
+    assert.equal(collidingKey, 'title:music_album:greatest hits:2004');
+
+    // By key (what an older hub sends): refused as ambiguous, even for a token trusted with unattended removals
+    const byKey = await signedPost(autoPeerToken, '/api/hub/peer/remote/remove-files', {
+      canonicalKey: collidingKey,
+      category: 'music_album',
+      title: 'Greatest Hits',
+      year: '2004',
+      deletedAt: now,
+      tombstones: [{ canonicalKey: collidingKey, category: 'music_album', deletedAt: now }],
+    });
+    assert.equal(byKey.status, 409);
+    assert.equal(JSON.parse(byKey.body).ambiguous, true);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_a), true);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_b), true);
+    assert.equal(dbMod.listPeerTombstones(0).some((t) => t.canonicalKey === collidingKey), false);
+
+    // The same key as a sync tombstone is dropped on arrival
+    const sync = await signedPost(autoPeerToken, '/api/hub/peer/remote/sync', {
+      nodeName: 'trusted-hub',
+      tombstones: [{ canonicalKey: collidingKey, category: 'music_album', title: 'Greatest Hits', year: '2004', deletedAt: now }],
+    });
+    assert.equal(sync.status, 200);
+    assert.equal(JSON.parse(sync.body).merged.tombstonesApplied, 0);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_a), true);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_b), true);
+    assert.equal(dbMod.listPeerTombstones(0).some((t) => t.canonicalKey === collidingKey), false);
+
+    // By exact id: only that album goes
+    const byId = await signedPost(autoPeerToken, '/api/hub/peer/remote/remove-files', {
+      remoteId: 'alb_cor10_a',
+      category: 'music_album',
+      deletedAt: now,
+      tombstones: [],
+    });
+    assert.equal(byId.status, 200);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_a), false);
+    assert.equal(fs.existsSync(albumFiles.alb_cor10_b), true);
+    assert.equal(dbMod.getMediaById('alb_cor10_b_t1')?.filesRemoved, false);
+  });
+
   it('records the acting identity for every state-changing request without logging token values', async () => {
     const raw = fs.readFileSync(auditMod.getAuditLogPath(), 'utf8');
     for (const tok of [peerToken, deviceToken, autoPeerToken, LEGACY_TOKEN]) assert.equal(raw.includes(tok), false);

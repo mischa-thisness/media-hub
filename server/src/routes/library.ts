@@ -200,7 +200,8 @@ libraryRouter.post('/watched', async (req, res) => {
 });
 
 // Remove media files (to OS Trash / Recycle Bin + Transmission seed cleanup) while optionally
-// keeping the item as Watched in Library, propagating across the Peer Mesh (Win <-> Mac)!
+// keeping the item as Watched in Library. Only this hub (and the owning peer of a peer item) unless the
+// caller sends scope: 'mesh' (COR-10); mesh-wide removal applies to movies and TV only.
 libraryRouter.post('/remove-files', async (req, res) => {
   const { itemId, keepWatched, markWatched, scope, watchedOnly } = req.body ?? {};
   if (!itemId || !String(itemId).trim()) {
@@ -211,7 +212,7 @@ libraryRouter.post('/remove-files', async (req, res) => {
       itemId: String(itemId).trim(),
       keepWatched: keepWatched !== false,
       markWatched: markWatched === true,
-      scope: scope === 'local' ? 'local' : 'mesh',
+      scope: scope === 'mesh' ? 'mesh' : 'local',
       watchedOnly: Boolean(watchedOnly),
       source: 'manual',
     });

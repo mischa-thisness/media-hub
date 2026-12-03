@@ -142,6 +142,19 @@ function collectMatchingSidecarSubtitles(mediaFilePath: string): string[] {
   return subs;
 }
 
+/**
+ * Categories whose canonical key is specific enough to find "the same title" on another hub (COR-10).
+ * Movies and TV use a TMDB id or title + year / show + SxxEyy. Every other category falls back to
+ * title:<category>:<title>:<year>, which has no artist or author (and ebooks have no year, games use the
+ * file name), so two different albums, books or games can share a key. Removals for those categories
+ * therefore only ever travel by the exact item id on the hub that holds the copy, never by key.
+ */
+const KEY_REMOVABLE_CATEGORIES = new Set(['movie', 'tv_show', 'tv_episode']);
+
+export function canRemoveAcrossMeshByKey(category: unknown): boolean {
+  return KEY_REMOVABLE_CATEGORIES.has(String(category || '').trim());
+}
+
 export interface LocalRemovalRequest {
   itemId?: string;
   canonicalKey?: string;

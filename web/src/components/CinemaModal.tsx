@@ -148,7 +148,7 @@ export const CinemaModal: React.FC<Props> = ({
   } | null>(null);
   const [removeKeepWatched, setRemoveKeepWatched] = useState(true);
   const [removeMarkWatched, setRemoveMarkWatched] = useState(false);
-  const [removeAcrossMesh, setRemoveAcrossMesh] = useState(true);
+  const [removeAcrossMesh, setRemoveAcrossMesh] = useState(false);
   const [removingFiles, setRemovingFiles] = useState(false);
 
   useEffect(() => {
@@ -535,7 +535,7 @@ export const CinemaModal: React.FC<Props> = ({
   }) => {
     setRemoveKeepWatched(true);
     setRemoveMarkWatched(false);
-    setRemoveAcrossMesh(true);
+    setRemoveAcrossMesh(false);
     setRemovePrompt({
       itemId: opts.itemId,
       title: opts.title,
@@ -588,7 +588,8 @@ export const CinemaModal: React.FC<Props> = ({
           : ' · Kept in library'
         : ' · Removed from library';
       const approvalTxt = approvalPeers.length > 0 ? ` · Waiting for approval on ${approvalPeers.join(', ')}` : '';
-      onToast(`${freedTxt}${queuedTxt}${approvalTxt}${keptTxt}`);
+      const exactTxt = removeAcrossMesh && res.exactItemOnly ? ' · Only this copy (not matched by title on other hubs)' : '';
+      onToast(`${freedTxt}${queuedTxt}${approvalTxt}${exactTxt}${keptTxt}`);
 
       const closedTitle = !res.keepWatched && removePrompt.itemId === lItem?.id && !removePrompt.watchedOnly;
       setRemovePrompt(null);
@@ -2674,7 +2675,8 @@ export const CinemaModal: React.FC<Props> = ({
                         <Wifi className="w-3.5 h-3.5" /> Remove across Peer Mesh (Mac ↔ Windows)
                       </div>
                       <div className="text-[11px] text-zinc-400">
-                        Deletes files on connected peers immediately (or queues automatically via CRDT sync if a peer is asleep).
+                        Off by default. Asks connected peers to remove their copy of this movie or show (each hub approves it;
+                        asleep peers get it via sync). Music, books and games are only removed where this copy lives.
                       </div>
                     </div>
                   </label>

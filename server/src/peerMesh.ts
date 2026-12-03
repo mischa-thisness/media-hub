@@ -47,7 +47,12 @@ import { readAuditTail } from './auditLog.js';
 import { exportCuratedPlaylistsForPeer, mergePeerCuratedPlaylists } from './curatedLists.js';
 import { emitHubEvent } from './events.js';
 import { isLocalRequest } from './locality.js';
-import { removeLocalMediaFiles, type LocalRemovalRequest, type LocalRemovalResult } from './mediaRemoval.js';
+import {
+  canRemoveAcrossMeshByKey,
+  removeLocalMediaFiles,
+  type LocalRemovalRequest,
+  type LocalRemovalResult,
+} from './mediaRemoval.js';
 import { GAME_DOWNLOADS_ROOT, GAMES_ROOT, getDiskUsage, IS_WINDOWS, isPathInside, MEDIA_ROOT } from './platform.js';
 import {
   approveRemovalRequest,
@@ -848,7 +853,7 @@ function buildLocalSyncPayload() {
   // the newest 400, so a peer that was offline through many removals still converges. Delta sync sends only
   // what the other hub has not confirmed and batching keeps each request under the body limit.
   const archivedItems = listArchivedMediaSnapshots(0);
-  const tombstones = listPeerTombstones(0);
+  const tombstones = listPeerTombstones(0).filter((t) => canRemoveAcrossMeshByKey(t.category));
 
   return {
     nodeName: getVault().nodeName,
@@ -1025,6 +1030,9 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
     const category = String(t?.category || '').trim();
     const when = normalizeDeletedAt(t?.deletedAt);
     if (!key || !category || category === 'adult' || !when) continue;
+    // COR-10: a key tombstone for music, books, games etc. could name unrelated items here; older hubs still
+    // send them, so they are dropped on arrival.
+    if (!canRemoveAcrossMeshByKey(category)) continue;
 
     const existing = db
       .prepare(`SELECT deleted_at, applied_locally_at FROM peer_tombstones WHERE canonical_key = ?`)
@@ -2731,10 +2739,34 @@ export interface MeshRemovalResult {
   markWatched: boolean;
   watchedOnly: boolean;
   scope: 'mesh' | 'local';
+  /**
+   * COR-10: true for categories (music, books, games, ...) whose canonical key can collide. Their removal goes
+   * only to the hub holding the selected copy, by exact item id, and leaves no mesh tombstone.
+   */
+  exactItemOnly: boolean;
   totalFreedBytes: number;
   local: LocalRemovalResult;
   peers: PeerRemovalNodeReport[];
   archivedItem: any | null;
+}
+
+function emptyLocalRemovalResult(nodeName: string, nodeLabel: string, errors: string[] = []): LocalRemovalResult {
+  return {
+    ok: errors.length === 0,
+    found: false,
+    nodeName,
+    nodeLabel,
+    trashedPaths: [],
+    trashedTorrents: [],
+    freedBytes: 0,
+    archivedCount: 0,
+    removedCount: 0,
+    skippedNewerCount: 0,
+    canonicalKeys: [],
+    archivedSnapshots: [],
+    primaryItem: null,
+    errors,
+  };
 }
 
 function buildSnapshotFromFederatedItem(
@@ -2798,8 +2830,10 @@ function buildSnapshotFromFederatedItem(
 
 /**
  * Remove media files safely (to OS Trash / Recycle Bin + Transmission seed detachment)
- * while optionally keeping the item marked as Watched in Library, propagating instantly
- * to all online Peer-Mesh nodes AND queuing CRDT tombstones for offline/sleeping peers!
+ * while optionally keeping the item marked as Watched in Library. Scope defaults to 'local' (COR-10): only
+ * this hub, plus the owning peer when the item is a peer item. With scope 'mesh' removal requests go to every
+ * Peer-Mesh node and CRDT tombstones are queued for offline peers, but only for movies and TV, whose canonical
+ * key identifies one title; every other category is removed by exact item id on the owning hub only.
  */
 export async function removeFilesAcrossMesh(opts: {
   itemId: string;
@@ -2828,31 +2862,19 @@ export async function removeFilesAcrossMesh(opts: {
       keepWatched,
       markWatched,
       watchedOnly,
-      scope: opts.scope === 'local' ? 'local' : 'mesh',
+      scope: opts.scope === 'mesh' ? 'mesh' : 'local',
+      exactItemOnly: false,
       totalFreedBytes: 0,
-      local: {
-        ok: false,
-        found: false,
-        nodeName: vault.nodeName,
-        nodeLabel: vault.nodeLabel,
-        trashedPaths: [],
-        trashedTorrents: [],
-        freedBytes: 0,
-        archivedCount: 0,
-        removedCount: 0,
-        skippedNewerCount: 0,
-        canonicalKeys: [],
-        archivedSnapshots: [],
-        primaryItem: null,
-        errors: ['Item not found'],
-      },
+      local: emptyLocalRemovalResult(vault.nodeName, vault.nodeLabel, ['Item not found']),
       peers: [],
       archivedItem: null,
     };
   }
 
   const { item, children } = fed;
-  const effectiveScope: 'mesh' | 'local' = opts.scope === 'local' ? 'local' : 'mesh';
+  // COR-10: mesh-wide removal is opt-in, and only for categories whose canonical key cannot collide.
+  const byKey = canRemoveAcrossMeshByKey(item.category);
+  const effectiveScope: 'mesh' | 'local' = opts.scope === 'mesh' && byKey ? 'mesh' : 'local';
   const parsedPeer = parsePeerItemId(opts.itemId);
 
   // Resolve parent show if this is a single episode
@@ -2937,33 +2959,37 @@ export async function removeFilesAcrossMesh(opts: {
     }
   }
 
-  // 1. Remove any matching local copy on this machine
-  const localResult = await removeLocalMediaFiles(
-    !parsedPeer
-      ? {
-          itemId: opts.itemId,
-          keepWatched,
-          markWatched,
-          watchedOnly,
-          source,
-          deletedAt: now,
-        }
-      : {
-          canonicalKey: primaryCanonicalKey,
-          category: item.category,
-          tmdbId: item.tmdbId ?? null,
-          parentTmdbId: parentShow?.tmdbId ?? item.extra?.parentTmdbId ?? null,
-          title: item.title,
-          year: item.year,
-          seasonNum: item.seasonNum ?? null,
-          episodeNum: item.episodeNum ?? null,
-          keepWatched,
-          markWatched,
-          watchedOnly,
-          source,
-          deletedAt: now,
-        }
-  );
+  // 1. Remove any matching local copy on this machine. For a peer item that copy is found by canonical key,
+  // which only identifies one title for movies and TV (COR-10); a local album, book or game is its own card.
+  let localResult: LocalRemovalResult;
+  if (!parsedPeer) {
+    localResult = await removeLocalMediaFiles({
+      itemId: opts.itemId,
+      keepWatched,
+      markWatched,
+      watchedOnly,
+      source,
+      deletedAt: now,
+    });
+  } else if (byKey) {
+    localResult = await removeLocalMediaFiles({
+      canonicalKey: primaryCanonicalKey,
+      category: item.category,
+      tmdbId: item.tmdbId ?? null,
+      parentTmdbId: parentShow?.tmdbId ?? item.extra?.parentTmdbId ?? null,
+      title: item.title,
+      year: item.year,
+      seasonNum: item.seasonNum ?? null,
+      episodeNum: item.episodeNum ?? null,
+      keepWatched,
+      markWatched,
+      watchedOnly,
+      source,
+      deletedAt: now,
+    });
+  } else {
+    localResult = emptyLocalRemovalResult(vault.nodeName, vault.nodeLabel);
+  }
 
   // 2. Persist local archived watched stub(s) + CRDT tombstones (non-adult)
   let archivedItem: any | null = localResult.primaryItem;
@@ -3004,6 +3030,39 @@ export async function removeFilesAcrossMesh(opts: {
       ? vault.peers.filter((p) => p.name.toLowerCase() === parsedPeer.peerName.toLowerCase())
       : [];
 
+  const buildRemoveBody = (remoteId: string | undefined) =>
+    byKey
+      ? {
+          remoteId,
+          canonicalKey: primaryCanonicalKey,
+          category: item.category,
+          tmdbId: item.tmdbId ?? null,
+          parentTmdbId: parentShow?.tmdbId ?? item.extra?.parentTmdbId ?? null,
+          title: item.title,
+          year: item.year,
+          seasonNum: item.seasonNum ?? null,
+          episodeNum: item.episodeNum ?? null,
+          keepWatched,
+          markWatched,
+          watchedOnly,
+          requestedBy: vault.nodeName,
+          deletedAt: now,
+          tombstones: tombstoneSpecs,
+          snapshots: keepWatched ? targetSnapshots : [],
+        }
+      : {
+          // COR-10: exact id only. Without a key or title an older hub has nothing to fall back on.
+          remoteId,
+          category: item.category,
+          keepWatched,
+          markWatched,
+          watchedOnly,
+          requestedBy: vault.nodeName,
+          deletedAt: now,
+          tombstones: [],
+          snapshots: [],
+        };
+
   if (targetPeers.length > 0 && item.category !== 'adult') {
     await Promise.all(
       targetPeers.map(async (peer) => {
@@ -3016,24 +3075,7 @@ export async function removeFilesAcrossMesh(opts: {
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                remoteId: remoteIdForPeer,
-                canonicalKey: primaryCanonicalKey,
-                category: item.category,
-                tmdbId: item.tmdbId ?? null,
-                parentTmdbId: parentShow?.tmdbId ?? item.extra?.parentTmdbId ?? null,
-                title: item.title,
-                year: item.year,
-                seasonNum: item.seasonNum ?? null,
-                episodeNum: item.episodeNum ?? null,
-                keepWatched,
-                markWatched,
-                watchedOnly,
-                requestedBy: vault.nodeName,
-                deletedAt: now,
-                tombstones: tombstoneSpecs,
-                snapshots: keepWatched ? targetSnapshots : [],
-              }),
+              body: JSON.stringify(buildRemoveBody(remoteIdForPeer)),
             },
             20000
           );
@@ -3091,14 +3133,15 @@ export async function removeFilesAcrossMesh(opts: {
   // 4. Immediately update local in-memory peerCache so UI updates instantaneously
   const affectedKeys = new Set<string>(tombstoneSpecs.map((t) => t.canonicalKey));
   if (primaryCanonicalKey) affectedKeys.add(primaryCanonicalKey);
+  // For key-colliding categories only the selected peer item itself is affected (COR-10).
+  const isAffected = (it: any): boolean => (byKey ? affectedKeys.has(buildCanonicalKey(it)) : it?.id === opts.itemId);
   for (const entry of peerCache.values()) {
     if (effectiveScope !== 'mesh' && parsedPeer && entry.peer.name.toLowerCase() !== parsedPeer.peerName.toLowerCase()) {
       continue;
     }
     if (keepWatched) {
       for (const it of entry.items) {
-        const k = buildCanonicalKey(it);
-        if (affectedKeys.has(k)) {
+        if (isAffected(it)) {
           it.filesRemoved = true;
           it.archivedAt = now;
           if (markWatched) {
@@ -3114,7 +3157,7 @@ export async function removeFilesAcrossMesh(opts: {
         }
       }
     } else {
-      entry.items = entry.items.filter((it) => !affectedKeys.has(buildCanonicalKey(it)));
+      entry.items = entry.items.filter((it) => !isAffected(it));
     }
   }
   markPeerCacheChanged();
@@ -3143,6 +3186,7 @@ export async function removeFilesAcrossMesh(opts: {
     markWatched,
     watchedOnly,
     scope: effectiveScope,
+    exactItemOnly: !byKey,
     totalFreedBytes,
     local: localResult,
     peers: peerReports,
@@ -3698,11 +3742,16 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
       if (sub.outcome === 'queue_full') {
         return res.status(429).json({ ok: false, error: rem.errors[0] });
       }
+      if (sub.outcome === 'ambiguous') {
+        return res.status(409).json({ ...rem, ambiguous: true, error: rem.errors[0] });
+      }
 
-      // Record tombstones locally as handled so the same deletion arriving again through sync is not queued twice
+      // Record tombstones locally as handled so the same deletion arriving again through sync is not queued twice.
+      // Categories that are only removable by exact id never get a key tombstone (COR-10).
       if (Array.isArray(b.tombstones)) {
         for (const t of b.tombstones.slice(0, MAX_TOMBSTONES_PER_SYNC)) {
           if (!t?.canonicalKey || t.category === 'adult') continue;
+          if (!canRemoveAcrossMeshByKey(t.category || b.category)) continue;
           upsertPeerTombstone({
             canonicalKey: String(t.canonicalKey),
             category: String(t.category || b.category || 'movie'),
@@ -3718,7 +3767,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
             appliedLocallyAt: when.marker,
           });
         }
-      } else if (typeof b.canonicalKey === 'string' && b.canonicalKey.trim()) {
+      } else if (typeof b.canonicalKey === 'string' && b.canonicalKey.trim() && canRemoveAcrossMeshByKey(b.category)) {
         upsertPeerTombstone({
           canonicalKey: b.canonicalKey.trim(),
           category: String(b.category || 'movie'),

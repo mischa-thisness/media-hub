@@ -38,6 +38,8 @@ export interface MeshRemovalResult {
   markWatched?: boolean;
   watchedOnly: boolean;
   scope: 'mesh' | 'local';
+  /** True for music, books, games etc.: only the selected copy was targeted, never same-titled items (COR-10). */
+  exactItemOnly?: boolean;
   totalFreedBytes: number;
   local: {
     ok: boolean;

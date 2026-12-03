@@ -52,6 +52,7 @@ import {
   validateToolArguments,
   type ConfirmationCheck,
 } from './mcpGuards.js';
+import { canRemoveAcrossMeshByKey } from './mediaRemoval.js';
 import { getFederatedItemAndChildren, removeFilesAcrossMesh } from './peerMesh.js';
 import {
   DOWNLOADS_ROOT,
@@ -1605,9 +1606,11 @@ export async function executeMcpTool(
                 markWatched: params.mark_watched,
                 watchedOnly: params.watched_only,
                 effect:
-                  params.scope === 'mesh'
+                  params.scope === 'mesh' && canRemoveAcrossMeshByKey(fed.item.category)
                     ? 'Files move to the Trash / Recycle Bin on this hub and removal requests go to every Peer Mesh node.'
-                    : 'Files move to the Trash / Recycle Bin on this hub only.',
+                    : params.scope === 'mesh'
+                      ? 'Only this exact copy is removed (on the hub that holds it): music, books and games are never matched by title on other hubs.'
+                      : 'Files move to the Trash / Recycle Bin on this hub only.',
               },
               confirmation_token: issued.token,
               expires_in_sec: issued.expiresInSec,

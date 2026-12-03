@@ -11,6 +11,7 @@ import {
 } from './db.js';
 import { emitHubEvent } from './events.js';
 import {
+  canRemoveAcrossMeshByKey,
   findLocalItemsMatchingRequest,
   removeLocalMediaFiles,
   type LocalRemovalRequest,
@@ -77,7 +78,14 @@ function hasRemovableMatch(matches: any[], guardTs: number): boolean {
   });
 }
 
-export type IncomingRemovalOutcome = 'applied' | 'queued' | 'not_found' | 'forbidden' | 'ignored' | 'queue_full';
+export type IncomingRemovalOutcome =
+  | 'applied'
+  | 'queued'
+  | 'not_found'
+  | 'forbidden'
+  | 'ignored'
+  | 'queue_full'
+  | 'ambiguous';
 
 export interface IncomingRemoval {
   kind: 'remove-files' | 'tombstone';
@@ -107,15 +115,33 @@ export async function submitIncomingRemoval(inc: IncomingRemoval): Promise<{
 
   let chosen: LocalRemovalRequest | null = null;
   let matches: any[] = [];
+  let ambiguous = false;
   for (const cand of inc.candidates) {
     const found = findLocalItemsMatchingRequest(cand);
-    if (found.length > 0) {
-      chosen = cand;
-      matches = found;
-      break;
+    if (found.length === 0) continue;
+    // COR-10: a match by canonical key / metadata only counts for categories whose key identifies one title.
+    // For music, books, games and the like the key can name unrelated items, so only an exact id may match.
+    if (!cand.itemId && found.some((m) => !canRemoveAcrossMeshByKey(m.category))) {
+      ambiguous = true;
+      continue;
     }
+    chosen = cand;
+    matches = found;
+    break;
   }
-  if (!chosen) return { outcome: 'not_found', result: emptyResult() };
+  if (!chosen) {
+    if (ambiguous) {
+      return {
+        outcome: 'ambiguous',
+        result: emptyResult({
+          ok: false,
+          found: true,
+          errors: ['Ambiguous: this item is not uniquely identified on this hub (music, books and games need the exact item id)'],
+        }),
+      };
+    }
+    return { outcome: 'not_found', result: emptyResult() };
+  }
 
   // SFW-only boundary: an exact id that points at a legacy adult row is refused outright.
   if (matches.some((m) => m.category === 'adult')) {
