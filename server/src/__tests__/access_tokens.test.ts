@@ -65,6 +65,11 @@ function rawReq(opts: {
   });
 }
 
+/** The secret part of an `mh?_<id>_<secret>` token. The base64url secret may itself contain '_'. */
+function secretPart(token: string): string {
+  return token.split('_').slice(2).join('_');
+}
+
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as net.AddressInfo).port)));
 }
@@ -180,8 +185,7 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     for (const tok of [peerToken, unsignedPeerToken, autoPeerToken, deviceToken, downloadDeviceToken]) {
       assert.match(tok, /^mh[pd]_[0-9a-f]{12}_[A-Za-z0-9_-]{43}$/);
       assert.equal(raw.includes(tok), false);
-      // The secret part is base64url and may itself contain '_': take everything after the id.
-      assert.equal(raw.includes(tok.split('_').slice(2).join('_')), false);
+      assert.equal(raw.includes(secretPart(tok)), false);
     }
     const parsed = JSON.parse(raw);
     assert.equal(parsed.tmdbApiKey, 'keep-me');
@@ -669,7 +673,7 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.ok(printed);
     const listed = cliMod.runTokenCli(['list']);
     assert.ok(listed.lines.some((l) => l.includes('kitchen-tablet') && l.includes('client:download')));
-    assert.equal(listed.lines.some((l) => l.includes(printed.split('_')[2])), false);
+    assert.equal(listed.lines.some((l) => l.includes(secretPart(printed))), false);
     assert.equal(cliMod.runTokenCli(['issue', '--name', 'x', '--kind', 'root']).code, 2);
     assert.equal(cliMod.runTokenCli(['issue', '--name', 'x', '--kind', 'peer', '--scopes', 'peer:read,everything']).code, 2);
     assert.equal(cliMod.runTokenCli(['revoke', 'no-such-token']).code, 1);
@@ -677,7 +681,7 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     // One device token on two hubs: export the record (hash only) and import it elsewhere
     const exported = cliMod.runTokenCli(['export', 'tablet']);
     assert.equal(exported.code, 0);
-    assert.equal(exported.lines[0].includes(downloadDeviceToken.split('_')[2]), false);
+    assert.equal(exported.lines[0].includes(secretPart(downloadDeviceToken)), false);
     assert.equal(cliMod.runTokenCli(['import', exported.lines[0]]).code, 1); // already present on this hub
     assert.equal(cliMod.runTokenCli(['revoke', 'tablet']).code, 0);
     const gone = await rawReq({ port: peerClientPort, reqPath: '/api/hub/library?tab=video', headers: bearer(downloadDeviceToken) });
