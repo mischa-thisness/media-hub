@@ -535,13 +535,37 @@ async function runScan(): Promise<ScanResult> {
      WHERE id = ? AND file_path != ? AND (file_path LIKE 'archived://%' OR COALESCE(archived_at, 0) > 0)
        AND NOT EXISTS (SELECT 1 FROM media_items WHERE file_path = ?)`
   );
-  const upsertItem = (...args: SQLInputValue[]) => {
-    const id = args[0];
+  const rowAtPathStmt = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`);
+  const idTakenStmt = db.prepare(`SELECT 1 FROM media_items WHERE id = ?`);
+  /**
+   * Insert or update one row and return the id it has, or null when the write failed (logged; the scan goes on
+   * with the next file instead of aborting before the prune, COR-34). Ids hash the path a file was first seen
+   * at, and the organizer keeps that id when it renames the file, so a file that later reappears at the old
+   * path would collide with the renamed row: it then gets an id derived from its path and a counter.
+   */
+  const upsertItem = (...args: SQLInputValue[]): string | null => {
     const filePath = args[16];
-    if (typeof id === 'string' && typeof filePath === 'string' && !filePath.startsWith('virtual://')) {
-      reclaimArchivedStmt.run(filePath, id, filePath, filePath);
+    try {
+      if (typeof args[0] === 'string' && typeof filePath === 'string' && !filePath.startsWith('virtual://')) {
+        const baseId = args[0];
+        reclaimArchivedStmt.run(filePath, baseId, filePath, filePath);
+        const atPath = rowAtPathStmt.get(filePath) as { id: string } | undefined;
+        if (atPath) {
+          args[0] = atPath.id; // the row for this path keeps its id (and its watch progress)
+        } else if (idTakenStmt.get(baseId)) {
+          const prefix = baseId.slice(0, baseId.indexOf('_'));
+          let n = 1;
+          let alt = hashId(prefix, `${filePath}#${n}`);
+          while (idTakenStmt.get(alt) && n < 1000) alt = hashId(prefix, `${filePath}#${++n}`);
+          args[0] = alt;
+        }
+      }
+      upsertStmt.run(...args);
+      return typeof args[0] === 'string' ? args[0] : null;
+    } catch (err) {
+      console.warn(`[scanner] Could not index ${String(filePath)}: ${(err as Error)?.message ?? err}`);
+      return null;
     }
-    return upsertStmt.run(...args);
   };
 
   const existingByPath = new Map<
@@ -714,7 +738,7 @@ async function runScan(): Promise<ScanResult> {
               : TMDB_NO_KEY;
             const epMeta = epAnswer.meta;
             const epTitle = epMeta?.title || parsed.airDate || `Episode ${parsed.episode ?? 1}`;
-            upsertItem(
+            const epRowId = upsertItem(
               epId,
               'tv_episode',
               showEntry.id,
@@ -744,8 +768,8 @@ async function runScan(): Promise<ScanResult> {
               epMeta ? 1 : 0
             );
             rememberTmdbMiss(filePath, epAnswer);
-            rehydrateArchivedItemIfPresent({
-              newItemId: epId,
+            if (epRowId) rehydrateArchivedItemIfPresent({
+              newItemId: epRowId,
               canonicalKey: buildCanonicalKey({
                 category: 'tv_episode',
                 tmdbId: showEntry.tmdbId,
@@ -788,7 +812,7 @@ async function runScan(): Promise<ScanResult> {
                 poster = `/api/hub/thumb/${movieId}.jpg`;
               }
             }
-            upsertItem(
+            const movieRowId = upsertItem(
               movieId,
               'movie',
               null,
@@ -818,8 +842,8 @@ async function runScan(): Promise<ScanResult> {
               meta ? 1 : 0
             );
             rememberTmdbMiss(filePath, movieAnswer);
-            rehydrateArchivedItemIfPresent({
-              newItemId: movieId,
+            if (movieRowId) rehydrateArchivedItemIfPresent({
+              newItemId: movieRowId,
               canonicalKey: buildCanonicalKey({
                 category: 'movie',
                 tmdbId: meta?.tmdbId ?? null,
@@ -960,7 +984,7 @@ async function runScan(): Promise<ScanResult> {
             coverUrl = `/api/hub/thumb/${id}.jpg`;
           }
           const totalSize = files.reduce((acc, f) => acc + (safeStat(f)?.size ?? 0), 0);
-          upsertItem(
+          const rowId = upsertItem(
             id,
             'audiobook',
             null,
@@ -989,8 +1013,8 @@ async function runScan(): Promise<ScanResult> {
             Math.floor(st.birthtimeMs || st.mtimeMs),
             1
           );
-          rehydrateArchivedItemIfPresent({
-            newItemId: id,
+          if (rowId) rehydrateArchivedItemIfPresent({
+            newItemId: rowId,
             canonicalKey: buildCanonicalKey({
               category: 'audiobook',
               title,
@@ -1023,7 +1047,7 @@ async function runScan(): Promise<ScanResult> {
           if (info.author) author = info.author;
           if (info.poster) poster = info.poster;
         }
-        upsertItem(
+        const rowId = upsertItem(
           id,
           'ebook',
           null,
@@ -1052,8 +1076,8 @@ async function runScan(): Promise<ScanResult> {
           Math.floor(st.birthtimeMs || st.mtimeMs),
           1
         );
-        rehydrateArchivedItemIfPresent({
-          newItemId: id,
+        if (rowId) rehydrateArchivedItemIfPresent({
+          newItemId: rowId,
           canonicalKey: buildCanonicalKey({
             category: 'ebook',
             title,

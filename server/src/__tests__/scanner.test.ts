@@ -172,6 +172,41 @@ describe('library scanner (PERF-1 / COR-30)', () => {
     assert.equal(scannerMod.mayCreateLibraryFolders(path.join(TEST_ROOT, 'nope'), false), true, 'default layout is created as before');
   });
 
+  it('indexes a file that reappears at a path whose id a renamed row still carries (COR-34)', async () => {
+    const db = dbMod.getDb();
+    const dir = path.join(MEDIA_DIR, 'Movies', 'Return Film (2003)');
+    const original = path.join(dir, 'Return.Film.2003.mkv');
+    const renamed = path.join(dir, 'Return Film (2003).mkv');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(original, '');
+    fs.truncateSync(original, 26 * 1024 * 1024);
+    await scannerMod.scanAllLibraries();
+    const first = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`).get(original) as { id: string };
+    assert.ok(first?.id);
+
+    // The organizer renames the file and keeps the row (and its id); then the file shows up again at the old path.
+    fs.renameSync(original, renamed);
+    dbMod.migrateMediaFilePath(original, renamed);
+    fs.writeFileSync(original, '');
+    fs.truncateSync(original, 26 * 1024 * 1024 + 512);
+    const lateBook = path.join(MEDIA_DIR, 'Books', 'After The Conflict.pdf');
+    fs.mkdirSync(path.dirname(lateBook), { recursive: true });
+    fs.writeFileSync(lateBook, '%PDF-1.4\n');
+
+    await scannerMod.scanAllLibraries();
+    const atRenamed = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`).get(renamed) as { id: string };
+    const atOriginal = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`).get(original) as { id: string } | undefined;
+    assert.equal(atRenamed.id, first.id, 'the renamed row keeps its id');
+    assert.ok(atOriginal, 'the returning file is indexed');
+    assert.notEqual(atOriginal.id, first.id);
+    assert.ok(db.prepare(`SELECT 1 FROM media_items WHERE file_path = ?`).get(lateBook), 'later files are still indexed');
+
+    // A second scan keeps the derived id stable.
+    await scannerMod.scanAllLibraries();
+    const again = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`).get(original) as { id: string };
+    assert.equal(again.id, atOriginal.id);
+  });
+
   it('reads 1x02, season-folder, absolute and dated episode names instead of collapsing them to S01E01 (COR-5)', async () => {
     const tv = path.join(MEDIA_DIR, 'TV');
     const files: Array<[string, number, number]> = [
