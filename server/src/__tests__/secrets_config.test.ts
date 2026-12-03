@@ -196,7 +196,7 @@ describe('SEC-21 TMDB credentials stay out of URLs; the agent token can be store
   });
 
   it('COR-13: reads a secrets.json that starts with a UTF-8 BOM and warns about one that does not parse', async () => {
-    fs.writeFileSync(SECRETS_FILE, `﻿${JSON.stringify({ tmdbApiKey: FAKE_V3_KEY, nodeName: 'bom-node' }, null, 2)}\r\n`);
+    fs.writeFileSync(SECRETS_FILE, `\uFEFF${JSON.stringify({ tmdbApiKey: FAKE_V3_KEY, nodeName: 'bom-node' }, null, 2)}\r\n`);
     await withEnv({ TMDB_API_KEY: undefined, TMDB_READ_ACCESS_TOKEN: undefined }, () => {
       const v = vault.getVault();
       assert.equal(v.tmdbApiKey, FAKE_V3_KEY);

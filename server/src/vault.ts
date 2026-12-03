@@ -38,7 +38,7 @@ export function readJson<T = Record<string, any>>(filePath: string): T | null {
     return null;
   }
   try {
-    return JSON.parse(text.replace(/^﻿/, '')) as T;
+    return JSON.parse(text.replace(/^\uFEFF/, '')) as T;
   } catch (err: any) {
     warnJsonOnce(filePath, `is not valid JSON and is ignored (${err?.message || err})`);
     return null;

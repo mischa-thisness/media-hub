@@ -738,13 +738,15 @@ def proxy_to_live_mcp(
     read_timeout = timeout if timeout is not None else _proxy_read_timeout(raw_line)
     try:
         parts = urllib.parse.urlsplit(target)
+        # Explicit default port: http.client would read the last ":1" of a bare IPv6 host such as [::1] as a port.
+        port = parts.port or (443 if parts.scheme == "https" else 80)
         if parts.scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                parts.hostname or "127.0.0.1", parts.port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
+                parts.hostname or "127.0.0.1", port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
             )
         else:
             conn = http.client.HTTPConnection(
-                parts.hostname or "127.0.0.1", parts.port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
+                parts.hostname or "127.0.0.1", port, timeout=min(PROXY_CONNECT_TIMEOUT_S, read_timeout)
             )
         path = (parts.path or "").rstrip("/") + "/mcp"
     except Exception:
@@ -1362,6 +1364,7 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
                     prox = proxy_to_live_mcp(
                         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mediahub_status", "arguments": {}}}),
                         token=self._upstream_token(),
+                        timeout=PROXY_DEFAULT_TIMEOUT_S,  # a status probe, not a long-running tool call
                     )
                     if prox and prox[0] == 200:
                         try:
@@ -1540,7 +1543,7 @@ def run_self_test() -> int:
             assert not _remote_token_matches("selftest_wrong_token")
             assert http_bind_error("0.0.0.0") is None
             # COR-13: a BOM (Windows PowerShell 5.1 Set-Content -Encoding UTF8) must not hide the secrets.
-            sec_file.write_text("﻿" + original_secrets, encoding="utf-8")
+            sec_file.write_text("\ufeff" + original_secrets, encoding="utf-8")
             assert _get_configured_remote_token() == "selftest_secret_tok_5678"
             assert _read_secrets_json().get("tmdbApiKey") == "selftest_secret_tmdb_1234"
             sec_file.write_text(original_secrets, encoding="utf-8")
