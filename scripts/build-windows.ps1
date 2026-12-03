@@ -196,6 +196,10 @@ if (-not $SkipInstall) {
         }
         Write-Host "==> Starting MediaHubDaemon scheduled task (hidden)..." -ForegroundColor Cyan
         Start-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+    } else {
+        # This script only updates an existing task; registering one is setup-windows.ps1's job (COR-38).
+        Write-Host "    No MediaHubDaemon logon task yet. To keep the server running at logon, run:" -ForegroundColor Yellow
+        Write-Host "    .\scripts\setup-windows.ps1 -RegisterDaemon" -ForegroundColor Yellow
     }
 }
 

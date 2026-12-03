@@ -120,7 +120,7 @@ if ($RegisterDaemon) {
     }
     $entry = Join-Path $ServerDir "dist\index.js"
     if (-not (Test-Path $entry)) {
-        throw "Could not find $entry. Run scripts\build-windows.ps1 first."
+        throw "Could not find $entry. Run scripts\build-windows.ps1 first, then run setup-windows.ps1 -RegisterDaemon again."
     }
 
     $exeCandidates = @(
@@ -129,7 +129,7 @@ if ($RegisterDaemon) {
     )
     $mediaHubExe = $exeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $mediaHubExe) {
-        throw "Could not find MediaHub.exe. Run scripts\build-windows.ps1 first so MediaHubDaemon can launch silently without a console window."
+        throw "Could not find MediaHub.exe. Run scripts\build-windows.ps1 first so MediaHubDaemon can launch silently without a console window, then run setup-windows.ps1 -RegisterDaemon again."
     }
 
     Write-Host "==> Registering silent logon Scheduled Task 'MediaHubDaemon'..." -ForegroundColor Cyan
@@ -160,3 +160,6 @@ if ($RegisterDaemon) {
 Write-Host ""
 Write-Host "==> Windows setup complete!" -ForegroundColor Green
 Write-Host "    Next: Add your TMDB API key to $SecretsFile, then run: .\scripts\build-windows.ps1"
+if (-not $RegisterDaemon) {
+    Write-Host "    After the build, run .\scripts\setup-windows.ps1 -RegisterDaemon to start the server at logon."
+}

@@ -251,11 +251,14 @@ chmod +x scripts/build-app.sh scripts/setup-macos.sh
 git clone https://github.com/mischa-thisness/media-hub.git
 cd media-hub
 
-# 1. First-time setup (creates Media folders & secrets.json template; add -InstallDeps for winget tools & -RegisterDaemon for logon task)
+# 1. First-time setup (creates Media folders & secrets.json template; -InstallDeps installs the winget tools)
 .\scripts\setup-windows.ps1 -InstallDeps
 
 # 2. Add your free TMDB API key to %LOCALAPPDATA%\MediaHub\secrets.json, then build & install MediaHub.exe:
 .\scripts\build-windows.ps1
+
+# 3. Optional, after the build: register the MediaHubDaemon logon task that keeps the server running
+.\scripts\setup-windows.ps1 -RegisterDaemon
 
 # Optional: self-contained bundle or ARM64 target
 .\scripts\build-windows.ps1 -SelfContained -Arch arm64
