@@ -60,40 +60,67 @@ export async function ensureImdbRatingsDataset(): Promise<void> {
       }
     });
 
-    const insert = db.prepare(`INSERT OR REPLACE INTO imdb_ratings (imdb_id, rating, votes) VALUES (?, ?, ?)`);
-    db.exec('BEGIN');
-    let n = 0;
+    // COR-8: parse the whole download into memory first. The database is one shared DatabaseSync, so
+    // a transaction left open across the `for await` below would make every other BEGIN in the daemon
+    // throw and pull unrelated writes into this import (and its ROLLBACK). Rows are written afterwards
+    // in short synchronous BEGIN…COMMIT batches with no await inside a transaction.
+    const ids: string[] = [];
+    const ratings: number[] = [];
+    const voteCounts: number[] = [];
     let headerSkipped = false;
     for await (const line of rl) {
       if (!headerSkipped) {
         headerSkipped = true;
         continue;
       }
-      const parts = line.split('\t');
+      const parts = line.split('	');
       if (parts.length < 3) continue;
       const votes = parseInt(parts[2], 10);
       if (!Number.isFinite(votes) || votes < 50) continue; // keeps ~450k real movies/shows, fast & compact!
       const rating = parseFloat(parts[1]);
       if (!Number.isFinite(rating)) continue;
-      insert.run(parts[0], rating, votes);
-      n++;
-      if (n % 25000 === 0) {
-        db.exec('COMMIT');
-        db.exec('BEGIN');
-      }
+      ids.push(parts[0]);
+      ratings.push(rating);
+      voteCounts.push(votes);
     }
     const failure = streamErr as Error | null;
     if (failure) throw failure;
-    db.exec('COMMIT');
+    const n = await writeImdbRatings(ids, ratings, voteCounts);
     db.prepare(`INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('imdb_ratings_synced_at', ?)`).run(String(Date.now()));
     console.log(`[MediaHub] IMDb ratings dataset loaded: ${n.toLocaleString()} titles indexed.`);
   } catch (err: any) {
-    try { db.exec('ROLLBACK'); } catch {}
     console.error('[MediaHub] IMDb dataset sync warning:', err?.message || err);
   } finally {
     idle.clear();
     imdbSyncRunning = false;
   }
+}
+
+const IMDB_WRITE_BATCH = 25_000;
+
+/**
+ * Writes parsed IMDb rows in synchronous batches. Each batch is a complete BEGIN…COMMIT with no await
+ * inside, so other code sharing the connection never runs while the transaction is open; the loop only
+ * yields to the event loop between batches. Exported for tests.
+ */
+export async function writeImdbRatings(ids: string[], ratings: number[], votes: number[]): Promise<number> {
+  const db = getDb();
+  const insert = db.prepare(`INSERT OR REPLACE INTO imdb_ratings (imdb_id, rating, votes) VALUES (?, ?, ?)`);
+  let written = 0;
+  for (let start = 0; start < ids.length; start += IMDB_WRITE_BATCH) {
+    const end = Math.min(ids.length, start + IMDB_WRITE_BATCH);
+    db.exec('BEGIN');
+    try {
+      for (let i = start; i < end; i++) insert.run(ids[i], ratings[i], votes[i]);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+    written = end;
+    if (end < ids.length) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return written;
 }
 
 export function lookupLocalImdbRating(imdbId: string | null | undefined): { rating: number; votes: number; url: string } | null {
