@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MediaHub PII & secret audit (standard library only).
 
-Scans the files Git tracks (or, outside a Git checkout, the working tree) for:
+Scans the files Git tracks plus new, not-ignored files (or, outside a Git checkout, the working tree) for:
   * personal data: real tailnet hostnames, Sonos RINCON ids, gmail addresses, user home paths;
   * secrets: well-known token formats (OpenAI, GitHub, AWS, Slack, Google, GitLab, private keys),
     high-entropy literals assigned to *KEY / *TOKEN / *SECRET / *PASSWORD names, and high-entropy
@@ -118,7 +118,7 @@ def scan_line(line: str) -> list[tuple[str, str]]:
 def candidate_files(root: str) -> list[str]:
     try:
         out = subprocess.run(
-            ['git', '-C', root, 'ls-files', '-z'], capture_output=True, check=True, timeout=60
+            ['git', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], capture_output=True, check=True, timeout=60
         ).stdout.decode('utf-8', errors='replace')
         files = [f for f in out.split('\0') if f]
         if files:
