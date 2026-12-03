@@ -38,13 +38,14 @@ final class HubClient: ObservableObject {
         didSet { UserDefaults.standard.set(preferInfuse, forKey: "mediahub_prefer_infuse") }
     }
 
+    /// This Apple TV's own scoped access token, issued by the hub at PIN pairing (stored in the Keychain).
     private var tvToken: String = ""
-    private var peerToken: String = ""
     private let session: URLSession
     private let decoder = JSONDecoder()
 
     private static let kTvToken = "tv_token"
-    private static let kPeerToken = "peer_token"
+    /// Builds before per-device TV tokens stored the hub's shared peer token here; it is deleted on launch.
+    private static let kLegacyPeerToken = "peer_token"
     private static let kHubsJson = "hubs_json"
 
     init() {
@@ -57,8 +58,10 @@ final class HubClient: ObservableObject {
         restoreSavedCredentials()
     }
 
+    /// The bearer token sent to every hub. A hub other than the one the TV paired with accepts it only after
+    /// `npm run tokens -- export` / `import` (see tvos/MediaHubTV/README.md) or a separate PIN pairing.
     var effectiveToken: String {
-        !peerToken.isEmpty ? peerToken : tvToken
+        tvToken
     }
 
     func showToast(_ message: String) {
@@ -101,11 +104,12 @@ final class HubClient: ObservableObject {
 
     private func restoreSavedCredentials() {
         tvToken = KeychainStore.load(forKey: Self.kTvToken) ?? ""
-        peerToken = KeychainStore.load(forKey: Self.kPeerToken) ?? ""
+        // Never keep the hub's shared peer token that older builds received at pairing.
+        KeychainStore.delete(forKey: Self.kLegacyPeerToken)
         if let raw = UserDefaults.standard.data(forKey: Self.kHubsJson),
            let saved = try? decoder.decode([TvHubDescriptor].self, from: raw),
            !saved.isEmpty,
-           (!tvToken.isEmpty || !peerToken.isEmpty) {
+           !tvToken.isEmpty {
             hubs = saved
             isPaired = true
             Task { await reconnectBestHub() }
@@ -114,10 +118,9 @@ final class HubClient: ObservableObject {
 
     func unpair() {
         KeychainStore.delete(forKey: Self.kTvToken)
-        KeychainStore.delete(forKey: Self.kPeerToken)
+        KeychainStore.delete(forKey: Self.kLegacyPeerToken)
         UserDefaults.standard.removeObject(forKey: Self.kHubsJson)
         tvToken = ""
-        peerToken = ""
         hubs = []
         activeHub = nil
         activeBaseURL = ""
@@ -153,10 +156,6 @@ final class HubClient: ObservableObject {
 
         tvToken = token
         KeychainStore.save(token, forKey: Self.kTvToken)
-        if let pt = parsed.peerToken, !pt.isEmpty {
-            peerToken = pt
-            KeychainStore.save(pt, forKey: Self.kPeerToken)
-        }
 
         var pairedHubs = parsed.hubs ?? []
         if pairedHubs.isEmpty {
@@ -552,9 +551,11 @@ final class HubClient: ObservableObject {
     ) async {
         do {
             let enc = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
-            var infoPath = "/api/hub/tv/stream/\(enc)/info?token=\(effectiveToken)"
+            // JSON requests carry the token in the Authorization header only; it is added to the
+            // query string just for the media URLs AVPlayer fetches (buildFullURL).
+            var infoPath = "/api/hub/tv/stream/\(enc)/info"
             if let audioIndex {
-                infoPath += "&audio=\(audioIndex)"
+                infoPath += "?audio=\(audioIndex)"
             }
             let info: TvStreamInfo = try await requestJSON(infoPath)
 
@@ -568,9 +569,9 @@ final class HubClient: ObservableObject {
                 for ownerBase in ownerCandidates {
                     if await probeHealth(baseURL: ownerBase) {
                         let encRemote = remoteId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? remoteId
-                        var remoteInfoPath = "/api/hub/tv/stream/\(encRemote)/info?token=\(effectiveToken)"
+                        var remoteInfoPath = "/api/hub/tv/stream/\(encRemote)/info"
                         if let audioIndex {
-                            remoteInfoPath += "&audio=\(audioIndex)"
+                            remoteInfoPath += "?audio=\(audioIndex)"
                         }
                         if let directInfo: TvStreamInfo = try? await performRequest(
                             baseURL: ownerBase,

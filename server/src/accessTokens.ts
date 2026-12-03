@@ -67,6 +67,16 @@ export const LEGACY_TOKEN_SCOPES: AccessScope[] = [
 
 export const LEGACY_IDENTITY_ID = 'legacy-shared';
 
+/**
+ * Scopes of a token issued to a PIN-paired Apple TV (tvPairing.ts): browse, play and queue downloads,
+ * never `client:admin` or any peer scope. Each TV gets its own token in this store, so `npm run tokens`
+ * lists, exports and revokes it like any other device token.
+ */
+export const TV_TOKEN_SCOPES: AccessScope[] = ['client:read', 'client:playback', 'client:download'];
+
+/** Where a token came from. `tv-pairing`: issued by the Apple TV PIN flow (may also be read from ?token=). */
+export type AccessTokenOrigin = 'tv-pairing';
+
 export interface AccessTokenRecord {
   id: string;
   name: string;
@@ -78,6 +88,12 @@ export interface AccessTokenRecord {
   /** State-changing peer requests must carry a valid timestamp + nonce + HMAC signature. */
   requireSignature?: boolean;
   disabled?: boolean;
+  origin?: AccessTokenOrigin;
+  /**
+   * `raw`: the token predates the `mh?_<id>_<secret>` format (an Apple TV paired before tokens moved into
+   * this store, see tvPairing.ts) and is matched by its hash alone.
+   */
+  format?: 'raw';
 }
 
 export interface AccessIdentity {
@@ -87,10 +103,13 @@ export interface AccessIdentity {
   scopes: ReadonlySet<AccessScope>;
   legacy: boolean;
   requireSignature: boolean;
+  origin?: AccessTokenOrigin;
 }
 
 const SECRETS_FILE = path.join(MEDIAHUB_DIR, 'secrets.json');
 const TOKEN_RE = /^mh([pd])_([0-9a-f]{12})_([A-Za-z0-9_-]{43})$/;
+/** Pre-store Apple TV tokens: 32 random bytes as hex. */
+const RAW_TOKEN_RE = /^[0-9a-f]{64}$/;
 
 export function isAccessScope(val: unknown): val is AccessScope {
   return typeof val === 'string' && (ACCESS_SCOPES as readonly string[]).includes(val);
@@ -152,6 +171,20 @@ function normalizeRecord(raw: any): AccessTokenRecord | null {
     createdAt: Number(raw.createdAt ?? 0) || 0,
     requireSignature: raw.requireSignature === true,
     disabled: raw.disabled === true,
+    ...(raw.origin === 'tv-pairing' ? { origin: 'tv-pairing' as const } : {}),
+    ...(raw.format === 'raw' ? { format: 'raw' as const } : {}),
+  };
+}
+
+function identityFromRecord(rec: AccessTokenRecord): AccessIdentity {
+  return {
+    id: rec.id,
+    name: rec.name,
+    kind: rec.kind,
+    scopes: new Set(rec.scopes),
+    legacy: false,
+    requireSignature: Boolean(rec.requireSignature),
+    ...(rec.origin ? { origin: rec.origin } : {}),
   };
 }
 
@@ -231,17 +264,18 @@ export function authenticateAccessToken(token: string): AccessIdentity | null {
     const rec = store.records.find((r) => r.id === m[2]);
     // Always run one comparison so a missing id costs the same as a wrong secret.
     const matches = timingSafeHashEqual(presented, rec?.hash ?? hashAccessToken(''));
-    if (rec && matches && !rec.disabled && rec.scopes.length > 0) {
-      return {
-        id: rec.id,
-        name: rec.name,
-        kind: rec.kind,
-        scopes: new Set(rec.scopes),
-        legacy: false,
-        requireSignature: Boolean(rec.requireSignature),
-      };
+    if (rec && matches && !rec.disabled && rec.scopes.length > 0 && rec.format !== 'raw') {
+      return identityFromRecord(rec);
     }
     if (rec) return null;
+  } else if (RAW_TOKEN_RE.test(token)) {
+    // Apple TV tokens issued before they moved into this store: compare against every raw-format hash.
+    let found: AccessTokenRecord | null = null;
+    for (const rec of store.records) {
+      if (rec.format !== 'raw') continue;
+      if (timingSafeHashEqual(presented, rec.hash) && !found) found = rec;
+    }
+    if (found) return !found.disabled && found.scopes.length > 0 ? identityFromRecord(found) : null;
   }
 
   if (store.legacyToken && store.legacyScopes.length > 0) {
@@ -261,11 +295,42 @@ export function authenticateAccessToken(token: string): AccessIdentity | null {
 
 const IDENTITY = Symbol.for('mediahub.accessIdentity');
 
+/**
+ * GET/HEAD media fetches where tvOS AVPlayer (HLS variant playlists, segments, WebVTT) and AsyncImage
+ * cannot attach an Authorization header. Only these paths read a `?token=` query parameter, and only an
+ * Apple TV token (origin `tv-pairing`) is accepted from it; every other credential must use the header.
+ */
+const QUERY_TOKEN_PREFIXES = ['/api/hub/tv/hls/', '/api/hub/file/', '/api/hub/sub/', '/api/hub/thumb/'];
+
+/** The `?token=` value of a GET/HEAD media fetch, or '' when this request may not carry one. */
+export function extractMediaQueryToken(req: IncomingMessage): string {
+  if (!isReadMethod(req.method)) return '';
+  const rawUrl = String((req as any).originalUrl ?? req.url ?? '');
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, 'http://mediahub.invalid');
+  } catch {
+    return '';
+  }
+  const p = normalizePath(parsed.pathname);
+  if (!p || !QUERY_TOKEN_PREFIXES.some((pre) => p.startsWith(pre))) return '';
+  const values = parsed.searchParams.getAll('token');
+  return values.length === 1 ? values[0].trim() : '';
+}
+
 /** Authenticates the request's bearer token once and caches the result on the request object. */
 export function resolveRequestIdentity(req: IncomingMessage): AccessIdentity | null {
   const cached = (req as any)[IDENTITY] as AccessIdentity | null | undefined;
   if (cached !== undefined) return cached;
-  const identity = authenticateAccessToken(extractBearerToken(req));
+  let identity: AccessIdentity | null = null;
+  const bearer = extractBearerToken(req);
+  if (bearer) {
+    identity = authenticateAccessToken(bearer);
+  } else {
+    const queryToken = extractMediaQueryToken(req);
+    const candidate = queryToken ? authenticateAccessToken(queryToken) : null;
+    identity = candidate && candidate.origin === 'tv-pairing' ? candidate : null;
+  }
   (req as any)[IDENTITY] = identity;
   return identity;
 }
@@ -500,6 +565,7 @@ export function issueAccessToken(opts: {
   kind: AccessTokenKind;
   scopes?: AccessScope[];
   requireSignature?: boolean;
+  origin?: AccessTokenOrigin;
 }): { token: string; record: Omit<AccessTokenRecord, 'hash'> } {
   const name = String(opts.name || '').trim().slice(0, 80);
   if (!name) throw new Error('A token needs a name (the device or hub it is for).');
@@ -524,6 +590,7 @@ export function issueAccessToken(opts: {
     createdAt: Date.now(),
     // Hubs sign every request; the Android app does not, so device tokens never require it.
     requireSignature: opts.kind === 'peer' ? opts.requireSignature !== false : false,
+    ...(opts.origin ? { origin: opts.origin } : {}),
   };
   secrets.accessTokens = [...list, record];
   writeSecretsObject(secrets);
@@ -538,7 +605,9 @@ export function rotateAccessToken(idOrName: string): { token: string; record: Om
   const existing = idx >= 0 ? normalizeRecord(list[idx]) : null;
   if (!existing) throw new Error(`No token with id or name "${idOrName}".`);
   const token = generateToken(existing.kind, existing.id);
-  const record: AccessTokenRecord = { ...existing, hash: hashAccessToken(token), createdAt: Date.now(), disabled: false };
+  // A rotated raw-format (pre-store Apple TV) token becomes a normal `mhd_` token.
+  const { format: _format, ...rest } = existing;
+  const record: AccessTokenRecord = { ...rest, hash: hashAccessToken(token), createdAt: Date.now(), disabled: false };
   list[idx] = record;
   secrets.accessTokens = list;
   writeSecretsObject(secrets);
@@ -589,6 +658,42 @@ export function importAccessTokenRecord(raw: unknown): Omit<AccessTokenRecord, '
   writeSecretsObject(secrets);
   const { hash: _hash, ...publicRecord } = record;
   return publicRecord;
+}
+
+/**
+ * Moves an already-hashed token that predates the `mh?_` format into this store (used once per paired
+ * Apple TV by tvPairing.ts). Only the SHA-256 hash is ever known here. Returns false when the id exists.
+ */
+export function adoptRawTokenHash(opts: {
+  id: string;
+  name: string;
+  sha256Hex: string;
+  scopes: AccessScope[];
+  origin?: AccessTokenOrigin;
+  createdAt?: number;
+}): boolean {
+  const id = String(opts.id || '').trim().toLowerCase();
+  const hex = String(opts.sha256Hex || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{12}$/.test(id) || !/^[0-9a-f]{64}$/.test(hex)) throw new Error('Invalid raw token record.');
+  const secrets = readSecretsObject();
+  const list: any[] = Array.isArray(secrets.accessTokens) ? secrets.accessTokens : [];
+  if (list.some((r) => String(r?.id ?? '').toLowerCase() === id)) return false;
+  let name = String(opts.name || id).trim().slice(0, 80) || id;
+  if (list.some((r) => String(r?.name ?? '').trim().toLowerCase() === name.toLowerCase())) name = `${name.slice(0, 66)} (${id})`;
+  const record: AccessTokenRecord = {
+    id,
+    name,
+    kind: 'device',
+    scopes: Array.from(new Set(opts.scopes.filter(isAccessScope))),
+    hash: `sha256:${hex}`,
+    createdAt: Number(opts.createdAt) || Date.now(),
+    requireSignature: false,
+    format: 'raw',
+    ...(opts.origin ? { origin: opts.origin } : {}),
+  };
+  secrets.accessTokens = [...list, record];
+  writeSecretsObject(secrets);
+  return true;
 }
 
 /** Removes the legacy shared `peerToken` from secrets.json. Returns false when there was none. */

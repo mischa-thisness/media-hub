@@ -28,7 +28,7 @@ struct TvPairingResponse: Codable {
     let ok: Bool
     let deviceId: String?
     let token: String?
-    let peerToken: String?
+    let tokenId: String?
     let hubs: [TvHubDescriptor]?
     let nodeName: String?
     let nodeLabel: String?

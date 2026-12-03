@@ -50,11 +50,12 @@ import { scanAllLibraries, startLibraryWatcher } from './scanner.js';
 import { cleanupTorrentIndexQuality, getTorrentIndexStats, syncTorrentIndex } from './torrentIndex.js';
 import { refreshPublicTrackers } from './trackers.js';
 import {
+  ensureTvTables,
   getTvLanPort,
-  hasValidTvBearerToken,
   isPrivateLanHostHeader,
   isPrivateLanOrTailnetIp,
   listPairedTvDevices,
+  noteTvDeviceSeen,
   startTvDiscoveryBeacon,
 } from './tvPairing.js';
 import { getPeerListenerSettings, getVault, MEDIAHUB_DIR } from './vault.js';
@@ -78,30 +79,15 @@ function isAllowedOrigin(originHeader: string | undefined): boolean {
 
 const BODY_SHA256 = Symbol.for('mediahub.bodySha256');
 const GATE_CALLER = Symbol.for('mediahub.gateCaller');
-const TV_CREDENTIAL = Symbol.for('mediahub.tvCredential');
 
 /**
- * PIN-paired Apple TV (MediaHubTV) tokens live in their own store (tvPairing.ts), not in secrets.json.
- * Inside the access gate they are held to the same scope model as every other token: the read-only
- * client API, playback state and download queueing, plus the TV's own /api/hub/tv/* routes. They never
- * carry `client:admin` or any peer scope.
+ * A PIN-paired Apple TV holds its own access token (accessTokens.ts, origin `tv-pairing`, TV_TOKEN_SCOPES),
+ * so it is resolved and scope-checked like every other device token. On the private-LAN TV bridge only
+ * such a TV token, or the legacy shared token while it is still active (Apple TV builds from before
+ * per-device TV tokens), is accepted.
  */
-const TV_DEVICE_IDENTITY: AccessIdentity = {
-  id: 'tv-device',
-  name: 'paired Apple TV',
-  kind: 'device',
-  scopes: new Set<AccessScope>(['client:read', 'client:playback', 'client:download']),
-  legacy: false,
-  requireSignature: false,
-};
-
-/** True when the request carries a credential the Apple TV bridge accepts (checked once per request). */
-function hasTvCredential(req: express.Request): boolean {
-  const cached = (req as any)[TV_CREDENTIAL] as boolean | undefined;
-  if (cached !== undefined) return cached;
-  const ok = hasValidTvBearerToken(req);
-  (req as any)[TV_CREDENTIAL] = ok;
-  return ok;
+function isLanTvIdentity(identity: AccessIdentity | null): boolean {
+  return Boolean(identity && (identity.origin === 'tv-pairing' || identity.legacy));
 }
 
 /**
@@ -158,14 +144,13 @@ export function createApp() {
     const agentRoute = isAgentRoutePath(routePath);
     const peerRemoteRoute = isPeerRemoteRoutePath(routePath);
     const clientRoute = !peerRemoteRoute && !agentRoute;
-    // Per-device / per-peer token (or the reduced-scope legacy shared token); null when absent or unknown.
-    // A PIN-paired Apple TV token is admitted below, on the client API only, as TV_DEVICE_IDENTITY.
-    let identity = resolveRequestIdentity(req);
+    // Per-device / per-peer token (a PIN-paired Apple TV's included) or the reduced-scope legacy shared
+    // token; null when absent or unknown.
+    const identity = resolveRequestIdentity(req);
 
     if (peerSurface) {
       // Dedicated peer listener: nothing is ever local, a bearer token is mandatory on every request,
       // and only /api/hub/peer/remote/* is served unless the native-client API was explicitly enabled.
-      if (!identity && peerSurface.clientApi && clientRoute && hasTvCredential(req)) identity = TV_DEVICE_IDENTITY;
       if (!identity) {
         res.setHeader('WWW-Authenticate', 'Bearer realm="MediaHub Peer Mesh"');
         res.status(401).json({ error: 'Valid Peer-Mesh Bearer token required' });
@@ -208,8 +193,7 @@ export function createApp() {
         // over tailnet-only .ts.net HTTPS (the Android app's device token, a paired Apple TV), or on the
         // private-LAN TV bridge for a credential that bridge accepts.
         const tailnetClientRoute = clientRoute && isTailscaleHostHeader(req.headers.host);
-        const lanTvClientRoute = clientRoute && fromPrivateLan && hasTvCredential(req);
-        if (!identity && (tailnetClientRoute || lanTvClientRoute) && hasTvCredential(req)) identity = TV_DEVICE_IDENTITY;
+        const lanTvClientRoute = clientRoute && fromPrivateLan && isLanTvIdentity(identity);
         if (!identity || (!peerRemoteRoute && !tailnetClientRoute && !lanTvClientRoute)) {
           res.status(403).json({ error: 'Forbidden: non-local request without valid credentials' });
           return;
@@ -230,6 +214,7 @@ export function createApp() {
       }
     }
     (req as any)[GATE_CALLER] = identity;
+    if (identity?.origin === 'tv-pairing' && !local) noteTvDeviceSeen(identity.id, req.socket?.remoteAddress);
 
     // Audit trail: which identity made each state-changing token-authenticated request.
     if (identity && (!local || peerRemoteRoute) && req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
@@ -347,6 +332,8 @@ export function createApp() {
 
   // Boot vault secrets
   getVault();
+  // Paired Apple TV table; moves TVs paired before per-device TV tokens into the access-token store.
+  ensureTvTables();
 
   // Health check
   app.get('/api/hub/health', (_req, res) => {

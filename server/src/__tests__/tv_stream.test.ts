@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -11,9 +12,16 @@ process.env.NODE_ENV = 'test';
 process.env.MEDIAHUB_DATA_DIR = tmpDir;
 process.env.MEDIAHUB_MEDIA_ROOT = path.join(tmpDir, 'Media');
 process.env.MEDIAHUB_DOWNLOADS_ROOT = path.join(tmpDir, 'Downloads');
-process.env.MEDIAHUB_PEER_TOKEN = 'test-tv-peer-token-1234567890abcdef';
+// The hub still has the legacy shared token: it must never be handed to a TV or accepted from ?token=.
+const LEGACY_PEER_TOKEN = 'test-tv-peer-token-1234567890abcdef';
+process.env.MEDIAHUB_PEER_TOKEN = LEGACY_PEER_TOKEN;
 fs.mkdirSync(path.join(tmpDir, 'Media', 'Movies'), { recursive: true });
 fs.mkdirSync(path.join(tmpDir, 'Downloads'), { recursive: true });
+const SECRETS_FILE = path.join(tmpDir, 'secrets.json');
+
+// An Apple TV paired by an older build: raw 64-hex token, only its SHA-256 stored in tv_devices.
+const OLD_TV_ID = 'tv_00aa11bb22cc';
+const OLD_TV_TOKEN = 'ab'.repeat(32);
 
 describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remux Suite', () => {
   let server: http.Server;
@@ -47,7 +55,34 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     });
   }
 
+  /** Starts a PIN locally and claims it the way the Apple TV does on the LAN bridge. */
+  async function pairTv(deviceName: string): Promise<any> {
+    const startRes = await fetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
+    assert.equal(startRes.status, 200);
+    const { pin } = (await startRes.json()) as any;
+    const claimRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
+      body: JSON.stringify({ pin, deviceName }),
+    });
+    assert.equal(claimRes.status, 200);
+    return claimRes.json();
+  }
+
   before(async () => {
+    // Seed the pre-upgrade tv_devices row before the app starts (the move into the token store runs at startup).
+    const preDb = await import('../db.js');
+    preDb.getDb().exec(`
+      CREATE TABLE IF NOT EXISTS tv_devices (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, model TEXT DEFAULT '', token_hash TEXT UNIQUE NOT NULL,
+        paired_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, remote_ip TEXT DEFAULT ''
+      );
+    `);
+    preDb
+      .getDb()
+      .prepare(`INSERT INTO tv_devices (id, name, model, token_hash, paired_at, last_seen_at, remote_ip) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(OLD_TV_ID, 'Den', 'AppleTV11,1', crypto.createHash('sha256').update(OLD_TV_TOKEN).digest('hex'), 1000, 1000, '');
+
     const [{ createApp }, tp, ts, db] = await Promise.all([
       import('../index.js'),
       import('../tvPairing.js'),
@@ -93,6 +128,35 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(tvPairingMod.isPrivateLanOrTailnetIp('203.0.113.5'), false);
   });
 
+  it('SEC-3: moves a TV paired by an older build into the token store without re-pairing', async () => {
+    const lan = { Host: '192.168.1.50:3101' };
+    const raw = fs.readFileSync(SECRETS_FILE, 'utf8');
+    assert.equal(raw.includes(OLD_TV_TOKEN), false);
+    const rec = JSON.parse(raw).accessTokens.find((r: any) => r.id === OLD_TV_ID.slice(3));
+    assert.equal(rec.origin, 'tv-pairing');
+    assert.equal(rec.format, 'raw');
+    assert.deepEqual(rec.scopes, ['client:read', 'client:playback', 'client:download']);
+    const row = dbMod.getDb().prepare(`SELECT token_hash FROM tv_devices WHERE id = ?`).get(OLD_TV_ID) as any;
+    assert.equal(row.token_hash, `moved:${OLD_TV_ID.slice(3)}`);
+
+    const listed = tvPairingMod.listPairedTvDevices();
+    assert.deepEqual(listed.map((d) => [d.id, d.name, d.model]), [[OLD_TV_ID, 'Den', 'AppleTV11,1']]);
+
+    // The old token keeps working with TV scopes, and is now refused for admin routes like any device token.
+    const ok = await rawReq({ path: '/api/hub/tv/hubs', headers: { ...lan, Authorization: `Bearer ${OLD_TV_TOKEN}` } });
+    assert.equal(ok.status, 200);
+    const admin = await rawReq({ method: 'POST', path: '/api/hub/library/scan', headers: { ...lan, Authorization: `Bearer ${OLD_TV_TOKEN}` } });
+    assert.equal(admin.status, 403);
+
+    // Revoking it with the token CLI unpairs it (no restart, no TV-specific step).
+    const { runTokenCli } = await import('../tokenCli.js');
+    assert.equal(runTokenCli(['revoke', OLD_TV_ID.slice(3)]).code, 0);
+    assert.equal(tvPairingMod.listPairedTvDevices().length, 0);
+    const gone = await rawReq({ path: '/api/hub/tv/hubs', headers: { ...lan, Authorization: `Bearer ${OLD_TV_TOKEN}` } });
+    assert.equal(gone.status, 403);
+    assert.equal(tvPairingMod.revokeTvDevice(OLD_TV_ID), true); // drops the leftover metadata row
+  });
+
   it('completes 6-digit PIN pairing, enforces single-use PIN, authenticates LAN requests, and revokes devices', async () => {
     // 1. Start pairing from local desktop
     const startRes = await fetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
@@ -117,8 +181,23 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(okRes.status, 200);
     const claim: any = await okRes.json();
     assert.equal(claim.ok, true);
-    assert.ok(claim.token && claim.token.length === 64);
     assert.ok(Array.isArray(claim.hubs) && claim.hubs.length >= 1);
+
+    // 3b. SEC-3: the TV gets its own scoped token from the access-token store, never the shared peerToken.
+    assert.match(claim.token, /^mhd_[0-9a-f]{12}_[A-Za-z0-9_-]{43}$/);
+    assert.equal(claim.deviceId, `tv_${claim.tokenId}`);
+    assert.equal('peerToken' in claim, false);
+    assert.equal(JSON.stringify(claim).includes(LEGACY_PEER_TOKEN), false);
+    const secretsRaw = fs.readFileSync(SECRETS_FILE, 'utf8');
+    assert.equal(secretsRaw.includes(claim.token), false);
+    const rec = JSON.parse(secretsRaw).accessTokens.find((r: any) => r.id === claim.tokenId);
+    assert.match(rec.hash, /^sha256:[0-9a-f]{64}$/);
+    assert.equal(rec.origin, 'tv-pairing');
+    assert.deepEqual(rec.scopes, ['client:read', 'client:playback', 'client:download']);
+    assert.deepEqual(
+      tvPairingMod.listPairedTvDevices().map((d) => [d.id, d.name, d.tokenId]),
+      [[claim.deviceId, 'Living Room', claim.tokenId]]
+    );
 
     // 4. Replaying same PIN fails (single-use)
     const replayRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
@@ -160,6 +239,23 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     const tvRelayed = await rawReq({ path: '/api/hub/library?tab=video', headers: { ...tvLan, 'X-Forwarded-For': '203.0.113.7' } });
     assert.equal(tvRelayed.status, 403);
 
+    // 5c. ?token= is read only on GET media fetches, and only for a TV token.
+    const lanOnly = { Host: '192.168.1.50:3101' };
+    const q = (tok: string) => `token=${encodeURIComponent(tok)}`;
+    const thumbTv = await rawReq({ path: `/api/hub/thumb/none.jpg?${q(claim.token)}`, headers: lanOnly });
+    assert.notEqual(thumbTv.status, 403);
+    assert.notEqual(thumbTv.status, 401);
+    for (const [label, reqPath, method] of [
+      ['TV token, JSON route', `/api/hub/library?tab=video&${q(claim.token)}`, 'GET'],
+      ['TV token, stream info', `/api/hub/tv/stream/x/info?${q(claim.token)}`, 'GET'],
+      ['TV token, write', `/api/hub/tv/hls/0123456789abcdef?${q(claim.token)}`, 'DELETE'],
+      ['legacy token, media route', `/api/hub/thumb/none.jpg?${q(LEGACY_PEER_TOKEN)}`, 'GET'],
+      ['legacy token, HLS', `/api/hub/tv/hls/x/master.m3u8?${q(LEGACY_PEER_TOKEN)}`, 'GET'],
+    ] as const) {
+      const res = await rawReq({ method, path: reqPath, headers: lanOnly });
+      assert.equal(res.status, 403, label);
+    }
+
     // 6. Revoke device immediately invalidates token
     const delRes = await fetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, {
       method: 'DELETE',
@@ -170,6 +266,15 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
       headers: { Host: '192.168.1.50:3101', Authorization: `Bearer ${claim.token}` },
     });
     assert.equal(afterRevoke.status, 403);
+    assert.equal(tvPairingMod.listPairedTvDevices().length, 0);
+    const stillThere = JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8')).accessTokens.some((r: any) => r.id === claim.tokenId);
+    assert.equal(stillThere, false);
+
+    // Revoking only ever touches TV tokens: an id that is not a TV's is left alone.
+    const { issueAccessToken, listAccessTokens } = await import('../accessTokens.js');
+    const phone = issueAccessToken({ name: 'tv-test-phone', kind: 'device' });
+    assert.equal(tvPairingMod.revokeTvDevice(`tv_${phone.record.id}`), false);
+    assert.equal(listAccessTokens().some((t) => t.id === phone.record.id), true);
   });
 
   it('converts SRT subtitles to shifted WebVTT and picks lossless HLS remux for MKV / direct for clean MP4', () => {
@@ -266,9 +371,10 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
        VALUES ('mov_tv_hls_test', 'movie', 'Sample Test', 'sample test', ?, 2, ?, ?)`
     ).run(mkvPath, JSON.stringify([{ label: 'English', path: srtPath }]), Date.now());
 
-    const tok = process.env.MEDIAHUB_PEER_TOKEN!;
+    const hlsTv = await pairTv('HLS Test TV');
+    const tok = hlsTv.token as string;
     const infoRes = await fetch(`${baseUrl}/api/hub/tv/stream/mov_tv_hls_test/info?token=${encodeURIComponent(tok)}`, {
-      headers: { Host: '192.168.1.50:3101' },
+      headers: { Host: '192.168.1.50:3101', Authorization: `Bearer ${tok}` },
     });
     assert.equal(infoRes.status, 200);
     const info: any = await infoRes.json();
@@ -308,6 +414,7 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
       headers: { Host: '192.168.1.50:3101', Authorization: `Bearer ${tok}` },
     });
     assert.equal(stopRes.status, 200);
+    assert.equal(tvPairingMod.revokeTvDevice(hlsTv.deviceId), true);
   });
 
   it('enforces Top Shelf paired-TV gate, validates trailer keys, and exposes audioTracks metadata', async () => {

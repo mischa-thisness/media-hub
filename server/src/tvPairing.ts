@@ -1,21 +1,44 @@
 import { spawn, type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import dgram from 'dgram';
-import type { Request } from 'express';
 import net from 'net';
 import os from 'os';
+import {
+  adoptRawTokenHash,
+  issueAccessToken,
+  listAccessTokens,
+  revokeAccessToken,
+  TV_TOKEN_SCOPES,
+} from './accessTokens.js';
 import { getDb } from './db.js';
 import { getPeerTvLanUrl } from './peerMesh.js';
-import { getPeerToken, getVault } from './vault.js';
+import { getVault } from './vault.js';
+
+// ============================================================
+// Apple TV pairing (SEC-3)
+//
+// A successful PIN claim issues the TV its OWN scoped access token in the same store as every other
+// device token (accessTokens.ts, secrets.json `accessTokens`, hash only): TV_TOKEN_SCOPES, origin
+// `tv-pairing`. The hub's shared legacy peerToken is never handed out. The `tv_devices` table keeps only
+// display metadata (name, model, last seen); device id `tv_<token id>`. TVs paired before this change
+// (raw 64-hex tokens hashed in tv_devices) are moved into the token store once at startup, so they keep
+// working without re-pairing and can then be listed, exported and revoked with `npm run tokens`.
+// ============================================================
 
 export interface TvDeviceRecord {
   id: string;
+  /** Id of the device's access token (`npm run tokens -- revoke <tokenId>` also unpairs it). */
+  tokenId: string;
   name: string;
   model: string;
   pairedAt: number;
   lastSeenAt: number;
   remoteIp: string;
 }
+
+/** tv_devices.token_hash value once the credential lives in the access-token store. */
+const MOVED_PREFIX = 'moved:';
+const LAST_SEEN_WRITE_MS = 60_000;
 
 export interface TvHubDescriptor {
   role: 'primary' | 'failover';
@@ -37,6 +60,8 @@ const PIN_TTL_MS = 5 * 60_000;
 const MAX_PIN_ATTEMPTS = 5;
 
 let tvTablesReady = false;
+let legacyTvTokensMigrated = false;
+const lastSeenWrites = new Map<string, number>();
 let pendingPin: PendingPin | null = null;
 let discoverySocket: dgram.Socket | null = null;
 let bonjourChild: ChildProcess | null = null;
@@ -71,10 +96,40 @@ export function ensureTvTables(): void {
     );
   `);
   tvTablesReady = true;
+  migrateLegacyTvTokens();
 }
 
-function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+/**
+ * Upgrade path for TVs paired before tokens moved into the access-token store: their 64-hex token's SHA-256
+ * is copied into secrets.json `accessTokens` (format `raw`, TV scopes) under the device's own id, and the
+ * table keeps only a marker. Runs once per process; a failed write is retried on the next start.
+ */
+function migrateLegacyTvTokens(): void {
+  if (legacyTvTokensMigrated) return;
+  legacyTvTokensMigrated = true;
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT id, name, token_hash, paired_at FROM tv_devices WHERE token_hash NOT LIKE '${MOVED_PREFIX}%'`)
+    .all() as Array<{ id: string; name: string; token_hash: string; paired_at: number }>;
+  for (const row of rows) {
+    const m = /^tv_([0-9a-f]{12})$/.exec(String(row.id));
+    const hash = String(row.token_hash || '').toLowerCase();
+    if (!m || !/^[0-9a-f]{64}$/.test(hash)) continue;
+    try {
+      adoptRawTokenHash({
+        id: m[1],
+        name: `Apple TV: ${String(row.name || 'Apple TV').slice(0, 50)}`,
+        sha256Hex: hash,
+        scopes: TV_TOKEN_SCOPES,
+        origin: 'tv-pairing',
+        createdAt: Number(row.paired_at) || Date.now(),
+      });
+      db.prepare(`UPDATE tv_devices SET token_hash = ? WHERE id = ?`).run(`${MOVED_PREFIX}${m[1]}`, row.id);
+    } catch (e: any) {
+      legacyTvTokensMigrated = false;
+      console.warn(`[MediaHub] Could not move paired Apple TV ${row.id} into the access-token store: ${e?.message || e}`);
+    }
+  }
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -211,55 +266,33 @@ export function buildTvHubDescriptors(): TvHubDescriptor[] {
   return [selfHub, ...peerHubs];
 }
 
-export function extractTvRequestToken(req: Request): string {
-  const auth = String(req.headers.authorization || '').trim();
-  if (/^Bearer\s+/i.test(auth)) {
-    return auth.replace(/^Bearer\s+/i, '').trim();
+/**
+ * Records that a paired TV's token was used (shown in the desktop TV panel). Throttled to one write per
+ * device per minute so HLS segment fetches do not turn into database writes.
+ */
+export function noteTvDeviceSeen(tokenId: string, rawIp: string | undefined | null): void {
+  const now = Date.now();
+  const prev = lastSeenWrites.get(tokenId) ?? 0;
+  if (now - prev < LAST_SEEN_WRITE_MS) return;
+  lastSeenWrites.set(tokenId, now);
+  try {
+    ensureTvTables();
+    getDb()
+      .prepare(`UPDATE tv_devices SET last_seen_at = ?, remote_ip = ? WHERE id = ?`)
+      .run(now, normalizeRemoteIp(rawIp), `tv_${tokenId}`);
+  } catch {
+    // non-fatal
   }
-  // Allow query token ONLY on GET/HEAD media/HLS/thumb/subtitle fetches where AVPlayer/AsyncImage cannot always attach headers
-  if (req.method === 'GET' || req.method === 'HEAD') {
-    const qTok = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-    if (qTok && /^\/api\/hub\/(tv\/hls\/|tv\/stream\/|file\/|sub\/|thumb\/)/.test(req.path)) {
-      return qTok;
-    }
-  }
-  return '';
 }
 
-export function hasValidTvBearerToken(req: Request): boolean {
-  const tok = extractTvRequestToken(req);
-  if (!tok || tok.length < 16) return false;
-
-  // 1. Accept shared Peer-Mesh Bearer token (enables seamless dual-hub Primary <-> Failover routing!)
-  const peerTok = getPeerToken();
-  if (peerTok && timingSafeEqualStr(tok, peerTok)) {
-    return true;
-  }
-
-  // 2. Accept any paired TV device token stored (hashed) in SQLite tv_devices
-  ensureTvTables();
-  const h = hashToken(tok);
-  const db = getDb();
-  const row = db.prepare(`SELECT id FROM tv_devices WHERE token_hash = ?`).get(h) as { id: string } | undefined;
-  if (row) {
-    try {
-      db.prepare(`UPDATE tv_devices SET last_seen_at = ?, remote_ip = ? WHERE id = ?`).run(
-        Date.now(),
-        normalizeRemoteIp(req.socket?.remoteAddress),
-        row.id
-      );
-    } catch {
-      // non-fatal
-    }
-    return true;
-  }
-  return false;
-}
-
+/**
+ * Paired Apple TVs: every enabled access token issued by the PIN flow (including one imported from another
+ * hub with `npm run tokens -- import`), with name / model / last-seen metadata where this hub has it.
+ */
 export function listPairedTvDevices(): TvDeviceRecord[] {
   ensureTvTables();
   const rows = getDb()
-    .prepare(`SELECT id, name, model, paired_at, last_seen_at, remote_ip FROM tv_devices ORDER BY last_seen_at DESC`)
+    .prepare(`SELECT id, name, model, paired_at, last_seen_at, remote_ip FROM tv_devices`)
     .all() as Array<{
     id: string;
     name: string;
@@ -268,20 +301,39 @@ export function listPairedTvDevices(): TvDeviceRecord[] {
     last_seen_at: number;
     remote_ip: string;
   }>;
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    model: r.model || '',
-    pairedAt: r.paired_at,
-    lastSeenAt: r.last_seen_at,
-    remoteIp: r.remote_ip || '',
-  }));
+  const meta = new Map(rows.map((r) => [r.id, r]));
+  return listAccessTokens()
+    .filter((t) => t.origin === 'tv-pairing' && !t.disabled && t.scopes.length > 0)
+    .map((t) => {
+      const r = meta.get(`tv_${t.id}`);
+      return {
+        id: `tv_${t.id}`,
+        tokenId: t.id,
+        name: r?.name || t.name,
+        model: r?.model || '',
+        pairedAt: r?.paired_at ?? t.createdAt,
+        lastSeenAt: r?.last_seen_at ?? t.createdAt,
+        remoteIp: r?.remote_ip || '',
+      };
+    })
+    .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
 }
 
+/** Unpairs a TV: revokes its access token and drops its metadata. Never touches tokens not issued to a TV. */
 export function revokeTvDevice(id: string): boolean {
   ensureTvTables();
-  const info = getDb().prepare(`DELETE FROM tv_devices WHERE id = ?`).run(id);
-  return Number(info.changes ?? 0) > 0;
+  const clean = String(id || '').trim().toLowerCase();
+  const tokenId = clean.startsWith('tv_') ? clean.slice(3) : clean;
+  if (!/^[0-9a-f]{12}$/.test(tokenId)) return false;
+  let removed = false;
+  const tok = listAccessTokens().find((t) => t.id === tokenId);
+  if (tok && tok.origin === 'tv-pairing') {
+    revokeAccessToken(tokenId);
+    removed = true;
+  }
+  const info = getDb().prepare(`DELETE FROM tv_devices WHERE id = ?`).run(`tv_${tokenId}`);
+  lastSeenWrites.delete(tokenId);
+  return removed || Number(info.changes ?? 0) > 0;
 }
 
 export function getActivePairingPin(): { pin: string; expiresAt: number } | null {
@@ -334,8 +386,8 @@ export function claimTvPairing(opts: {
   | {
       ok: true;
       deviceId: string;
+      tokenId: string;
       token: string;
-      peerToken: string | null;
       hubs: TvHubDescriptor[];
       nodeName: string;
       nodeLabel: string;
@@ -362,27 +414,44 @@ export function claimTvPairing(opts: {
   // Consume PIN immediately on success (single-use)
   pendingPin = null;
 
-  const deviceId = `tv_${crypto.randomBytes(6).toString('hex')}`;
-  const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
   const cleanName = String(opts.deviceName || 'Apple TV').trim().slice(0, 80) || 'Apple TV';
   const cleanModel = String(opts.model || 'AppleTV').trim().slice(0, 60);
   const cleanIp = normalizeRemoteIp(opts.remoteIp);
 
+  // The TV's own scoped token (never the hub's shared peerToken). Names must be unique in the store.
+  let issued: ReturnType<typeof issueAccessToken> | null = null;
+  for (let attempt = 0; attempt < 5 && !issued; attempt++) {
+    try {
+      issued = issueAccessToken({
+        name: `Apple TV: ${cleanName.slice(0, 50)} (${crypto.randomBytes(3).toString('hex')})`,
+        kind: 'device',
+        scopes: TV_TOKEN_SCOPES,
+        origin: 'tv-pairing',
+      });
+    } catch (e: any) {
+      if (!/already exists/.test(String(e?.message))) {
+        return { ok: false, status: 500, error: `Could not issue a token for this Apple TV: ${e?.message || e}` };
+      }
+    }
+  }
+  if (!issued) return { ok: false, status: 500, error: 'Could not issue a token for this Apple TV.' };
+  const tokenId = issued.record.id;
+  const deviceId = `tv_${tokenId}`;
+
   getDb()
     .prepare(
-      `INSERT INTO tv_devices (id, name, model, token_hash, paired_at, last_seen_at, remote_ip)
+      `INSERT OR REPLACE INTO tv_devices (id, name, model, token_hash, paired_at, last_seen_at, remote_ip)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(deviceId, cleanName, cleanModel, hashToken(token), now, now, cleanIp);
+    .run(deviceId, cleanName, cleanModel, `${MOVED_PREFIX}${tokenId}`, now, now, cleanIp);
 
   const vault = getVault();
-  const peerTok = getPeerToken();
   return {
     ok: true,
     deviceId,
-    token,
-    peerToken: peerTok || null,
+    tokenId,
+    token: issued.token,
     hubs: buildTvHubDescriptors(),
     nodeName: vault.nodeName,
     nodeLabel: vault.nodeLabel,
