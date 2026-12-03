@@ -450,6 +450,7 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
     }
     /** The release copy at src is a seed hardlink/clone of the organized file at dst (same file, or recorded with equal size). */
     const isSeedCopyOf = (src: string, dst: string): boolean => {
+      if (pathKey(src) === pathKey(dst)) return false;
       if (isSameInode(src, dst)) return true;
       const recorded = seedClones.get(pathKey(src));
       return !!recorded && pathKey(recorded) === pathKey(dst) && fileSize(src) === fileSize(dst) && fileSize(src) > 0;
@@ -564,7 +565,10 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
         existingPath = dstPath;
       } else if (isTv && hint.season != null && hint.episode != null && fs.existsSync(dstDir)) {
         const code = `S${String(hint.season).padStart(2, '0')}E${String(hint.episode).padStart(2, '0')}`;
-        const existingSameEp = fs.readdirSync(dstDir).find((f) => VIDEO_EXTS.has(path.extname(f).toLowerCase()) && f.includes(code));
+        // The file itself may already sit in its Season folder under another name: it is not its own duplicate.
+        const existingSameEp = fs
+          .readdirSync(dstDir)
+          .find((f) => VIDEO_EXTS.has(path.extname(f).toLowerCase()) && f.includes(code) && pathKey(path.join(dstDir, f)) !== pathKey(srcPath));
         if (existingSameEp) existingPath = path.join(dstDir, existingSameEp);
       }
 
