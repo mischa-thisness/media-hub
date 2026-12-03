@@ -7,6 +7,7 @@ Native Kotlin + Jetpack Compose + Jetpack Media3 (ExoPlayer + Jellyfin FFmpeg Au
 - **Automatic Primary → Failover Download Routing**:
   - Prioritizes your Primary hub (e.g. desktop workstation) for all catalog downloads (`Smart Download`, `Grab`, `Direct Open Media`, `Book Mirrors`).
   - Automatically fails over to your Failover hub (e.g. laptop) whenever Primary is offline or returns a `5xx` download error.
+  - A download that reached Primary but got no answer in time is not re-sent to Failover (it may already be queued); the app reports a `504` instead. Cancelled requests (scrolling, seeking, leaving a page) never mark a hub offline.
 - **Direct Peer-to-Pixel Hardware Streaming**:
   - Streams MKV/MP4/HEVC/AV1/HDR10+ video and AC3/EAC3/DTS/TrueHD/FLAC/M4B audio directly from whichever hub owns the media file (zero double-hop proxying) with HTTP `206` byte-range seeking.
   - Auto-loads external sidecar `.srt` / `.vtt` / `.ass` subtitles, Picture-in-Picture (PiP), `MediaSession` lock-screen/Bluetooth controls, and real-time 3-second two-way watch progress sync across all hubs.

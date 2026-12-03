@@ -9,9 +9,13 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ExecutorService
@@ -32,6 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Routes requests to Primary hub first and automatically fails over to Failover hub
  *   whenever Primary is offline or returns 5xx on a catalog download request.
  * - Streams direct Peer-to-Pixel byte ranges (206 Partial Content) without double-hop proxying.
+ * - Tells the WebView hanging up (scrolling past an image, seeking inline audio, navigating) apart from a hub
+ *   failure: a client abort never marks a hub offline or re-sends the request, a response that has started is
+ *   never followed by a second one, and a POST that may have reached a hub is not re-sent elsewhere (COR-15).
  */
 class LocalHubProxyServer(
   private val meshManager: HubMeshManager,
@@ -82,7 +89,8 @@ class LocalHubProxyServer(
     socket.use { sock ->
       sock.soTimeout = 30_000
       val input = BufferedInputStream(sock.getInputStream(), 16 * 1024)
-      val output = sock.getOutputStream()
+      // Write failures on the client socket surface as ClientAbortException, never as hub errors (COR-15).
+      val output = ClientOutput(sock.getOutputStream())
 
       val requestLine = readHttpLine(input) ?: return
       val parts = requestLine.split(' ')
@@ -136,8 +144,13 @@ class LocalHubProxyServer(
           executeUpstream(hub, rewrittenPath, method, headers, bodyBytes, token, null, output)
           meshManager.markHubSuccess(hub.role)
           return
+        } catch (_: ClientAbortException) {
+          // The WebView cancelled the request: nothing to retry.
+          return
         } catch (_: IOException) {
-          // Fall back cleanly to standard hub routing if direct hop fails
+          // Once headers or bytes went out a second response would corrupt the stream: stop here.
+          if (output.committed) return
+          // Otherwise fall back cleanly to standard hub routing.
         }
       }
 
@@ -154,6 +167,8 @@ class LocalHubProxyServer(
       }
 
       val isDownloadReq = method == "POST" && targetPath.startsWith("/api/hub/download/")
+      // POST / PATCH are not safe to repeat: one that may already have reached a hub is never re-sent to the next.
+      val nonIdempotent = method == "POST" || method == "PATCH"
       val primaryLabel = meshManager.state.value.primary.label
       var lastError = "Unable to reach MediaHub hubs"
 
@@ -180,9 +195,27 @@ class LocalHubProxyServer(
             pipeUpstreamResponse(it, output, failoverNotice)
           }
           return
+        } catch (_: ClientAbortException) {
+          // The WebView cancelled the request (broken pipe / reset): the hub is fine, do not retry.
+          return
         } catch (e: IOException) {
-          lastError = "${hub.label}: ${e.message ?: e.javaClass.simpleName}"
-          meshManager.markHubFailure(hub.role, e.message ?: e.javaClass.simpleName)
+          val reason = e.message ?: e.javaClass.simpleName
+          // The upstream body broke off after the response started: no second response can follow.
+          if (output.committed) return
+          if (nonIdempotent && !isConnectFailure(e)) {
+            // Sent, but no answer (e.g. the 120 s read timeout of a slow smart download): the hub may still
+            // carry it out, so re-sending it to the next hub could queue the same download twice.
+            writeSimpleResponse(
+              output,
+              504,
+              "Gateway Timeout",
+              "application/json; charset=utf-8",
+              """{"error":"No answer from ${jsonEscape(hub.label)}; the request may still have been carried out, so it was not re-sent to another hub"}""".toByteArray(Charsets.UTF_8),
+            )
+            return
+          }
+          lastError = "${hub.label}: $reason"
+          meshManager.markHubFailure(hub.role, reason)
           if (!hasFallback) break
         }
       }
@@ -416,6 +449,15 @@ class LocalHubProxyServer(
     output.flush()
   }
 
+  /** True when the request certainly never reached the hub (no connection was made), so another hub may get it. */
+  private fun isConnectFailure(e: IOException): Boolean = when (e) {
+    is ConnectException, is NoRouteToHostException, is UnknownHostException -> true
+    is SocketTimeoutException -> e.message?.contains("connect", ignoreCase = true) == true
+    else -> false
+  }
+
+  private fun jsonEscape(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+
   private fun reasonPhrase(code: Int): String = when (code) {
     200 -> "OK"
     204 -> "No Content"
@@ -429,6 +471,7 @@ class LocalHubProxyServer(
     500 -> "Internal Server Error"
     502 -> "Bad Gateway"
     503 -> "Service Unavailable"
+    504 -> "Gateway Timeout"
     else -> "Status"
   }
 
@@ -437,5 +480,44 @@ class LocalHubProxyServer(
     private val PEER_STREAM_RE = Regex("""^/api/hub/peer/stream/([^/?]+)/([^/?]+)(\?.*)?$""")
     private val PEER_SUB_RE = Regex("""^/api/hub/peer/sub/([^/?]+)/([^/?]+)/([^/?]+)""")
     private val PEER_THUMB_RE = Regex("""^/api/hub/peer/thumb/([^/?]+)/([^/?]+)""")
+  }
+}
+
+/** A write to the WebView's socket failed: the client hung up, which says nothing about the hub (COR-15). */
+private class ClientAbortException(cause: IOException) : IOException("client closed the connection", cause)
+
+/**
+ * The client socket's output stream. Write failures surface as [ClientAbortException] so they are never taken for
+ * upstream errors, and [committed] records that a response has started, after which no other may be written.
+ */
+private class ClientOutput(private val out: OutputStream) : OutputStream() {
+  @Volatile
+  var committed = false
+    private set
+
+  override fun write(b: Int) {
+    committed = true
+    try {
+      out.write(b)
+    } catch (e: IOException) {
+      throw ClientAbortException(e)
+    }
+  }
+
+  override fun write(b: ByteArray, off: Int, len: Int) {
+    committed = true
+    try {
+      out.write(b, off, len)
+    } catch (e: IOException) {
+      throw ClientAbortException(e)
+    }
+  }
+
+  override fun flush() {
+    try {
+      out.flush()
+    } catch (e: IOException) {
+      throw ClientAbortException(e)
+    }
   }
 }
