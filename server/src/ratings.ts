@@ -2,7 +2,7 @@ import readline from 'readline';
 import { Readable } from 'stream';
 import zlib from 'zlib';
 import { getDb } from './db.js';
-import { fetchJson } from './vault.js';
+import { fetchJson, getMetacriticApiKey } from './vault.js';
 
 export interface ExternalRatings {
   imdb: { rating: number; votes: number; url: string } | null;
@@ -98,8 +98,11 @@ function normTitle(s: string): string {
 }
 
 async function fetchMetacriticScore(title: string, year: string, type: 'movie' | 'tv'): Promise<{ score: number; url: string | null } | null> {
+  // SEC-15: the key comes from METACRITIC_API_KEY / secrets.json; without one the Metascore lookup is off.
+  const apiKey = getMetacriticApiKey();
+  if (!apiKey) return null;
   try {
-    const url = `https://backend.metacritic.com/finder/metacritic/search/${encodeURIComponent(title)}/web?apiKey=1MOZgmNFxvmljaQR1X9KAij9Mo4xAY3u&marc=1&offset=0&limit=6`;
+    const url = `https://backend.metacritic.com/finder/metacritic/search/${encodeURIComponent(title)}/web?apiKey=${encodeURIComponent(apiKey)}&marc=1&offset=0&limit=6`;
     const data = await fetchJson(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' } }, 7000);
     const items: any[] = data?.data?.items ?? [];
     const wantType = type === 'tv' ? 'tv' : 'movie';

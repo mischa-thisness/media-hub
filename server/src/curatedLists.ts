@@ -3,7 +3,7 @@ import { getDb, getLocalTmdbMap, normalizeTitleKey, upsertPeerTombstone } from '
 import { emitHubEvent } from './events.js';
 import { getFederatedTmdbMap } from './peerMesh.js';
 import { lookupLocalImdbRating } from './ratings.js';
-import { redactSecretUrl } from './secretUrl.js';
+import { hasSecretQueryParam, redactSecretUrl } from './secretUrl.js';
 import { hostMatchesDomain, safeFetch } from './safeFetch.js';
 import { validateDownloadUrl } from './torrentClient.js';
 import {
@@ -14,7 +14,7 @@ import {
   upsertIndexedTorrents,
   type IndexedCategory,
 } from './torrentIndex.js';
-import { enrichMagnetWithTrackers, formatBytes, getVault } from './vault.js';
+import { enrichMagnetWithTrackers, formatBytes, getMetacriticApiKey, getVault } from './vault.js';
 
 export type PlaylistMediaType = 'movie' | 'tv' | 'book' | 'audiobook' | 'music' | 'game' | 'mixed';
 export type PlaylistSourceType =
@@ -112,7 +112,6 @@ interface BuiltinPlaylistDef {
 }
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const METACRITIC_API_KEY = '1MOZgmNFxvmljaQR1X9KAij9Mo4xAY3u';
 const TMDB_POSTER = 'https://image.tmdb.org/t/p/w500';
 const TMDB_BACKDROP = 'https://image.tmdb.org/t/p/w1280';
 
@@ -123,7 +122,7 @@ export const BUILTIN_PLAYLISTS: BuiltinPlaylistDef[] = [
     name: 'Metacritic: Best Acclaimed Movies',
     description: 'Highest Metascore critic-consensus films (2020–2026) cross-matched to seeded 4K/1080p releases.',
     sourceType: 'metacritic',
-    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=movies&releaseYearMin=2020&releaseYearMax=2026&limit=36&offset=0&apiKey=${METACRITIC_API_KEY}`,
+    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=movies&releaseYearMin=2020&releaseYearMax=2026&limit=36&offset=0`,
     mediaType: 'movie',
     badge: 'Metacritic',
   },
@@ -133,7 +132,7 @@ export const BUILTIN_PLAYLISTS: BuiltinPlaylistDef[] = [
     name: 'Metacritic: Best Acclaimed TV Shows',
     description: 'Highest-scoring prestige TV series ranked by Metacritic critics.',
     sourceType: 'metacritic',
-    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=tv&releaseYearMin=2021&releaseYearMax=2026&limit=36&offset=0&apiKey=${METACRITIC_API_KEY}`,
+    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=tv&releaseYearMin=2021&releaseYearMax=2026&limit=36&offset=0`,
     mediaType: 'tv',
     badge: 'Metacritic',
   },
@@ -233,7 +232,7 @@ export const BUILTIN_PLAYLISTS: BuiltinPlaylistDef[] = [
     name: 'Metacritic: Best Acclaimed Albums',
     description: 'Highest critic-consensus albums ranked by Metacritic for lossless FLAC discovery.',
     sourceType: 'metacritic',
-    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=music&releaseYearMin=2023&releaseYearMax=2026&limit=36&offset=0&apiKey=${METACRITIC_API_KEY}`,
+    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=music&releaseYearMin=2023&releaseYearMax=2026&limit=36&offset=0`,
     mediaType: 'music',
     badge: 'Metacritic',
   },
@@ -243,7 +242,7 @@ export const BUILTIN_PLAYLISTS: BuiltinPlaylistDef[] = [
     name: 'Metacritic: Best Acclaimed Games',
     description: 'Universal-acclaim PC & console releases ranked by Metacritic critics.',
     sourceType: 'metacritic',
-    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=games&releaseYearMin=2023&releaseYearMax=2026&limit=36&offset=0&apiKey=${METACRITIC_API_KEY}`,
+    sourceUrl: `https://backend.metacritic.com/finder/metacritic/web?sortBy=-metaScore&productType=games&releaseYearMin=2023&releaseYearMax=2026&limit=36&offset=0`,
     mediaType: 'game',
     badge: 'Metacritic',
   },
@@ -285,9 +284,34 @@ export function ensureBuiltinPlaylists(): void {
       id, slug, name, description, source_type, source_url, media_type, badge, is_builtin, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
   `);
+  // SEC-15: earlier builds stored the Metacritic API key inside the built-in source URLs. Built-in rows are
+  // reset to the key-free definition; the key is added only at fetch time (metacriticFetchUrl).
+  const scrub = db.prepare(`UPDATE curated_playlists SET source_url = ? WHERE id = ? AND is_builtin = 1 AND source_url <> ?`);
   for (const d of BUILTIN_PLAYLISTS) {
     stmt.run(d.id, d.slug, d.name, d.description, d.sourceType, d.sourceUrl, d.mediaType, d.badge, now);
+    scrub.run(d.sourceUrl, d.id, d.sourceUrl);
   }
+}
+
+/** True when Metacritic lists can be synced: a key is configured (METACRITIC_API_KEY / metacriticApiKey). */
+export function isMetacriticEnabled(): boolean {
+  return Boolean(getMetacriticApiKey());
+}
+
+/**
+ * The URL actually requested for a Metacritic source: the stored key-free URL plus the configured key.
+ * Throws when no key is configured, so the feature is off rather than failing upstream (SEC-15).
+ */
+export function metacriticFetchUrl(storedUrl: string): string {
+  const value = String(storedUrl || '');
+  if (hasSecretQueryParam(value)) return value; // a user-imported URL that carries its own key
+  const key = getMetacriticApiKey();
+  if (!key) {
+    throw new Error('Metacritic lists are off: set METACRITIC_API_KEY or metacriticApiKey in secrets.json');
+  }
+  const url = new URL(value);
+  url.searchParams.set('apiKey', key);
+  return url.toString();
 }
 
 // ============================================================
@@ -1080,7 +1104,8 @@ export function listCuratedPlaylists(): CuratedPlaylistSummary[] {
       name: String(r.name),
       description: String(r.description || ''),
       sourceType: String(r.source_type) as PlaylistSourceType,
-      sourceUrl: String(r.source_url || ''),
+      // A user-imported URL may carry its own key; it is never shown (the sync reads the stored row).
+      sourceUrl: redactSecretUrl(String(r.source_url || '')),
       mediaType: String(r.media_type) as PlaylistMediaType,
       badge: String(r.badge || ''),
       isBuiltin: Boolean(r.is_builtin),
@@ -1133,7 +1158,7 @@ export async function syncCuratedPlaylist(
   }
 
   if (sourceType === 'metacritic') {
-    const resp = await fetchFn(sourceUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(12000) });
+    const resp = await fetchFn(metacriticFetchUrl(sourceUrl), { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(12000) });
     if (!resp.ok) throw new Error(`Metacritic HTTP ${resp.status}`);
     const data = await resp.json();
     const mcType = mediaType === 'tv' || mediaType === 'music' || mediaType === 'game' ? mediaType : 'movie';
@@ -1271,7 +1296,10 @@ export async function syncCuratedPlaylist(
 export async function warmEmptyBuiltinPlaylists(): Promise<number> {
   if (process.env.NODE_ENV === 'test') return 0;
   ensureBuiltinPlaylists();
-  const emptyBuiltins = listCuratedPlaylists().filter((p) => p.isBuiltin && p.itemCount === 0);
+  const metacriticOn = isMetacriticEnabled();
+  const emptyBuiltins = listCuratedPlaylists().filter(
+    (p) => p.isBuiltin && p.itemCount === 0 && (p.sourceType !== 'metacritic' || metacriticOn)
+  );
   let warmed = 0;
   for (const pl of emptyBuiltins) {
     try {
@@ -1785,7 +1813,7 @@ export function exportCuratedPlaylistsForPeer(since = 0): {
       name: String(p.name),
       description: String(p.description || ''),
       sourceType: String(p.source_type),
-      sourceUrl: String(p.source_url || ''),
+      sourceUrl: redactSecretUrl(String(p.source_url || '')),
       mediaType: String(p.media_type),
       badge: String(p.badge || ''),
       isBuiltin: Boolean(p.is_builtin),

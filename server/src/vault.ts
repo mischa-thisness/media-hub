@@ -55,6 +55,11 @@ export interface VaultSecrets {
   /** Transmission RPC auth (rpc-authentication-required). Empty username = no Authorization header. */
   transmissionRpcUsername: string;
   transmissionRpcPassword: string;
+  /**
+   * Metacritic backend API key (METACRITIC_API_KEY or `metacriticApiKey`). Empty = Metacritic lists and
+   * Metascore lookups are off. Never stored in a URL: it is added to the request only at fetch time (SEC-15).
+   */
+  metacriticApiKey: string;
 }
 
 let cachedVault: VaultSecrets | null = null;
@@ -115,6 +120,7 @@ export function getVault(): VaultSecrets {
       transmissionRpcUrl?: string;
       transmissionRpcUsername?: string;
       transmissionRpcPassword?: string;
+      metacriticApiKey?: string;
     }>(path.join(MEDIAHUB_DIR, 'secrets.json')) ?? {};
 
   const envPeers = parsePeersEnv();
@@ -156,8 +162,16 @@ export function getVault(): VaultSecrets {
     ).trim(),
     transmissionRpcUsername: String(process.env.TRANSMISSION_RPC_USERNAME || secrets.transmissionRpcUsername || ''),
     transmissionRpcPassword: String(process.env.TRANSMISSION_RPC_PASSWORD || secrets.transmissionRpcPassword || ''),
+    metacriticApiKey: String(process.env.METACRITIC_API_KEY || secrets.metacriticApiKey || '').trim(),
   };
   return cachedVault;
+}
+
+/** Metacritic backend API key, or '' when the Metacritic features are off (SEC-15). */
+export function getMetacriticApiKey(): string {
+  const envKey = (process.env.METACRITIC_API_KEY || '').trim();
+  if (envKey) return envKey;
+  return (getVault().metacriticApiKey || '').trim();
 }
 
 /** Basic auth header for Transmission's RPC, or null when no RPC username is configured. */
