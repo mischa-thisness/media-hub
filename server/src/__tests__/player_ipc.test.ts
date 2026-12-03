@@ -91,3 +91,71 @@ describe('Player IPC socket hardening (SEC-19)', () => {
     assert.equal(player.findNewestOwnedSocket(dir), sockPath);
   });
 });
+
+// COR-28: IINA sessions are followed through their IPC socket, and missed polls do not end them.
+describe('Player session lifecycle (COR-28)', () => {
+  let player: typeof import('../player.js');
+
+  before(async () => {
+    player = await import('../player.js');
+  });
+
+  const baseOpts = {
+    isMac: true,
+    ipcPath: '/tmp/mediahub-501/mediahub-mpv-x.sock',
+    title: 'Film',
+    partFiles: [] as string[],
+    startPart: 0,
+    resumeSec: 0,
+    subtitles: [] as string[],
+    targetPath: '/Media/Movies/Film.mkv',
+  };
+
+  it('keeps iina-cli running so its exit means IINA quit, not "handed off"', () => {
+    const args = player.buildPlayerArgs({ name: 'IINA', ipcCapable: true }, baseOpts);
+    assert.ok(args.includes('--keep-running'));
+    assert.ok(args.includes('--mpv-input-ipc-server=/tmp/mediahub-501/mediahub-mpv-x.sock'));
+    assert.equal(args[args.length - 1], '/Media/Movies/Film.mkv');
+    const mpvArgs = player.buildPlayerArgs({ name: 'mpv', ipcCapable: true }, { ...baseOpts, isMac: false });
+    assert.ok(!mpvArgs.includes('--keep-running'));
+    assert.deepEqual(mpvArgs.slice(-2), ['--', '/Media/Movies/Film.mkv']);
+  });
+
+  it('classifies IPC answers as value, miss or gone', () => {
+    assert.equal(player.classifyIpcProbe({ ok: true, data: 12.5 }, true), 'value');
+    assert.equal(player.classifyIpcProbe({ ok: false, error: 'property unavailable' }, true), 'miss');
+    assert.equal(player.classifyIpcProbe({ ok: false, error: 'mpv_ipc_timeout' }, true), 'miss');
+    assert.equal(player.classifyIpcProbe({ ok: true, data: null }, true), 'miss');
+    assert.equal(player.classifyIpcProbe({ ok: false, error: 'connect ECONNREFUSED /tmp/x.sock' }, true), 'gone');
+    assert.equal(player.classifyIpcProbe({ ok: false, error: 'mpv_ipc_closed' }, true), 'gone');
+    assert.equal(player.classifyIpcProbe({ ok: false, error: 'property unavailable' }, false), 'gone');
+  });
+
+  it('survives startup and missed polls, ends once the socket is gone', () => {
+    const live = player.createIpcLiveness({ startupPolls: 5, missPolls: 4, gonePolls: 2 });
+    // The socket does not exist yet while IINA starts.
+    for (let i = 0; i < 4; i++) assert.equal(live.record('gone'), false);
+    assert.equal(live.record('value'), false);
+    // A seek or a buffering peer stream: a few misses and one refused connect do not end the session.
+    assert.equal(live.record('miss'), false);
+    assert.equal(live.record('gone'), false);
+    assert.equal(live.record('miss'), false);
+    assert.equal(live.record('value'), false);
+    // Two refused connects in a row: the player has exited.
+    assert.equal(live.record('gone'), false);
+    assert.equal(live.record('gone'), true);
+  });
+
+  it('gives up on a player that never answers or stays idle', () => {
+    const neverUp = player.createIpcLiveness({ startupPolls: 3 });
+    assert.equal(neverUp.record('gone'), false);
+    assert.equal(neverUp.record('miss'), false);
+    assert.equal(neverUp.record('gone'), true);
+
+    const idle = player.createIpcLiveness({ missPolls: 3 });
+    idle.record('value');
+    assert.equal(idle.record('miss'), false);
+    assert.equal(idle.record('miss'), false);
+    assert.equal(idle.record('miss'), true);
+  });
+});

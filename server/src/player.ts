@@ -13,6 +13,7 @@ import {
   IS_WINDOWS,
   isPathInside,
   MEDIA_ROOT,
+  type DetectedPlayer,
 } from './platform.js';
 
 export interface ActivePlayerSession {
@@ -119,7 +120,8 @@ function discoverActiveIpcPath(): string | null {
     if (ipcEndpointPresent(currentSession.ipcPath)) {
       return currentSession.ipcPath;
     }
-    clearManagedSession();
+    // A polled session ends itself (COR-28); its socket may not exist yet while the player starts up.
+    if (!currentSession.pollTimer) clearManagedSession();
   }
 
   if (lastKnownExternalIpc && Date.now() - lastKnownExternalIpc.updatedAt < 60 * 60_000) {
@@ -249,6 +251,109 @@ function seekWhenLoaded(ipcPath: string, offsetSec: number): void {
   })();
 }
 
+/** COR-28: how one poll of a managed player's IPC endpoint went. */
+export type IpcProbe = 'value' | 'miss' | 'gone';
+
+/**
+ * 'value': the player answered with a position. 'miss': it is there but had no position this time (loading the
+ * next file, a seek or buffering that blocks IPC past the timeout). 'gone': the socket or pipe is not there or
+ * refuses connections, so the player has exited.
+ */
+export function classifyIpcProbe(res: { ok: boolean; data?: any; error?: string }, endpointPresent: boolean): IpcProbe {
+  if (res.ok && typeof res.data === 'number' && Number.isFinite(res.data)) return 'value';
+  if (!endpointPresent) return 'gone';
+  if (res.ok || res.error === 'mpv_ipc_timeout') return 'miss';
+  // mpv's own errors ("property unavailable") come from a live player; connection errors do not.
+  const err = String(res.error || '');
+  if (err && !err.startsWith('mpv_ipc_') && !/\b(ECONNREFUSED|ENOENT|EPIPE|ECONNRESET)\b/.test(err)) return 'miss';
+  return 'gone';
+}
+
+/**
+ * COR-28: decides from consecutive IPC polls when a managed session is over. A session is tracked by its IPC
+ * endpoint rather than by the launched process (iina-cli may exit as soon as it has handed off to IINA), and a
+ * few missed polls (seeking, buffering a peer stream) never end it. Returns true from record() once it is over.
+ */
+export function createIpcLiveness(limits: { startupPolls?: number; missPolls?: number; gonePolls?: number } = {}) {
+  const startupPolls = limits.startupPolls ?? 20;
+  const missPolls = limits.missPolls ?? 15;
+  const gonePolls = limits.gonePolls ?? 2;
+  let connected = false;
+  let misses = 0;
+  let gones = 0;
+  return {
+    record(probe: IpcProbe): boolean {
+      if (probe === 'value') {
+        connected = true;
+        misses = 0;
+        gones = 0;
+        return false;
+      }
+      misses += 1;
+      // Before the first answer the player may still be starting (IINA can take a while to open a window).
+      if (!connected) return misses >= startupPolls;
+      if (probe === 'gone') {
+        gones += 1;
+        return gones >= gonePolls;
+      }
+      gones = 0;
+      return misses >= missPolls;
+    },
+  };
+}
+
+/** Command-line arguments for the native player; pure so the IINA flags can be tested on any OS. */
+export function buildPlayerArgs(
+  player: Pick<DetectedPlayer, 'name' | 'ipcCapable'>,
+  o: {
+    isMac: boolean;
+    ipcPath: string;
+    title: string;
+    partFiles: string[];
+    startPart: number;
+    resumeSec: number;
+    subtitles: string[];
+    targetPath: string;
+  }
+): string[] {
+  const args: string[] = [];
+  if (o.isMac && player.name === 'IINA') {
+    // --keep-running: without it iina-cli exits right after handing the file to IINA (COR-28).
+    args.push('--no-stdin', '--keep-running');
+    if (o.ipcPath) args.push(`--mpv-input-ipc-server=${o.ipcPath}`);
+    args.push(`--mpv-force-media-title=${o.title}`);
+    if (o.partFiles.length > 1) {
+      // --start would apply to every later part as well; the offset is applied with one seek instead.
+      if (o.startPart > 0) args.push(`--mpv-playlist-start=${o.startPart}`);
+    } else if (o.resumeSec > 5) {
+      args.push(`--mpv-start=${o.resumeSec}`);
+    }
+    for (const sub of o.subtitles) args.push(`--mpv-sub-file=${sub}`);
+    if (o.partFiles.length > 1) args.push(...o.partFiles);
+    else args.push(o.targetPath);
+  } else if (player.ipcCapable) {
+    if (!player.name.toLowerCase().includes('mpv.net')) {
+      args.push('--no-terminal');
+    }
+    if (o.ipcPath) args.push(`--input-ipc-server=${o.ipcPath}`);
+    args.push(`--force-media-title=${o.title}`);
+    if (o.partFiles.length > 1) {
+      if (o.startPart > 0) args.push(`--playlist-start=${o.startPart}`);
+    } else if (o.resumeSec > 5) {
+      args.push(`--start=${o.resumeSec}`);
+    }
+    for (const sub of o.subtitles) args.push(`--sub-file=${sub}`);
+    args.push('--', ...(o.partFiles.length > 1 ? o.partFiles : [o.targetPath]));
+  } else {
+    if (player.name === 'VLC' && o.resumeSec > 5 && o.startPart === 0) {
+      args.push(`--start-time=${o.resumeSec}`);
+    }
+    if (o.partFiles.length > 1) args.push(...o.partFiles);
+    else args.push(o.targetPath);
+  }
+  return args;
+}
+
 function clearManagedSession(): void {
   if (!currentSession) return;
   if (currentSession.pollTimer) {
@@ -323,7 +428,7 @@ export async function getPlaybackStatus() {
       };
     }
 
-    if (currentSession?.ipcPath === ipcPath) {
+    if (currentSession?.ipcPath === ipcPath && !currentSession.pollTimer) {
       clearManagedSession();
     }
   }
@@ -441,40 +546,16 @@ export async function startPlayback(opts: {
       : '';
   const useIpc = player.ipcCapable && Boolean(ipcPath);
 
-  const args: string[] = [];
-  if (IS_MAC && player.name === 'IINA') {
-    args.push('--no-stdin');
-    if (ipcPath) args.push(`--mpv-input-ipc-server=${ipcPath}`);
-    args.push(`--mpv-force-media-title=${title}`);
-    if (partFiles.length > 1) {
-      // --start would apply to every later part as well; the offset is applied with one seek instead.
-      if (startPart > 0) args.push(`--mpv-playlist-start=${startPart}`);
-    } else if (resumeSec > 5) {
-      args.push(`--mpv-start=${resumeSec}`);
-    }
-    for (const sub of targetSubtitles) args.push(`--mpv-sub-file=${sub}`);
-    if (partFiles.length > 1) args.push(...partFiles);
-    else args.push(targetPath);
-  } else if (player.ipcCapable) {
-    if (!player.name.toLowerCase().includes('mpv.net')) {
-      args.push('--no-terminal');
-    }
-    if (ipcPath) args.push(`--input-ipc-server=${ipcPath}`);
-    args.push(`--force-media-title=${title}`);
-    if (partFiles.length > 1) {
-      if (startPart > 0) args.push(`--playlist-start=${startPart}`);
-    } else if (resumeSec > 5) {
-      args.push(`--start=${resumeSec}`);
-    }
-    for (const sub of targetSubtitles) args.push(`--sub-file=${sub}`);
-    args.push('--', ...(partFiles.length > 1 ? partFiles : [targetPath]));
-  } else {
-    if (player.name === 'VLC' && resumeSec > 5 && startPart === 0) {
-      args.push(`--start-time=${resumeSec}`);
-    }
-    if (partFiles.length > 1) args.push(...partFiles);
-    else args.push(targetPath);
-  }
+  const args = buildPlayerArgs(player, {
+    isMac: IS_MAC,
+    ipcPath,
+    title,
+    partFiles,
+    startPart,
+    resumeSec,
+    subtitles: targetSubtitles,
+    targetPath,
+  });
 
   const child = spawn(player.executable, args, {
     detached: true,
@@ -504,47 +585,73 @@ export async function startPlayback(opts: {
   currentSession = session;
   if (useIpc && partFiles.length > 1 && resumeSec > 5) seekWhenLoaded(ipcPath, resumeSec);
 
-  if (useIpc && targetItem?.id) {
-    const itemId = targetItem.id;
+  // COR-28: an IPC session ends when its socket / pipe goes away, not when the launched process exits.
+  const socketTracked = useIpc && IS_MAC && player.name === 'IINA';
+  const endSession = () => {
+    if (currentSession !== session) return;
+    clearManagedSession();
+    emitHubEvent('playback', { action: 'stopped', itemId: session.itemId, title: session.title });
+  };
+
+  if (useIpc) {
+    const itemId: string | null = targetItem?.id ?? null;
+    const liveness = createIpcLiveness();
+    let polling = false;
     const pollTimer = setInterval(async () => {
       if (currentSession !== session) {
         clearInterval(pollTimer);
         return;
       }
-      const pos = await getMpvProp(ipcPath, 'time-pos');
-      const part = await getMpvPartIndex(ipcPath);
-      // Reaching the end of one part of a multi-file book is not the end of the book (COR-12).
-      const eofReached = (await getMpvProp(ipcPath, 'eof-reached')) === true && (!part || part.isLast);
-      if (typeof pos === 'number' && Number.isFinite(pos)) {
-        const dur = await getMpvProp(ipcPath, 'duration');
-        const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : part ? 0 : targetItem?.durationSec ?? 0;
-        const doneFlag = eofReached ? true : undefined;
-        recordPlayerProgress(
-          itemId,
-          eofReached && durSec > 0 ? Math.max(pos, durSec) : pos,
-          durSec,
-          doneFlag,
-          IS_WINDOWS ? 'mpv' : 'iina',
-          part?.partIndex
-        );
-        emitHubEvent('playback', {
-          action: 'progress',
-          itemId,
-          title,
-          positionSec: Math.floor(pos),
-          durationSec: Math.floor(durSec),
-        });
+      if (polling) return;
+      polling = true;
+      try {
+        const probe = await sendMpvCommand(ipcPath, ['get_property', 'time-pos'], 1200);
+        if (currentSession !== session) return;
+        if (liveness.record(classifyIpcProbe(probe, ipcEndpointPresent(ipcPath)))) {
+          endSession();
+          return;
+        }
+        if (!itemId || !probe.ok || typeof probe.data !== 'number') return;
+        await recordPollProgress(itemId, probe.data);
+      } catch (err: any) {
+        console.error('[MediaHub] Player progress poll failed:', err?.message || err);
+      } finally {
+        polling = false;
       }
     }, 4000);
     pollTimer.unref?.();
     session.pollTimer = pollTimer;
   }
 
-  child.on('exit', () => {
-    if (currentSession === session) {
-      clearManagedSession();
-      emitHubEvent('playback', { action: 'stopped', itemId: session.itemId, title: session.title });
+  async function recordPollProgress(itemId: string, pos: number): Promise<void> {
+    const part = await getMpvPartIndex(ipcPath);
+    // Reaching the end of one part of a multi-file book is not the end of the book (COR-12).
+    const eofReached = (await getMpvProp(ipcPath, 'eof-reached')) === true && (!part || part.isLast);
+    if (Number.isFinite(pos)) {
+      const dur = await getMpvProp(ipcPath, 'duration');
+      const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : part ? 0 : targetItem?.durationSec ?? 0;
+      const doneFlag = eofReached ? true : undefined;
+      recordPlayerProgress(
+        itemId,
+        eofReached && durSec > 0 ? Math.max(pos, durSec) : pos,
+        durSec,
+        doneFlag,
+        IS_WINDOWS ? 'mpv' : 'iina',
+        part?.partIndex
+      );
+      emitHubEvent('playback', {
+        action: 'progress',
+        itemId,
+        title,
+        positionSec: Math.floor(pos),
+        durationSec: Math.floor(durSec),
+      });
     }
+  }
+
+  child.on('exit', () => {
+    // iina-cli is only a launcher: the IINA session it started is followed through its socket by the poll above.
+    if (!socketTracked) endSession();
   });
 
   emitHubEvent('playback', {

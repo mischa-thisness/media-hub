@@ -563,7 +563,9 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                 Thread.sleep(forTimeInterval: 0.35)
             }
 
-            while FileManager.default.fileExists(atPath: sockPath) {
+            // Labelled: a plain `break` inside the switch below would only leave the switch, so the miss limits
+            // never ended the loop and a stale socket left by a crashed IINA was polled forever (COR-28).
+            pollLoop: while FileManager.default.fileExists(atPath: sockPath) {
                 let probe = self.queryMpvNumber(socketPath: sockPath, prop: "time-pos")
                 switch probe {
                 case .value(var pos):
@@ -616,19 +618,21 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
                         lastPostAt = Date()
                     }
                 case .transientMiss:
-                    // Seek / buffer / async event burst — do NOT abort progress tracking on a transient hiccup!
+                    // Seek / buffer / async event burst: mpv is still there, so tolerate a run of misses (about
+                    // 36 s once connected) before giving up; the socket existing alone keeps nothing alive forever.
                     if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof, lastPartIsFinal {
                         reachedEof = true
                     }
                     consecutiveMisses += 1
                     if (!connectedOnce && consecutiveMisses >= 8) || (connectedOnce && consecutiveMisses >= 12) {
-                        break
+                        break pollLoop
                     }
                 case .disconnected:
+                    // Connect refused: IINA has quit (or crashed and left the socket file behind).
                     consecutiveDisconnects += 1
                     consecutiveMisses += 1
                     if (!connectedOnce && consecutiveMisses >= 8) || (connectedOnce && consecutiveDisconnects >= 3) {
-                        break
+                        break pollLoop
                     }
                 }
                 Thread.sleep(forTimeInterval: 3.0)
