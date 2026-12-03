@@ -48,6 +48,7 @@ import {
   type AccessIdentity,
 } from './accessTokens.js';
 import { readAuditTail } from './auditLog.js';
+import { getPartCount, resolvePartProgress } from './audiobookParts.js';
 import { exportCuratedPlaylistsForPeer, mergePeerCuratedPlaylists } from './curatedLists.js';
 import { emitHubEvent } from './events.js';
 import { isLocalRequest } from './locality.js';
@@ -1748,6 +1749,8 @@ export async function recordRemotePlaybackProgress(opts: {
   durationSec: number;
   completed?: boolean;
   source: string;
+  /** COR-12: part of a multi-file audiobook the position is in; positionSec/durationSec are then for that part. */
+  partIndex?: number;
 }): Promise<boolean> {
   const parsed = parsePeerItemId(opts.peerItemId);
   if (!parsed) return false;
@@ -1755,9 +1758,18 @@ export async function recordRemotePlaybackProgress(opts: {
   const entry = peerCache.get(parsed.peerName);
   const raw = entry?.rawByRemoteId.get(parsed.remoteId);
 
-  const pos = Math.max(0, Math.floor(opts.positionSec));
-  const dur = Math.max(0, Math.floor(opts.durationSec || raw?.durationSec || 0));
-  const isDone = opts.completed ?? (dur > 60 && (pos / dur >= 0.88 || (dur >= 1200 && dur - pos <= 180)));
+  // Multi-part books are stored and pushed as a position in the whole book (see audiobookParts.ts).
+  const multiPart = getPartCount(raw?.extra) > 1;
+  const resolved = resolvePartProgress(raw?.extra, {
+    positionSec: Number(opts.positionSec) || 0,
+    durationSec: multiPart ? Number(opts.durationSec) || 0 : Number(opts.durationSec || raw?.durationSec || 0),
+    completed: opts.completed,
+    partIndex: opts.partIndex,
+  });
+  const pos = Math.max(0, Math.floor(resolved.positionSec));
+  const dur = Math.max(0, Math.floor(resolved.durationSec));
+  const completedFlag = resolved.completed;
+  const isDone = completedFlag ?? (dur > 60 && (pos / dur >= 0.88 || (dur >= 1200 && dur - pos <= 180)));
   const now = Date.now();
 
   if (raw) {
@@ -1775,19 +1787,20 @@ export async function recordRemotePlaybackProgress(opts: {
            last_played_at = excluded.last_played_at,
            source_node = excluded.source_node`
       )
-      .run(key, pos, dur, isDone ? 1 : 0, now, getVault().nodeName, typeof opts.completed === 'boolean' ? 1 : null);
+      .run(key, pos, dur, isDone ? 1 : 0, now, getVault().nodeName, typeof completedFlag === 'boolean' ? 1 : null);
 
     // Update cached item & raw entry immediately for snappy UI refresh
+    const knownDur = dur > 0 ? dur : Number(raw.durationSec) || 0;
     raw.positionSec = pos;
-    raw.durationSec = dur;
+    raw.durationSec = knownDur;
     raw.completed = isDone;
     raw.lastPlayedAt = now;
     const cachedItem = entry?.items.find((x) => x.id === opts.peerItemId);
     if (cachedItem) {
       cachedItem.positionSec = pos;
-      cachedItem.durationSec = dur;
+      cachedItem.durationSec = knownDur;
       cachedItem.completed = isDone;
-      cachedItem.progressPct = isDone ? 100 : dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
+      cachedItem.progressPct = isDone ? 100 : knownDur > 0 ? Math.min(100, Math.round((pos / knownDur) * 100)) : 0;
       cachedItem.lastPlayedAt = now;
     }
   }
@@ -1803,7 +1816,7 @@ export async function recordRemotePlaybackProgress(opts: {
           itemId: parsed.remoteId,
           positionSec: pos,
           durationSec: dur,
-          completed: opts.completed,
+          completed: completedFlag,
           source: `${opts.source}@${getVault().nodeName}`,
         }),
       },
@@ -3845,13 +3858,15 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     if (typeof completed === 'boolean' && positionSec == null) {
       setItemWatchedState(String(itemId), completed, String(source || 'peer'));
     } else {
-      upsertPlaybackProgress(
-        String(itemId),
-        Number(positionSec ?? 0),
-        Number(durationSec ?? item.durationSec ?? 0),
-        typeof completed === 'boolean' ? completed : undefined,
-        String(source || 'peer')
-      );
+      // COR-12: for a multi-part audiobook a peer sends a position in the whole book. An older peer sends
+      // the current part's position and length instead; resolving without a partIndex judges completion on
+      // this hub's whole-book length, so finishing part 1 there no longer completes the book here.
+      const resolved = resolvePartProgress(item.extra, {
+        positionSec: Number(positionSec ?? 0),
+        durationSec: Number(durationSec ?? item.durationSec ?? 0),
+        completed: typeof completed === 'boolean' ? completed : undefined,
+      });
+      upsertPlaybackProgress(String(itemId), resolved.positionSec, resolved.durationSec, resolved.completed, String(source || 'peer'));
     }
     emitHubEvent('playback', {
       action: 'peer_progress',

@@ -24,7 +24,8 @@ internal sealed class MpvPlayerBridge
         List<string> Files,
         List<string> Subtitles,
         string Title,
-        int ResumeSec);
+        int ResumeSec,
+        int ResumePart = 0);
 
     private static bool IsAllowedLocalStreamUrl(string target)
     {
@@ -190,7 +191,7 @@ internal sealed class MpvPlayerBridge
                     FileName = player.ExecutablePath,
                     UseShellExecute = false
                 };
-                if (player.Name == "VLC" && req.ResumeSec > 5)
+                if (player.Name == "VLC" && req.ResumeSec > 5 && req.ResumePart == 0)
                 {
                     psi.ArgumentList.Add($"--start-time={req.ResumeSec}");
                 }
@@ -227,7 +228,15 @@ internal sealed class MpvPlayerBridge
         }
         mpvPsi.ArgumentList.Add($"--input-ipc-server={fullPipePath}");
         mpvPsi.ArgumentList.Add($"--force-media-title={req.Title}");
-        if (req.ResumeSec > 5)
+        // COR-12: several files are the parts of one audiobook. mpv applies --start to every playlist entry, so a
+        // multi-file resume starts at the right part and seeks once over IPC when that part has loaded.
+        bool multiPart = req.Files.Count > 1;
+        int startPart = multiPart && req.ResumePart > 0 && req.ResumePart < req.Files.Count ? req.ResumePart : 0;
+        if (multiPart)
+        {
+            if (startPart > 0) mpvPsi.ArgumentList.Add($"--playlist-start={startPart}");
+        }
+        else if (req.ResumeSec > 5)
         {
             mpvPsi.ArgumentList.Add($"--start={req.ResumeSec}");
         }
@@ -264,6 +273,9 @@ internal sealed class MpvPlayerBridge
             {
                 double lastPos = req.ResumeSec;
                 double lastDur = 0;
+                int? lastPart = multiPart ? startPart : null;
+                bool lastPartIsFinal = !multiPart || startPart == req.Files.Count - 1;
+                bool pendingSeek = multiPart && req.ResumeSec > 5;
                 bool reachedEof = false;
                 bool connectedOnce = false;
                 int consecutiveMisses = 0;
@@ -280,10 +292,18 @@ internal sealed class MpvPlayerBridge
                     if (probe.HasValue)
                     {
                         connectedOnce = true;
+                        if (pendingSeek)
+                        {
+                            pendingSeek = false;
+                            await ipc.CommandAsync("seek", req.ResumeSec, "absolute");
+                            await Task.Delay(250);
+                            probe = await ipc.GetNumberAsync("time-pos") ?? req.ResumeSec;
+                        }
                         lastPos = probe.Value;
                         double? dur = await ipc.GetNumberAsync("duration");
                         if (dur.HasValue && dur.Value > 0) lastDur = dur.Value;
-                        await PostProgressAsync(req.ItemId, lastPos, lastDur, null, fullPipePath, null);
+                        if (multiPart) (lastPart, lastPartIsFinal) = await ReadPartAsync(ipc, lastPart, lastPartIsFinal);
+                        await PostProgressAsync(req.ItemId, lastPos, lastDur, null, fullPipePath, null, lastPart);
                         postedPos = lastPos;
                         sincePost.Restart();
                         break;
@@ -305,24 +325,27 @@ internal sealed class MpvPlayerBridge
                         connectedOnce = true;
                         consecutiveMisses = 0;
                         double prevPos = lastPos;
+                        int? prevPart = lastPart;
                         lastPos = pos.Value;
                         double? dur = await ipc.GetNumberAsync("duration");
                         if (dur.HasValue && dur.Value > 0) lastDur = dur.Value;
+                        if (multiPart) (lastPart, lastPartIsFinal) = await ReadPartAsync(ipc, lastPart, lastPartIsFinal);
                         bool? eof = await ipc.GetBoolAsync("eof-reached");
-                        if (eof == true) reachedEof = true;
-                        bool doneNow = reachedEof || IsNearCompletion(lastPos, lastDur);
+                        // The end of one part of an audiobook is not the end of the book: only the last part counts.
+                        if (eof == true && lastPartIsFinal) reachedEof = true;
+                        bool doneNow = lastPartIsFinal && (reachedEof || IsNearCompletion(lastPos, lastDur));
                         bool paused = await ipc.GetBoolAsync("pause") == true;
 
                         string? evt = null;
                         if (paused && !wasPaused) evt = "pause";
-                        else if (lastPos < prevPos - 1 || lastPos > prevPos + SeekJumpSec) evt = "seek";
+                        else if (lastPart != prevPart || lastPos < prevPos - 1 || lastPos > prevPos + SeekJumpSec) evt = "seek";
                         wasPaused = paused;
 
                         bool due = !paused && Math.Abs(lastPos - postedPos) >= 1 && sincePost.Elapsed >= ProgressPostInterval;
                         bool newlyCompleted = doneNow && !completedPosted;
                         if (evt != null || due || newlyCompleted)
                         {
-                            await PostProgressAsync(req.ItemId, lastPos, lastDur, doneNow ? true : null, fullPipePath, evt);
+                            await PostProgressAsync(req.ItemId, lastPos, lastDur, doneNow ? true : null, fullPipePath, evt, lastPart);
                             if (doneNow) completedPosted = true;
                             postedPos = lastPos;
                             sincePost.Restart();
@@ -331,7 +354,7 @@ internal sealed class MpvPlayerBridge
                     else
                     {
                         bool? eof = await ipc.GetBoolAsync("eof-reached");
-                        if (eof == true) reachedEof = true;
+                        if (eof == true && lastPartIsFinal) reachedEof = true;
                         consecutiveMisses++;
                         // Tolerate transient seek/buffer/event hiccups while the player process is still running.
                         if (connectedOnce && consecutiveMisses >= 10) break;
@@ -341,13 +364,23 @@ internal sealed class MpvPlayerBridge
 
                 if (connectedOnce && (lastPos > 2 || reachedEof))
                 {
-                    bool finalCompleted = reachedEof || IsNearCompletion(lastPos, lastDur);
+                    bool finalCompleted = lastPartIsFinal && (reachedEof || IsNearCompletion(lastPos, lastDur));
                     double finalPos = finalCompleted && lastDur > 0 ? Math.Max(lastPos, lastDur) : lastPos;
-                    await PostProgressAsync(req.ItemId, finalPos, lastDur, finalCompleted ? true : null, fullPipePath, "stop");
+                    await PostProgressAsync(req.ItemId, finalPos, lastDur, finalCompleted ? true : null, fullPipePath, "stop", lastPart);
                     notifyProgressUpdated();
                 }
             }
         });
+    }
+
+    /// <summary>Current playlist entry (audiobook part) and whether it is the last one; keeps the last known values on a miss.</summary>
+    private static async Task<(int? Part, bool IsFinal)> ReadPartAsync(MpvIpcConnection ipc, int? lastPart, bool lastIsFinal)
+    {
+        double? pos = await ipc.GetNumberAsync("playlist-pos");
+        double? count = await ipc.GetNumberAsync("playlist-count");
+        if (!pos.HasValue || !count.HasValue || pos.Value < 0 || count.Value < 1) return (lastPart, lastIsFinal);
+        int part = (int)pos.Value;
+        return (part, part >= (int)count.Value - 1);
     }
 
     private static bool IsNearCompletion(double pos, double dur)
@@ -376,6 +409,13 @@ internal sealed class MpvPlayerBridge
 
         public MpvIpcConnection(string pipeName) => _pipeName = pipeName;
 
+        /// <summary>Sends an mpv command such as ["seek", 120, "absolute"]; true when mpv answered "success".</summary>
+        public async Task<bool> CommandAsync(params object[] args)
+        {
+            string json = JsonSerializer.Serialize(args);
+            return await SendAsync(json) is not null;
+        }
+
         public async Task<double?> GetNumberAsync(string property)
         {
             JsonElement? data = await GetPropertyAsync(property);
@@ -395,6 +435,13 @@ internal sealed class MpvPlayerBridge
         }
 
         private async Task<JsonElement?> GetPropertyAsync(string property)
+        {
+            JsonElement? reply = await SendAsync(JsonSerializer.Serialize(new object[] { "get_property", property }));
+            return reply is { } r && r.TryGetProperty("data", out var dataProp) ? dataProp.Clone() : null;
+        }
+
+        /// <summary>Sends one command (a JSON array) and returns mpv's whole reply on success, else null.</summary>
+        private async Task<JsonElement?> SendAsync(string commandJson)
         {
             try
             {
@@ -417,7 +464,7 @@ internal sealed class MpvPlayerBridge
                 }
 
                 int requestId = _nextRequestId++;
-                string cmd = $"{{\"command\":[\"get_property\",\"{property}\"],\"request_id\":{requestId}}}\n";
+                string cmd = $"{{\"command\":{commandJson},\"request_id\":{requestId}}}\n";
                 byte[] cmdBytes = Encoding.UTF8.GetBytes(cmd);
                 await _pipe.WriteAsync(cmdBytes, cts.Token);
                 await _pipe.FlushAsync(cts.Token);
@@ -442,7 +489,7 @@ internal sealed class MpvPlayerBridge
                         {
                             return null; // e.g. property unavailable before the file has loaded
                         }
-                        return root.TryGetProperty("data", out var dataProp) ? dataProp.Clone() : null;
+                        return root.Clone();
                     }
                     catch (JsonException)
                     {
@@ -469,7 +516,7 @@ internal sealed class MpvPlayerBridge
         public void Dispose() => Reset();
     }
 
-    private async Task PostProgressAsync(string itemId, double pos, double dur, bool? completed, string ipcPath, string? evt)
+    private async Task PostProgressAsync(string itemId, double pos, double dur, bool? completed, string ipcPath, string? evt, int? partIndex = null)
     {
         try
         {
@@ -482,6 +529,8 @@ internal sealed class MpvPlayerBridge
                 ["ipcPath"] = ipcPath
             };
             if (completed.HasValue) payload["completed"] = completed.Value;
+            // COR-12: parts of a multi-file audiobook share one itemId; the hub turns (part, offset) into a book position.
+            if (partIndex.HasValue) payload["partIndex"] = partIndex.Value;
             // "pause" | "seek" | "stop": the hub pushes tagged posts to peers at once and coalesces plain ticks.
             if (evt != null) payload["event"] = evt;
             string body = JsonSerializer.Serialize(payload);

@@ -962,6 +962,18 @@ async function runScan(): Promise<ScanResult> {
 
     // --- 3. AUDIOBOOKS (Media/Audiobooks) ---
     const abDir = path.join(MEDIA_ROOT, 'Audiobooks');
+    const abExtraStmt = db.prepare(`SELECT extra_json FROM media_items WHERE file_path = ?`);
+    /** A multi-part book whose stored part list or per-part durations no longer match the files on disk. */
+    const audiobookPartsStale = (primary: string, files: string[]): boolean => {
+      if (files.length < 2) return false;
+      let extra: any = {};
+      try {
+        extra = JSON.parse((abExtraStmt.get(primary) as { extra_json?: string } | undefined)?.extra_json || '{}');
+      } catch {}
+      const stored: unknown = extra?.files;
+      if (!Array.isArray(stored) || stored.length !== files.length || stored.some((f, i) => f !== files[i])) return true;
+      return !Array.isArray(extra?.partDurations) || extra.partDurations.length !== files.length;
+    };
     {
       const abGroups = new Map<string, string[]>();
       for (const filePath of walkRoot(abDir)) {
@@ -980,9 +992,16 @@ async function runScan(): Promise<ScanResult> {
         if (!st) continue;
         seenPaths.add(primary);
         const existing = existingByPath.get(primary);
-        if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
+        if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs) || audiobookPartsStale(primary, files)) {
           const id = hashId('ab', primary);
           const probe = await runProbe(primary);
+          // COR-12: players report progress per part, so the hub needs every part's length to turn
+          // (part, offset) into a position in the whole book and to judge completion on the total.
+          const partDurations: number[] = [Math.max(0, Math.round(probe.durationSec || 0))];
+          for (const part of files.slice(1)) {
+            partDurations.push(Math.max(0, Math.round((await runProbe(part)).durationSec || 0)));
+          }
+          const bookDurationSec = files.length > 1 ? partDurations.reduce((a, b) => a + b, 0) : probe.durationSec;
           const title = probe.tags.album || probe.tags.title || path.basename(groupPath, path.extname(groupPath));
           const author = probe.tags.artist || probe.tags.album_artist || 'Audiobook';
           let coverUrl: string | null = null;
@@ -1010,12 +1029,12 @@ async function runScan(): Promise<ScanResult> {
             coverUrl,
             primary,
             totalSize,
-            probe.durationSec,
+            bookDurationSec,
             '',
             '',
             probe.audioCodec || 'M4B',
             '[]',
-            JSON.stringify({ files }),
+            JSON.stringify(files.length > 1 ? { files, partDurations } : { files }),
             Math.floor(st.mtimeMs),
             Math.floor(st.birthtimeMs || st.mtimeMs),
             1

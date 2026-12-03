@@ -3,6 +3,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import { getMediaById, listContinueWatching, listPlaybackHistory, upsertPlaybackProgress } from './db.js';
+import { resolvePartProgress, splitBookPosition } from './audiobookParts.js';
 import { emitHubEvent } from './events.js';
 import { getFederatedItemAndChildren, parsePeerItemId, recordRemotePlaybackProgress } from './peerMesh.js';
 import {
@@ -205,6 +206,49 @@ async function getMpvProp(ipcPath: string, prop: string): Promise<any> {
   return res.ok ? res.data : null;
 }
 
+/** COR-12: index of the playing file when mpv holds a multi-file playlist (an audiobook's parts), else undefined. */
+async function getMpvPartIndex(ipcPath: string): Promise<{ partIndex: number; isLast: boolean } | undefined> {
+  const count = await getMpvProp(ipcPath, 'playlist-count');
+  if (typeof count !== 'number' || count < 2) return undefined;
+  const pos = await getMpvProp(ipcPath, 'playlist-pos');
+  if (typeof pos !== 'number' || !Number.isInteger(pos) || pos < 0) return undefined;
+  return { partIndex: pos, isLast: pos >= count - 1 };
+}
+
+/**
+ * Stores a player's progress for a local or peer item. Multi-file audiobooks are resolved from
+ * (partIndex, offset in part) into a position in the whole book (COR-12).
+ */
+function recordPlayerProgress(
+  itemId: string,
+  positionSec: number,
+  durationSec: number,
+  completed: boolean | undefined,
+  source: string,
+  partIndex?: number
+): void {
+  if (parsePeerItemId(itemId)) {
+    recordRemotePlaybackProgress({ peerItemId: itemId, positionSec, durationSec, completed, source, partIndex }).catch(() => {});
+    return;
+  }
+  const item = getMediaById(itemId);
+  const resolved = resolvePartProgress(item?.extra, { positionSec, durationSec, completed, partIndex });
+  upsertPlaybackProgress(itemId, resolved.positionSec, resolved.durationSec, resolved.completed, source);
+}
+
+/** Seeks once mpv has loaded the file: --start would apply to every later part of the playlist too. */
+function seekWhenLoaded(ipcPath: string, offsetSec: number): void {
+  void (async () => {
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (typeof (await getMpvProp(ipcPath, 'time-pos')) === 'number') {
+        await sendMpvCommand(ipcPath, ['seek', offsetSec, 'absolute']).catch(() => {});
+        return;
+      }
+    }
+  })();
+}
+
 function clearManagedSession(): void {
   if (!currentSession) return;
   if (currentSession.pollTimer) {
@@ -320,6 +364,8 @@ export async function startPlayback(opts: {
   let targetPath = '';
   let targetSubtitles: string[] = [];
   let title = 'MediaHub';
+  let partFiles: string[] = [];
+  let startPart = 0;
   let resumeSec = typeof opts.resumeSec === 'number' && Number.isFinite(opts.resumeSec) ? Math.max(0, Math.floor(opts.resumeSec)) : 0;
 
   if (opts.itemId) {
@@ -340,6 +386,18 @@ export async function startPlayback(opts: {
     title = targetItem.title;
     if (!opts.fromStart && opts.resumeSec === undefined && !targetItem.completed && targetItem.positionSec > 15) {
       resumeSec = targetItem.positionSec;
+    }
+    // COR-12: a multi-file audiobook plays as a playlist of its parts; the stored position is in the whole
+    // book, so resume picks the part that holds it and the offset inside that part.
+    const bookFiles: unknown = targetItem.extra?.files;
+    if (!parsePeerItemId(String(targetItem.id)) && Array.isArray(bookFiles) && bookFiles.length > 1) {
+      const files = bookFiles.map((f) => String(f));
+      if (files.every((f) => path.isAbsolute(f) && isPathInside(path.resolve(f), MEDIA_ROOT) && fs.existsSync(f))) {
+        partFiles = files;
+        const split = splitBookPosition(targetItem.extra, resumeSec);
+        startPart = split.partIndex;
+        resumeSec = Math.floor(split.offsetSec);
+      }
     }
   } else if (opts.filePath) {
     const resolved = path.resolve(opts.filePath);
@@ -388,23 +446,34 @@ export async function startPlayback(opts: {
     args.push('--no-stdin');
     if (ipcPath) args.push(`--mpv-input-ipc-server=${ipcPath}`);
     args.push(`--mpv-force-media-title=${title}`);
-    if (resumeSec > 5) args.push(`--mpv-start=${resumeSec}`);
+    if (partFiles.length > 1) {
+      // --start would apply to every later part as well; the offset is applied with one seek instead.
+      if (startPart > 0) args.push(`--mpv-playlist-start=${startPart}`);
+    } else if (resumeSec > 5) {
+      args.push(`--mpv-start=${resumeSec}`);
+    }
     for (const sub of targetSubtitles) args.push(`--mpv-sub-file=${sub}`);
-    args.push(targetPath);
+    if (partFiles.length > 1) args.push(...partFiles);
+    else args.push(targetPath);
   } else if (player.ipcCapable) {
     if (!player.name.toLowerCase().includes('mpv.net')) {
       args.push('--no-terminal');
     }
     if (ipcPath) args.push(`--input-ipc-server=${ipcPath}`);
     args.push(`--force-media-title=${title}`);
-    if (resumeSec > 5) args.push(`--start=${resumeSec}`);
+    if (partFiles.length > 1) {
+      if (startPart > 0) args.push(`--playlist-start=${startPart}`);
+    } else if (resumeSec > 5) {
+      args.push(`--start=${resumeSec}`);
+    }
     for (const sub of targetSubtitles) args.push(`--sub-file=${sub}`);
-    args.push('--', targetPath);
+    args.push('--', ...(partFiles.length > 1 ? partFiles : [targetPath]));
   } else {
-    if (player.name === 'VLC' && resumeSec > 5) {
+    if (player.name === 'VLC' && resumeSec > 5 && startPart === 0) {
       args.push(`--start-time=${resumeSec}`);
     }
-    args.push(targetPath);
+    if (partFiles.length > 1) args.push(...partFiles);
+    else args.push(targetPath);
   }
 
   const child = spawn(player.executable, args, {
@@ -433,32 +502,31 @@ export async function startPlayback(opts: {
     child,
   };
   currentSession = session;
+  if (useIpc && partFiles.length > 1 && resumeSec > 5) seekWhenLoaded(ipcPath, resumeSec);
 
   if (useIpc && targetItem?.id) {
     const itemId = targetItem.id;
-    const isPeer = Boolean(parsePeerItemId(itemId));
     const pollTimer = setInterval(async () => {
       if (currentSession !== session) {
         clearInterval(pollTimer);
         return;
       }
       const pos = await getMpvProp(ipcPath, 'time-pos');
-      const eofReached = (await getMpvProp(ipcPath, 'eof-reached')) === true;
+      const part = await getMpvPartIndex(ipcPath);
+      // Reaching the end of one part of a multi-file book is not the end of the book (COR-12).
+      const eofReached = (await getMpvProp(ipcPath, 'eof-reached')) === true && (!part || part.isLast);
       if (typeof pos === 'number' && Number.isFinite(pos)) {
         const dur = await getMpvProp(ipcPath, 'duration');
-        const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : targetItem?.durationSec ?? 0;
+        const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : part ? 0 : targetItem?.durationSec ?? 0;
         const doneFlag = eofReached ? true : undefined;
-        if (isPeer) {
-          recordRemotePlaybackProgress({
-            peerItemId: itemId,
-            positionSec: eofReached && durSec > 0 ? Math.max(pos, durSec) : pos,
-            durationSec: durSec,
-            completed: doneFlag,
-            source: IS_WINDOWS ? 'mpv' : 'iina',
-          }).catch(() => {});
-        } else {
-          upsertPlaybackProgress(itemId, eofReached && durSec > 0 ? Math.max(pos, durSec) : pos, durSec, doneFlag, IS_WINDOWS ? 'mpv' : 'iina');
-        }
+        recordPlayerProgress(
+          itemId,
+          eofReached && durSec > 0 ? Math.max(pos, durSec) : pos,
+          durSec,
+          doneFlag,
+          IS_WINDOWS ? 'mpv' : 'iina',
+          part?.partIndex
+        );
         emitHubEvent('playback', {
           action: 'progress',
           itemId,
@@ -574,14 +642,11 @@ export async function controlPlaybackAction(opts: {
     const itemId = currentSession?.itemId ?? lastKnownExternalIpc?.itemId;
     if (itemId && typeof pos === 'number' && pos > 2) {
       const durSec = typeof dur === 'number' && Number.isFinite(dur) ? dur : 0;
-      const source = IS_WINDOWS ? 'mpv' : 'iina';
       // COR-42: a peer stream's progress belongs to the peer item (as in the poll loop above); writing a
       // peer: id into playback_state left an orphan row the scanner pruned, losing the stop position.
-      if (parsePeerItemId(itemId)) {
-        await recordRemotePlaybackProgress({ peerItemId: itemId, positionSec: pos, durationSec: durSec, source }).catch(() => false);
-      } else {
-        upsertPlaybackProgress(itemId, pos, durSec, undefined, source);
-      }
+      // COR-12: a multi-file audiobook also reports which part is playing.
+      const part = await getMpvPartIndex(ipcPath);
+      recordPlayerProgress(itemId, pos, durSec, undefined, IS_WINDOWS ? 'mpv' : 'iina', part?.partIndex);
     }
     const r = await sendMpvCommand(ipcPath, ['quit']);
     clearManagedSession();

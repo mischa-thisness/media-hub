@@ -265,7 +265,10 @@ export function playInExternalPlayer(opts: {
   subtitles?: string[];
   subtitleCount?: number;
   title: string;
+  /** Seconds to start at; with resumePart, the offset inside that part. */
   resumeSec?: number;
+  /** COR-12: 0-based entry of `files` to start at (a multi-file audiobook resumed part-way through). */
+  resumePart?: number;
   sourceNode?: string;
   sourceLabel?: string;
 }): void {
@@ -294,6 +297,7 @@ export function playInExternalPlayer(opts: {
     subtitles: resolvedSubtitles,
     title: opts.title,
     resumeSec: Math.max(0, Math.floor(opts.resumeSec ?? 0)),
+    resumePart: Math.max(0, Math.floor(opts.resumePart ?? 0)),
     sourceNode: opts.sourceNode ?? '',
     sourceLabel: opts.sourceLabel ?? '',
   });

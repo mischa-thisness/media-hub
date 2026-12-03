@@ -17,6 +17,7 @@ const PROGRESS_SYNC_INTERVAL_MS = 15000;
 export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, onClose }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastSyncRef = useRef<number>(0);
+  const resumedTracksRef = useRef<Set<string>>(new Set());
   const track = queue[index];
   const playerName = getPlatformInfo().playerName;
   const [playing, setPlaying] = useState(true);
@@ -57,6 +58,8 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
         durationSec: Math.floor(dur),
         ...(typeof completed === 'boolean' ? { completed } : {}),
         ...(event ? { event } : {}),
+        // COR-12: parts of a multi-file audiobook share one itemId; the hub turns (part, offset) into a book position.
+        ...(typeof track.partIndex === 'number' ? { partIndex: track.partIndex } : {}),
         source: 'web',
       }),
     }).catch(() => {});
@@ -87,7 +90,15 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
             syncProgress(t, d);
           }
         }}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || track.duration || 0)}
+        onLoadedMetadata={(e) => {
+          setDuration(e.currentTarget.duration || track.duration || 0);
+          // Resume a book part-way through this part (set by the queue builder, applied once per track).
+          if (track.startSec && track.startSec > 5 && !resumedTracksRef.current.has(track.id)) {
+            resumedTracksRef.current.add(track.id);
+            e.currentTarget.currentTime = track.startSec;
+            setCurrentTime(track.startSec);
+          }
+        }}
         onPlay={() => setPlaying(true)}
         onPause={(e) => {
           setPlaying(false);
@@ -97,7 +108,9 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
         }}
         onEnded={(e) => {
           const d = e.currentTarget.duration || duration;
-          syncProgress(d, d, true, 'stop');
+          // The end of one part of an audiobook is not the end of the book: only the last part completes it.
+          const endsBook = typeof track.partIndex !== 'number' || index >= queue.length - 1;
+          syncProgress(d, d, endsBook ? true : undefined, 'stop');
           if (index < queue.length - 1) {
             onSelectIndex(index + 1);
           } else {
@@ -196,6 +209,7 @@ export const AudioMiniPlayer: React.FC<Props> = ({ queue, index, onSelectIndex, 
                 files: queue.map((q) => q.filePath).filter(Boolean),
                 title: track.title,
                 resumeSec: currentTime,
+                ...(typeof track.partIndex === 'number' ? { resumePart: track.partIndex } : {}),
               });
               onClose();
             }}

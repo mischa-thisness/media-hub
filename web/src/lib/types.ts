@@ -523,6 +523,10 @@ export interface AudioTrack {
   filePath: string;
   poster: string | null;
   kind: 'music' | 'audiobook';
+  /** COR-12: 0-based part of a multi-file audiobook; progress for it is posted with this partIndex. */
+  partIndex?: number;
+  /** Seconds into this track to start at (resuming a book part-way through). */
+  startSec?: number;
 }
 
 export type TorrentEngine = 'transmission';

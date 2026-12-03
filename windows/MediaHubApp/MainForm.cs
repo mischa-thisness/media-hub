@@ -297,6 +297,8 @@ internal sealed class MainForm : Form
         string title = GetString(body, "title");
         if (string.IsNullOrEmpty(title)) title = "MediaHub";
         int resumeSec = GetInt(body, "resumeSec");
+        // COR-12: playlist entry to start at when resuming a multi-file audiobook (resumeSec is then the offset in it).
+        int resumePart = Math.Max(0, GetInt(body, "resumePart"));
 
         var files = new List<string>();
         if (body.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Array)
@@ -311,6 +313,7 @@ internal sealed class MainForm : Form
         {
             files.Add(filePath);
         }
+        if (resumePart >= files.Count) resumePart = 0;
 
         var subtitles = new List<string>();
         if (body.TryGetProperty("subtitles", out var subsEl) && subsEl.ValueKind == JsonValueKind.Array)
@@ -323,7 +326,7 @@ internal sealed class MainForm : Form
         }
 
         _player.Play(
-            new MpvPlayerBridge.PlayRequest(itemId, files, subtitles, title, resumeSec),
+            new MpvPlayerBridge.PlayRequest(itemId, files, subtitles, title, resumeSec, resumePart),
             NotifyToast,
             () => ExecuteJs("window.__mediahubProgressUpdated && window.__mediahubProgressUpdated();"));
     }

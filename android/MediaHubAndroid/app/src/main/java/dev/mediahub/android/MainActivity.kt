@@ -541,6 +541,7 @@ class MainActivity : ComponentActivity() {
       val filePath = obj.optString("filePath")
       val title = obj.optString("title", "MediaHub")
       val resumeSec = obj.optLong("resumeSec", 0L)
+      val resumePart = obj.optInt("resumePart", 0)
       val sourceLabelHint = obj.optString("sourceLabel")
 
       val filesArr = obj.optJSONArray("files")
@@ -585,6 +586,7 @@ class MainActivity : ComponentActivity() {
         resumeSec = resumeSec,
         urls = plan.urls,
         subtitles = plan.subtitleUrls,
+        resumePart = resumePart,
       )
       playerLauncher.launch(intent)
     }

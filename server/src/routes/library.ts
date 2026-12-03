@@ -13,6 +13,7 @@ import {
   upsertPlaybackProgress,
 } from '../db.js';
 import { emitHubEvent } from '../events.js';
+import { resolvePartProgress } from '../audiobookParts.js';
 import {
   fetchRemoteEbookChapters,
   forgetArchivedAcrossMesh,
@@ -85,8 +86,10 @@ libraryRouter.get('/item/:id', (req, res) => {
 
 // Two-way playback progress sync (called by native mpv IPC watcher on macOS/Windows AND inline audio player — local + streamed peer items!)
 libraryRouter.post('/progress', async (req, res) => {
-  const { itemId, positionSec, durationSec, completed, source, ipcPath, event } = req.body ?? {};
+  const { itemId, positionSec, durationSec, completed, source, ipcPath, event, partIndex } = req.body ?? {};
   if (!itemId) return res.status(400).json({ error: 'Missing itemId' });
+  // COR-12: multi-file audiobook players add partIndex (0-based); positionSec/durationSec are then for that part.
+  const partIdx = typeof partIndex === 'number' && Number.isInteger(partIndex) && partIndex >= 0 ? partIndex : undefined;
   // Players add event: 'pause' | 'stop' | 'seek' to ticks that matter; plain ticks are coalesced for peers.
   const playerEvent = typeof event === 'string' ? event : '';
   const idStr = String(itemId);
@@ -99,6 +102,7 @@ libraryRouter.post('/progress', async (req, res) => {
       durationSec: Number(durationSec ?? 0),
       completed: typeof completed === 'boolean' ? completed : undefined,
       source: srcStr,
+      partIndex: partIdx,
     });
     if (!ok) return res.status(404).json({ error: 'Unknown remote itemId' });
     if (typeof ipcPath === 'string' && ipcPath.trim()) {
@@ -116,29 +120,29 @@ libraryRouter.post('/progress', async (req, res) => {
 
   const item = getMediaById(idStr);
   if (!item) return res.status(404).json({ error: 'Unknown itemId' });
-  upsertPlaybackProgress(
-    idStr,
-    Number(positionSec ?? 0),
-    Number(durationSec ?? item.durationSec ?? 0),
-    typeof completed === 'boolean' ? completed : undefined,
-    srcStr
-  );
+  const resolved = resolvePartProgress(item.extra, {
+    positionSec: Number(positionSec ?? 0),
+    durationSec: Number(durationSec ?? item.durationSec ?? 0),
+    completed: typeof completed === 'boolean' ? completed : undefined,
+    partIndex: partIdx,
+  });
+  upsertPlaybackProgress(idStr, resolved.positionSec, resolved.durationSec, resolved.completed, srcStr);
   if (typeof ipcPath === 'string' && ipcPath.trim()) {
     registerExternalIpcPath(idStr, ipcPath);
   }
   const updated = getMediaById(idStr);
   if (updated) {
     const pushNow =
-      completed === true || playerEvent === 'stop' || playerEvent === 'pause' || (updated.completed && !item.completed);
+      resolved.completed === true || playerEvent === 'stop' || playerEvent === 'pause' || (updated.completed && !item.completed);
     pushLocalProgressToPeers(updated, { immediate: pushNow });
   }
   emitHubEvent('playback', {
     action: 'progress',
     itemId: idStr,
     title: item.title,
-    positionSec: Number(positionSec ?? 0),
-    durationSec: Number(durationSec ?? item.durationSec ?? 0),
-    completed: typeof completed === 'boolean' ? completed : undefined,
+    positionSec: resolved.positionSec,
+    durationSec: resolved.durationSec || Number(item.durationSec ?? 0),
+    completed: resolved.completed,
   });
   res.json({ ok: true });
 });

@@ -58,6 +58,8 @@ class NativePlayerActivity : ComponentActivity() {
   private var sourceLabel: String = ""
   private var progressHubUrl: String = ""
   private var resumeSec: Long = 0L
+  private var resumePart: Int = 0
+  private var partCount: Int = 1
   private var lastSyncedSec: Long = -1L
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,6 +74,9 @@ class NativePlayerActivity : ComponentActivity() {
     progressHubUrl = intent.getStringExtra(EXTRA_PROGRESS_HUB_URL).orEmpty()
     resumeSec = intent.getLongExtra(EXTRA_RESUME_SEC, 0L).coerceAtLeast(0L)
     val urls = intent.getStringArrayListExtra(EXTRA_URLS).orEmpty()
+    partCount = urls.size.coerceAtLeast(1)
+    // COR-12: playlist entry to start at when resuming a multi-file audiobook (resumeSec is then the offset in it).
+    resumePart = intent.getIntExtra(EXTRA_RESUME_PART, 0).let { if (it in 0 until partCount) it else 0 }
     val subtitleUrls = intent.getStringArrayListExtra(EXTRA_SUBTITLES).orEmpty()
     val isAudioOnly = urls.firstOrNull()?.let { isLikelyAudio(it) } == true
 
@@ -249,8 +254,8 @@ class NativePlayerActivity : ComponentActivity() {
     }
 
     exo.setMediaItems(mediaItems)
-    if (resumeSec > 5L) {
-      exo.seekTo(0, resumeSec * 1000L)
+    if (resumeSec > 5L || resumePart > 0) {
+      exo.seekTo(resumePart, if (resumeSec > 5L) resumeSec * 1000L else 0L)
     }
 
     exo.addListener(
@@ -306,6 +311,9 @@ class NativePlayerActivity : ComponentActivity() {
     val p = player ?: return
     val posSec = (p.currentPosition / 1000L).coerceAtLeast(0L)
     val durSec = if (p.duration > 0 && p.duration != C.TIME_UNSET) p.duration / 1000L else 0L
+    // Several URLs are the parts of one audiobook: report which part, and let only the last part complete it.
+    val partIndex = if (partCount > 1) p.currentMediaItemIndex.coerceIn(0, partCount - 1) else -1
+    val markCompleted = forceCompleted && (partIndex < 0 || partIndex == partCount - 1)
     if (!forceCompleted && posSec < 2L) return
     if (!forceCompleted && posSec == lastSyncedSec) return
     lastSyncedSec = posSec
@@ -316,7 +324,8 @@ class NativePlayerActivity : ComponentActivity() {
       put("itemId", itemId)
       put("positionSec", if (forceCompleted && durSec > 0) durSec else posSec)
       put("durationSec", durSec)
-      if (forceCompleted) put("completed", true)
+      if (markCompleted) put("completed", true)
+      if (partIndex >= 0) put("partIndex", partIndex)
       if (event != null) put("event", event)
       put("source", "pixel-exo")
     }.toString()
@@ -434,6 +443,7 @@ class NativePlayerActivity : ComponentActivity() {
     const val EXTRA_SOURCE_LABEL = "source_label"
     const val EXTRA_PROGRESS_HUB_URL = "progress_hub_url"
     const val EXTRA_RESUME_SEC = "resume_sec"
+    const val EXTRA_RESUME_PART = "resume_part"
     const val EXTRA_URLS = "urls"
     const val EXTRA_SUBTITLES = "subtitles"
 
@@ -446,12 +456,14 @@ class NativePlayerActivity : ComponentActivity() {
       resumeSec: Long,
       urls: List<String>,
       subtitles: List<String>,
+      resumePart: Int = 0,
     ): Intent = Intent(context, NativePlayerActivity::class.java).apply {
       putExtra(EXTRA_ITEM_ID, itemId)
       putExtra(EXTRA_TITLE, title)
       putExtra(EXTRA_SOURCE_LABEL, sourceLabel)
       putExtra(EXTRA_PROGRESS_HUB_URL, progressHubUrl)
       putExtra(EXTRA_RESUME_SEC, resumeSec)
+      putExtra(EXTRA_RESUME_PART, resumePart)
       putStringArrayListExtra(EXTRA_URLS, ArrayList(urls))
       putStringArrayListExtra(EXTRA_SUBTITLES, ArrayList(subtitles))
     }

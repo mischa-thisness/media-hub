@@ -471,6 +471,8 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let subtitles = (body["subtitles"] as? [String])?.filter { !$0.isEmpty } ?? []
         let title = body["title"] as? String ?? "MediaHub"
         let resumeSec = (body["resumeSec"] as? NSNumber)?.intValue ?? 0
+        // COR-12: playlist entry to start at when resuming a multi-file audiobook (resumeSec is then the offset in it).
+        let resumePart = max(0, (body["resumePart"] as? NSNumber)?.intValue ?? 0)
 
         // Every entry is checked, not only the first: iina-cli has no end-of-options marker for files (its "--"
         // starts mpv options), so an unchecked second entry such as --mpv-script=... would become an option.
@@ -512,7 +514,15 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             args.append("--mpv-input-ipc-server=\(sockPath)")
         }
         args.append("--mpv-force-media-title=\(title)")
-        if resumeSec > 5 {
+        // Several files are the parts of one audiobook. mpv applies --start to every playlist entry, so a
+        // multi-file resume starts at the right part and seeks once over IPC when that part has loaded.
+        let multiPart = files.count > 1
+        let startPart = multiPart && resumePart < files.count ? resumePart : 0
+        if multiPart {
+            if startPart > 0 {
+                args.append("--mpv-playlist-start=\(startPart)")
+            }
+        } else if resumeSec > 5 {
             args.append("--mpv-start=\(resumeSec)")
         }
         for sub in subtitles where isAllowedSubtitleURL(sub) {
@@ -532,6 +542,9 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         DispatchQueue.global(qos: .utility).async {
             var lastPos: Double = Double(resumeSec)
             var lastDur: Double = 0
+            var lastPart: Int? = multiPart ? startPart : nil
+            var lastPartIsFinal = !multiPart || startPart == files.count - 1
+            var pendingSeek = multiPart && resumeSec > 5
             var reachedEof = false
             var connectedOnce = false
             var consecutiveMisses = 0
@@ -553,39 +566,58 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             while FileManager.default.fileExists(atPath: sockPath) {
                 let probe = self.queryMpvNumber(socketPath: sockPath, prop: "time-pos")
                 switch probe {
-                case .value(let pos):
+                case .value(var pos):
                     let firstRead = !connectedOnce
                     connectedOnce = true
                     consecutiveMisses = 0
                     consecutiveDisconnects = 0
+                    if pendingSeek {
+                        pendingSeek = false
+                        _ = self.mpvRequest(socketPath: sockPath, command: ["seek", resumeSec, "absolute"])
+                        Thread.sleep(forTimeInterval: 0.25)
+                        if case .value(let p) = self.queryMpvNumber(socketPath: sockPath, prop: "time-pos") {
+                            pos = p
+                        } else {
+                            pos = Double(resumeSec)
+                        }
+                    }
                     let prevPos = lastPos
+                    let prevPart = lastPart
                     lastPos = pos
                     if case .value(let d) = self.queryMpvNumber(socketPath: sockPath, prop: "duration"), d > 0 {
                         lastDur = d
                     }
-                    if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof {
+                    if multiPart,
+                       case .value(let pp) = self.queryMpvNumber(socketPath: sockPath, prop: "playlist-pos"),
+                       case .value(let pc) = self.queryMpvNumber(socketPath: sockPath, prop: "playlist-count"),
+                       pp >= 0, pc >= 1 {
+                        lastPart = Int(pp)
+                        lastPartIsFinal = Int(pp) >= Int(pc) - 1
+                    }
+                    // The end of one part of an audiobook is not the end of the book: only the last part counts.
+                    if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof, lastPartIsFinal {
                         reachedEof = true
                     }
-                    let doneNow = reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur)
+                    let doneNow = lastPartIsFinal && (reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur))
                     let paused = self.queryMpvBool(socketPath: sockPath, prop: "pause") ?? false
                     var event: String? = nil
                     if paused && !wasPaused {
                         event = "pause"
-                    } else if !firstRead && (pos < prevPos - 1 || pos > prevPos + seekJumpSec) {
+                    } else if !firstRead && (lastPart != prevPart || pos < prevPos - 1 || pos > prevPos + seekJumpSec) {
                         event = "seek"
                     }
                     wasPaused = paused
                     let due = !paused && abs(pos - postedPos) >= 1 && Date().timeIntervalSince(lastPostAt) >= postInterval
                     let newlyCompleted = doneNow && !completedPosted
                     if firstRead || event != nil || due || newlyCompleted {
-                        self.postLibraryProgress(itemId: itemId, pos: lastPos, dur: lastDur, completed: doneNow ? true : nil, ipcPath: sockPath, event: event)
+                        self.postLibraryProgress(itemId: itemId, pos: lastPos, dur: lastDur, completed: doneNow ? true : nil, ipcPath: sockPath, event: event, partIndex: lastPart)
                         if doneNow { completedPosted = true }
                         postedPos = pos
                         lastPostAt = Date()
                     }
                 case .transientMiss:
                     // Seek / buffer / async event burst — do NOT abort progress tracking on a transient hiccup!
-                    if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof {
+                    if let eof = self.queryMpvBool(socketPath: sockPath, prop: "eof-reached"), eof, lastPartIsFinal {
                         reachedEof = true
                     }
                     consecutiveMisses += 1
@@ -603,9 +635,9 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             }
 
             if connectedOnce && (lastPos > 2 || reachedEof) {
-                let finalCompleted = reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur)
+                let finalCompleted = lastPartIsFinal && (reachedEof || self.isNearCompletion(pos: lastPos, dur: lastDur))
                 let finalPos = finalCompleted && lastDur > 0 ? max(lastPos, lastDur) : lastPos
-                self.postLibraryProgress(itemId: itemId, pos: finalPos, dur: lastDur, completed: finalCompleted ? true : nil, ipcPath: sockPath, event: "stop")
+                self.postLibraryProgress(itemId: itemId, pos: finalPos, dur: lastDur, completed: finalCompleted ? true : nil, ipcPath: sockPath, event: "stop", partIndex: lastPart)
                 DispatchQueue.main.async { [weak self] in
                     self?.webView?.evaluateJavaScript("window.__mediahubProgressUpdated && window.__mediahubProgressUpdated();", completionHandler: nil)
                 }
@@ -640,6 +672,14 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func queryMpvPropertyRaw(socketPath: String, prop: String) -> (connected: Bool, data: Any?) {
+        return mpvRequest(socketPath: socketPath, command: ["get_property", prop])
+    }
+
+    /// Sends one mpv IPC command (for example ["seek", 120, "absolute"]) and returns its data on success.
+    private func mpvRequest(socketPath: String, command: [Any]) -> (connected: Bool, data: Any?) {
+        guard JSONSerialization.isValidJSONObject(command),
+              let cmdData = try? JSONSerialization.data(withJSONObject: command),
+              let cmdJson = String(data: cmdData, encoding: .utf8) else { return (false, nil) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return (false, nil) }
         defer { close(fd) }
@@ -664,7 +704,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         guard res == 0 else { return (false, nil) }
 
         let reqId = Int.random(in: 1000...999999)
-        let cmd = "{\"command\":[\"get_property\",\"\(prop)\"],\"request_id\":\(reqId)}\n"
+        let cmd = "{\"command\":\(cmdJson),\"request_id\":\(reqId)}\n"
         let written = cmd.withCString { write(fd, $0, strlen($0)) }
         guard written > 0 else { return (false, nil) }
 
@@ -709,7 +749,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return nil
     }
 
-    private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String, event: String? = nil) {
+    private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String, event: String? = nil, partIndex: Int? = nil) {
         guard let url = URL(string: "http://127.0.0.1:3100/api/hub/library/progress") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -727,6 +767,10 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         ]
         if let c = completed {
             payload["completed"] = c
+        }
+        // COR-12: parts of a multi-file audiobook share one itemId; the hub turns (part, offset) into a book position.
+        if let part = partIndex {
+            payload["partIndex"] = part
         }
         // "pause" | "seek" | "stop": the hub pushes tagged posts to peers at once and coalesces plain ticks.
         if let event = event {

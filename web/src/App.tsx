@@ -2891,9 +2891,9 @@ export function App() {
               if (nav === 'library') loadLibrary(libraryTab);
             }}
             onPlayTrailer={(key, title) => setActiveTrailer({ key, title })}
-            onPlayAudioQueue={(tracks) => {
+            onPlayAudioQueue={(tracks, startIndex) => {
               setAudioQueue(tracks);
-              setAudioIndex(0);
+              setAudioIndex(startIndex && startIndex > 0 && startIndex < tracks.length ? startIndex : 0);
             }}
             onOpenReader={(bk) => setActiveReader(bk)}
             onOpenEmulator={(gm) => setActiveRom(gm)}

@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatDuration, getPlatformInfo, isAndroidNativeShell, launchGameNative, playInExternalPlayer, resolveImgSrc, revealInFileManager } from '../lib/api';
+import { getPartDurations, splitBookPosition } from '../lib/audiobookParts';
 import type {
   AiModelTier,
   AudioTrack,
@@ -61,7 +62,7 @@ interface Props {
   onWatchlistChanged: () => void;
   onLibraryChanged: () => void;
   onPlayTrailer?: (trailerKey: string, title: string) => void;
-  onPlayAudioQueue?: (tracks: AudioTrack[]) => void;
+  onPlayAudioQueue?: (tracks: AudioTrack[], startIndex?: number) => void;
   onOpenReader?: (book: LocalMediaItem) => void;
   onOpenEmulator?: (game: LocalMediaItem) => void;
 }
@@ -1391,12 +1392,18 @@ export const CinemaModal: React.FC<Props> = ({
                           const playFiles = onAndroid
                             ? Array.from({ length: partCount }, (_, idx) => `/api/hub/file/${encodeURIComponent(lItem.id)}?part=${idx}`)
                             : rawFiles;
+                          // COR-12: the stored position is in the whole book; start at the part that holds it.
+                          const resume =
+                            playFiles.length > 1
+                              ? splitBookPosition(lItem.extra, lItem.positionSec)
+                              : { partIndex: 0, offsetSec: lItem.positionSec };
                           playInExternalPlayer({
                             itemId: lItem.id,
                             filePath: playFiles[0],
                             files: playFiles,
                             title: lItem.title,
-                            resumeSec: lItem.positionSec,
+                            resumeSec: resume.offsetSec,
+                            resumePart: resume.partIndex,
                             sourceNode: lItem.sourceNode,
                             sourceLabel: lItem.sourceLabel,
                           });
@@ -1411,18 +1418,29 @@ export const CinemaModal: React.FC<Props> = ({
                         <button
                           onClick={() => {
                             const files: string[] = Array.isArray(lItem.extra?.files) ? lItem.extra.files : [lItem.filePath];
+                            const multiPart = files.length > 1;
+                            const partDurations = getPartDurations(lItem.extra);
+                            const resume =
+                              !lItem.completed && lItem.positionSec > 15
+                                ? multiPart
+                                  ? splitBookPosition(lItem.extra, lItem.positionSec)
+                                  : { partIndex: 0, offsetSec: lItem.positionSec }
+                                : { partIndex: 0, offsetSec: 0 };
                             onPlayAudioQueue(
                               files.map((fp, idx) => ({
                                 id: `${lItem.id}-${idx}`,
                                 itemId: lItem.id,
-                                title: files.length > 1 ? `${lItem.title} (Part ${idx + 1})` : lItem.title,
+                                title: multiPart ? `${lItem.title} (Part ${idx + 1})` : lItem.title,
                                 artist: lItem.subtitle || 'Audiobook',
-                                duration: lItem.durationSec,
+                                duration: multiPart ? partDurations?.[idx] ?? 0 : lItem.durationSec,
                                 streamUrl: `/api/hub/file/${encodeURIComponent(lItem.id)}?part=${idx}`,
                                 filePath: fp,
                                 poster: lItem.poster,
                                 kind: 'audiobook',
-                              }))
+                                ...(multiPart ? { partIndex: idx } : {}),
+                                ...(idx === resume.partIndex && resume.offsetSec > 5 ? { startSec: resume.offsetSec } : {}),
+                              })),
+                              resume.partIndex
                             );
                           }}
                           className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer"
