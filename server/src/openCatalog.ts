@@ -3,6 +3,7 @@ import path from 'path';
 import { TtlCache } from './cache.js';
 import { IS_WINDOWS, MEDIA_ROOT } from './platform.js';
 import { safeUpstreamText } from './routes/torznab.js';
+import { hostMatchesDomain, safeFetch } from './safeFetch.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 
 const UA = 'MediaHub/4.3 (https://github.com/mischa-thisness/media-hub)';
@@ -610,7 +611,7 @@ export async function fetchNasaUhdShelf(
 
 export async function resolveNasaVideoAssets(collectionUrl: string): Promise<{ videoUrl: string; subtitleUrl: string | null } | null> {
   const parsed = validateDownloadUrl(collectionUrl, { allowLocalProwlarr: false });
-  if (!parsed.hostname.toLowerCase().endsWith('nasa.gov')) {
+  if (!hostMatchesDomain(parsed.hostname, 'nasa.gov')) {
     throw new Error('NASA asset collection URL must belong to nasa.gov');
   }
   const urls = await fetchOpenJson<string[]>(parsed.toString(), 12000);
@@ -932,23 +933,15 @@ function sanitizeFilename(title: string): string {
   );
 }
 
-async function fetchDirectWithSafeRedirects(rawUrl: string, timeoutMs = 120_000): Promise<globalThis.Response> {
-  let currentUrl = validateDownloadUrl(rawUrl, { allowLocalProwlarr: false }).toString();
-  for (let hop = 0; hop <= 3; hop++) {
-    const resp = await fetch(currentUrl, {
-      headers: { 'User-Agent': UA },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const loc = resp.headers.get('location') ?? '';
-    if (resp.status >= 300 && resp.status < 400 && loc) {
-      if (hop === 3) throw new Error('Too many redirects while downloading direct file');
-      currentUrl = validateDownloadUrl(new URL(loc, currentUrl).toString(), { allowLocalProwlarr: false }).toString();
-      continue;
-    }
-    return resp;
-  }
-  throw new Error('Redirect loop while downloading direct file');
+async function fetchDirectWithSafeRedirects(rawUrl: string, timeoutMs: number, maxBytes: number): Promise<globalThis.Response> {
+  // Every hop is re-validated against its resolved address and the socket is pinned to it (SEC-14).
+  return safeFetch(rawUrl, {
+    headers: { 'User-Agent': UA },
+    redirect: 'follow',
+    maxRedirects: 3,
+    signal: AbortSignal.timeout(timeoutMs),
+    maxBytes,
+  });
 }
 
 export async function downloadOpenMediaFile(opts: {
@@ -1014,7 +1007,7 @@ export async function downloadOpenMediaFile(opts: {
   const tmpPath = `${outPath}.part`;
   const maxBytes = MAX_BYTES_BY_TYPE[mType] ?? 150 * 1024 * 1024;
 
-  const resp = await fetchDirectWithSafeRedirects(resolvedUrl, mType === 'movie' || mType === 'tv' ? 300_000 : 90_000);
+  const resp = await fetchDirectWithSafeRedirects(resolvedUrl, mType === 'movie' || mType === 'tv' ? 300_000 : 90_000, maxBytes);
   if (!resp.ok || !resp.body) {
     throw new Error(`Direct download failed (HTTP ${resp.status})`);
   }
@@ -1073,7 +1066,7 @@ export async function downloadOpenMediaFile(opts: {
   let subtitlePath: string | null = null;
   if (subtitleUrl && (mType === 'movie' || mType === 'tv')) {
     try {
-      const subResp = await fetchDirectWithSafeRedirects(subtitleUrl, 15_000);
+      const subResp = await fetchDirectWithSafeRedirects(subtitleUrl, 15_000, 2 * 1024 * 1024);
       if (subResp.ok) {
         const subText = await subResp.text();
         if (subText.length > 20 && subText.length < 2 * 1024 * 1024) {

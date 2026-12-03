@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getDb, getMediaById } from './db.js';
+import { hostMatchesDomain, safeFetch } from './safeFetch.js';
 import { fetchJson } from './vault.js';
 
 export interface SubtitleCandidate {
@@ -75,16 +76,18 @@ export async function downloadSubtitleForItem(opts: {
   }
   const parsedUrl = new URL(opts.subtitleUrl);
   const allowedSubtitleHosts = ['strem.io', 'opensubtitles.org'];
-  const hostAllowed = allowedSubtitleHosts.some(
-    (h) => parsedUrl.hostname === h || parsedUrl.hostname.endsWith(`.${h}`)
-  );
-  if ((parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') || !hostAllowed) {
+  const isAllowedSubtitleUrl = (u: URL) =>
+    (u.protocol === 'https:' || u.protocol === 'http:') && allowedSubtitleHosts.some((h) => hostMatchesDomain(u.hostname, h));
+  if (!isAllowedSubtitleUrl(parsedUrl)) {
     throw new Error('Unsupported subtitle host');
   }
 
-  const resp = await fetch(opts.subtitleUrl, {
+  // The allowlist is re-checked on every redirect hop, and the resolved address must be public (SEC-14).
+  const resp = await safeFetch(opts.subtitleUrl, {
     headers: { 'User-Agent': 'MediaHub/4.1' },
     signal: AbortSignal.timeout(15000),
+    allowUrl: isAllowedSubtitleUrl,
+    maxBytes: 4 * 1024 * 1024,
   });
   if (!resp.ok) throw new Error(`Subtitle download failed (HTTP ${resp.status})`);
   const contentLen = Number(resp.headers.get('content-length') ?? 0);

@@ -4,9 +4,13 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { getBookMirrorUrls } from './customSources.js';
 import { MEDIA_ROOT } from './platform.js';
+import { safeFetch } from './safeFetch.js';
 import { validateDownloadUrl } from './torrentClient.js';
 
 const BOOKS_DIR = path.join(MEDIA_ROOT, 'Books');
+/** Ceiling for one book file from a mirror (SEC-14: a mirror or redirect target can no longer fill the disk). */
+const MAX_BOOK_BYTES = 512 * 1024 * 1024;
+const MAX_MIRROR_HTML_BYTES = 4 * 1024 * 1024;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export interface BookMirrorRelease {
@@ -33,10 +37,11 @@ function stripTags(s: string): string {
 
 async function fetchHtml(url: string, timeoutMs = 15000): Promise<string> {
   validateDownloadUrl(url, { allowLocalProwlarr: false });
-  const resp = await fetch(url, {
+  const resp = await safeFetch(url, {
     headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
     redirect: 'follow',
     signal: AbortSignal.timeout(timeoutMs),
+    maxBytes: MAX_MIRROR_HTML_BYTES,
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return resp.text();
@@ -135,10 +140,11 @@ export async function downloadBookFromMirror(
   const tmpPath = `${outPath}.part`;
 
   try {
-    const resp = await fetch(dlUrl, {
+    const resp = await safeFetch(dlUrl, {
       headers: { 'User-Agent': UA },
       redirect: 'follow',
       signal: AbortSignal.timeout(90_000),
+      maxBytes: MAX_BOOK_BYTES,
     });
     if (!resp.ok || !resp.body) {
       throw new Error(`Book mirror returned HTTP ${resp.status}`);

@@ -4,6 +4,7 @@ import { emitHubEvent } from './events.js';
 import { getFederatedTmdbMap } from './peerMesh.js';
 import { lookupLocalImdbRating } from './ratings.js';
 import { redactSecretUrl } from './secretUrl.js';
+import { hostMatchesDomain, safeFetch } from './safeFetch.js';
 import { validateDownloadUrl } from './torrentClient.js';
 import {
   findBestIndexedTorrent,
@@ -1097,12 +1098,22 @@ export function listCuratedPlaylists(): CuratedPlaylistSummary[] {
     });
 }
 
+/** Typed list sources and the only site each may be fetched from. */
+const SOURCE_TYPE_DOMAINS: Partial<Record<PlaylistSourceType, string>> = {
+  metacritic: 'metacritic.com',
+  rottentomatoes: 'rottentomatoes.com',
+  mdblist: 'mdblist.com',
+  goodreads: 'goodreads.com',
+  bookmarks: 'bookmarks.reviews',
+};
+
 export async function syncCuratedPlaylist(
   playlistId: string,
   opts: { fetchFn?: typeof fetch } = {}
 ): Promise<{ playlist: CuratedPlaylistSummary; itemCount: number; matchedCount: number }> {
   ensureBuiltinPlaylists();
-  const fetchFn = opts.fetchFn ?? fetch;
+  // safeFetch: every hop must resolve to a public address, with redirects re-checked and a byte cap (SEC-14).
+  const fetchFn: typeof fetch = opts.fetchFn ?? safeFetch;
   const db = getDb();
   const row = db.prepare(`SELECT * FROM curated_playlists WHERE id = ? OR slug = ?`).get(playlistId, playlistId) as any;
   if (!row) throw new Error('Playlist not found');
@@ -1111,6 +1122,15 @@ export async function syncCuratedPlaylist(
   const sourceUrl = String(row.source_url || '');
   const mediaType = String(row.media_type || 'movie') as PlaylistMediaType;
   let entries: ParsedPlaylistEntry[] = [];
+
+  // A stored source URL is re-validated on every sync, and typed sources must still point at their own site.
+  const expectedDomain = SOURCE_TYPE_DOMAINS[sourceType];
+  if (sourceUrl && (sourceType in SOURCE_TYPE_DOMAINS || ['rss', 'json', 'csv', 'text'].includes(sourceType))) {
+    const parsed = validateDownloadUrl(sourceUrl, { allowLocalProwlarr: false });
+    if (expectedDomain && !hostMatchesDomain(parsed.hostname, expectedDomain)) {
+      throw new Error(`Playlist source URL does not belong to ${expectedDomain}`);
+    }
+  }
 
   if (sourceType === 'metacritic') {
     const resp = await fetchFn(sourceUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(12000) });
@@ -1272,7 +1292,8 @@ export async function importExternalPlaylist(opts: {
   fetchFn?: typeof fetch;
 }): Promise<{ playlist: CuratedPlaylistSummary; itemCount: number; matchedCount: number }> {
   ensureBuiltinPlaylists();
-  const fetchFn = opts.fetchFn ?? fetch;
+  // safeFetch: every hop must resolve to a public address, with redirects re-checked and a byte cap (SEC-14).
+  const fetchFn: typeof fetch = opts.fetchFn ?? safeFetch;
   const rawUrl = String(opts.url || '').trim();
   const rawText = String(opts.rawText || '').trim();
   if (!rawUrl && !rawText) {
@@ -1293,7 +1314,7 @@ export async function importExternalPlaylist(opts: {
     const host = parsedUrl.hostname.toLowerCase();
     sourceUrl = parsedUrl.toString();
 
-    if (host.includes('mdblist.com')) {
+    if (hostMatchesDomain(host, 'mdblist.com')) {
       sourceType = 'mdblist';
       badge = 'MDBList';
       const jsonUrl = sourceUrl.endsWith('/json') ? sourceUrl : `${sourceUrl.replace(/\/+$/, '')}/json`;
@@ -1306,7 +1327,7 @@ export async function importExternalPlaylist(opts: {
         name = `MDBList: ${slugPart.replace(/[-_]+/g, ' ')}`;
       }
       if (entries.length > 0 && entries.every((e) => e.mediaType === 'tv')) mediaType = 'tv';
-    } else if (host.includes('themoviedb.org') && /\/list\/(\d+)/.test(parsedUrl.pathname)) {
+    } else if (hostMatchesDomain(host, 'themoviedb.org') && /\/list\/(\d+)/.test(parsedUrl.pathname)) {
       sourceType = 'tmdb';
       badge = 'TMDB List';
       const listId = parsedUrl.pathname.match(/\/list\/(\d+)/)![1];
@@ -1321,7 +1342,7 @@ export async function importExternalPlaylist(opts: {
       entries = parsed.items;
       if (!name) name = parsed.name;
       description = parsed.description;
-    } else if (host.includes('goodreads.com')) {
+    } else if (hostMatchesDomain(host, 'goodreads.com')) {
       sourceType = 'goodreads';
       badge = 'Goodreads';
       mediaType = opts.mediaType === 'audiobook' ? 'audiobook' : 'book';
@@ -1333,7 +1354,7 @@ export async function importExternalPlaylist(opts: {
         const titleTag = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.trim() || 'Goodreads List';
         name = titleTag.replace(/\s*\(\d+\s+books\)\s*$/i, '').trim();
       }
-    } else if (host.includes('rottentomatoes.com')) {
+    } else if (hostMatchesDomain(host, 'rottentomatoes.com')) {
       sourceType = 'rottentomatoes';
       badge = 'Rotten Tomatoes';
       const resp = await fetchFn(sourceUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(12000) });
@@ -1341,7 +1362,7 @@ export async function importExternalPlaylist(opts: {
       const html = await resp.text();
       entries = parseRottenTomatoesHtml(html, mediaType === 'tv' ? 'tv' : 'movie');
       if (!name) name = stripTags(html.match(/<title>([^<]+)<\/title>/i)?.[1] || 'Rotten Tomatoes List');
-    } else if (host.includes('bookmarks.reviews')) {
+    } else if (hostMatchesDomain(host, 'bookmarks.reviews')) {
       sourceType = 'bookmarks';
       badge = 'Book Marks';
       mediaType = 'book';
@@ -1892,7 +1913,6 @@ export function mergePeerCuratedPlaylists(
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            description = excluded.description,
-           source_url = excluded.source_url,
            item_count = excluded.item_count,
            matched_count = excluded.matched_count,
            last_synced_at = excluded.last_synced_at`
@@ -1901,8 +1921,10 @@ export function mergePeerCuratedPlaylists(
         String(pl.slug || pid),
         String(pl.name || 'Shared Playlist'),
         String(pl.description || ''),
-        String(pl.sourceType || 'text'),
-        String(pl.sourceUrl || ''),
+        // SEC-14: a peer shares items only. Its source type and URL are never stored, so a peer cannot make this
+        // hub fetch an address of its choosing on the next sync; such a list keeps the items the peer sent.
+        'text',
+        '',
         String(pl.mediaType || 'movie'),
         String(pl.badge || ''),
         pl.isBuiltin ? 1 : 0,

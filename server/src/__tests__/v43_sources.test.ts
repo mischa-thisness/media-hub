@@ -521,21 +521,21 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
     // Grab from a keyed custom source: the hub fetches the .torrent with the key re-attached.
     customMod.upsertCustomSource({ name: 'Keyed Indexer', adapter: 'torznab', baseUrl: 'https://indexer.example/api/torznab', apiKey: SOURCE_KEY });
     const fetched: string[] = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: any, init?: any) => {
-      const url = typeof input === 'string' ? input : String(input?.url ?? input);
+    // queueTorrent fetches through safeFetch (SEC-14); swap its transport, URL checks and redirects still run.
+    const safeFetchMod = await import('../safeFetch.js');
+    safeFetchMod.setSafeFetchTransportForTests(async (url: string) => {
       if (/^https:\/\/(indexer|other)\.example\//.test(url)) {
         fetched.push(url);
         return new Response(Buffer.concat([Buffer.from('d8:announce'), Buffer.alloc(40, 0x61), Buffer.from('e')]), { status: 200 });
       }
-      return realFetch(input, init);
-    }) as typeof fetch;
+      throw new Error(`unexpected fetch ${url}`);
+    });
     try {
       // What a client sends back after a search: the stored, redacted link.
       await torrentMod.queueTorrent({ downloadUrl: 'https://indexer.example/dl/7?file=Keyed+Release', downloadDir: DOWNLOADS_DIR });
       await torrentMod.queueTorrent({ downloadUrl: 'https://other.example/dl/7?file=Other', downloadDir: DOWNLOADS_DIR });
     } finally {
-      globalThis.fetch = realFetch;
+      safeFetchMod.setSafeFetchTransportForTests(null);
     }
     assert.deepEqual(fetched, [
       `https://indexer.example/dl/7?file=Keyed+Release&apikey=${SOURCE_KEY}`,

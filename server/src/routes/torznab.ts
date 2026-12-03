@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { TtlCache } from '../cache.js';
 import { getCustomSourceById } from '../customSources.js';
+import { safeFetch } from '../safeFetch.js';
 import { isValidTorrentHash, validateDownloadUrl } from '../torrentClient.js';
 import { isAdultReleaseTitle, queryDhtCsvSource, queryRssMagnetSource, queryTorznabSource } from '../torrentIndex.js';
 import { enrichMagnetWithTrackers } from '../vault.js';
@@ -94,10 +95,11 @@ export async function safeUpstreamText(
     try {
       let currentUrl = validateDownloadUrl(rawUrl, { allowLocalProwlarr: false }).toString();
       for (let hop = 0; hop <= 2; hop++) {
-        const resp = await fetch(currentUrl, {
+        const resp = await safeFetch(currentUrl, {
           headers: { 'User-Agent': UA, ...(opts.headers ?? {}) },
           redirect: 'manual',
           signal: AbortSignal.timeout(timeoutMs),
+          maxBytes,
         });
         const loc = resp.headers.get('location') ?? '';
         if (resp.status >= 300 && resp.status < 400 && loc) {

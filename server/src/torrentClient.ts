@@ -9,6 +9,7 @@ import {
   startTransmissionBackground,
 } from './platform.js';
 import { listCustomSources } from './customSources.js';
+import { safeFetch } from './safeFetch.js';
 import { withCustomSourceApiKey, withProwlarrApiKey } from './secretUrl.js';
 import { enrichMagnetWithTrackers, getVault, readCachedTrackerLines, transmissionRpc } from './vault.js';
 
@@ -394,7 +395,13 @@ export async function queueTorrent(opts: {
   let currentUrl = validateDownloadUrl(keyedUrl).toString();
   let dlResp: globalThis.Response | null = null;
   for (let hop = 0; hop <= 2; hop++) {
-    dlResp = await fetch(currentUrl, { redirect: 'manual', signal: AbortSignal.timeout(12000) });
+    // safeFetch re-checks the resolved address of every hop and pins the socket to it (SEC-14).
+    dlResp = await safeFetch(currentUrl, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+      allowLocalProwlarr: true,
+      maxBytes: MAX_TORRENT_BYTES,
+    });
     const loc = dlResp.headers.get('location') ?? '';
     if (loc.toLowerCase().startsWith('magnet:')) {
       const enriched = enrichMagnetWithTrackers(loc);
