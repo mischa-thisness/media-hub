@@ -215,6 +215,15 @@ db.exec(`
     applied_locally_at INTEGER DEFAULT 0
   );
 
+  -- Deleted watchlist entries and cleared ratings (COR-11), exchanged with peers so a removal is not undone by
+  -- a peer that still has the entry. kind is 'watchlist' or 'rating'; the newer of row time and deleted_at wins.
+  CREATE TABLE IF NOT EXISTS state_tombstones (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, key)
+  );
+
   -- Removal requests from other hubs (remove-files calls and sync tombstones) wait here for local approval (SEC-3)
   CREATE TABLE IF NOT EXISTS peer_removal_requests (
     id TEXT PRIMARY KEY,
@@ -1102,16 +1111,49 @@ export function getUserRating(key: string): { stars: number; note: string; updat
   }
 }
 
+// --- Watchlist / rating deletion tombstones (COR-11) ---
+
+export type StateTombstoneKind = 'watchlist' | 'rating';
+
+/** Records (or moves forward) the deletion time of a watchlist entry or rating. */
+export function recordStateTombstone(kind: StateTombstoneKind, key: string, deletedAt = Date.now()): void {
+  if (!key) return;
+  db.prepare(
+    `INSERT INTO state_tombstones (kind, key, deleted_at) VALUES (?, ?, ?)
+     ON CONFLICT(kind, key) DO UPDATE SET deleted_at = MAX(state_tombstones.deleted_at, excluded.deleted_at)`
+  ).run(kind, key, Math.floor(deletedAt));
+}
+
+/** Deletion time of a watchlist entry or rating, or 0 when it was never deleted. */
+export function getStateTombstone(kind: StateTombstoneKind, key: string): number {
+  const r = db.prepare(`SELECT deleted_at FROM state_tombstones WHERE kind = ? AND key = ?`).get(kind, key) as
+    | { deleted_at?: number }
+    | undefined;
+  return Number(r?.deleted_at ?? 0);
+}
+
+export function clearStateTombstone(kind: StateTombstoneKind, key: string): void {
+  db.prepare(`DELETE FROM state_tombstones WHERE kind = ? AND key = ?`).run(kind, key);
+}
+
+export function listStateTombstones(kind: StateTombstoneKind): Array<{ key: string; deletedAt: number }> {
+  const rows = db.prepare(`SELECT key, deleted_at FROM state_tombstones WHERE kind = ? ORDER BY deleted_at DESC`).all(kind) as any[];
+  return rows.map((r) => ({ key: String(r.key), deletedAt: Number(r.deleted_at) }));
+}
+
 export function upsertUserRating(opts: { key: string; mediaType: string; title: string; stars: number; note?: string }) {
   const stars = Math.min(5, Math.max(0, Math.round(opts.stars)));
+  const now = Date.now();
   if (stars === 0) {
     db.prepare(`DELETE FROM user_ratings WHERE key = ?`).run(opts.key);
+    // A cleared rating is a deletion peers must learn about, or their copy would bring it back (COR-11)
+    recordStateTombstone('rating', opts.key, now);
     return null;
   }
-  const now = Date.now();
   db.prepare(
     `INSERT OR REPLACE INTO user_ratings (key, media_type, title, stars, note, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(opts.key, opts.mediaType, opts.title, stars, opts.note ?? '', now);
+  clearStateTombstone('rating', opts.key);
   return { stars, note: opts.note ?? '', updatedAt: now };
 }
 
@@ -1172,8 +1214,10 @@ export function toggleWatchlistItem(item: {
   const exists = db.prepare(`SELECT 1 FROM watchlist WHERE key = ?`).get(item.key);
   if (exists) {
     db.prepare(`DELETE FROM watchlist WHERE key = ?`).run(item.key);
+    recordStateTombstone('watchlist', item.key);
     return false;
   }
+  clearStateTombstone('watchlist', item.key);
   db.prepare(
     `INSERT INTO watchlist (key, media_type, title, subtitle, year, poster_url, backdrop_url, rating, payload_json, added_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1204,6 +1248,7 @@ export function upsertWatchlistItem(item: {
   payload?: Record<string, any>;
 }) {
   const now = Date.now();
+  clearStateTombstone('watchlist', item.key);
   db.prepare(
     `INSERT INTO watchlist (key, media_type, title, subtitle, year, poster_url, backdrop_url, rating, payload_json, added_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1233,7 +1278,9 @@ export function upsertWatchlistItem(item: {
 
 export function removeWatchlistItem(key: string): boolean {
   const res = db.prepare(`DELETE FROM watchlist WHERE key = ?`).run(key) as { changes?: number };
-  return Number(res?.changes ?? 0) > 0;
+  const removed = Number(res?.changes ?? 0) > 0;
+  if (removed) recordStateTombstone('watchlist', key);
+  return removed;
 }
 
 export function getLibraryCounts(): Record<string, number> {

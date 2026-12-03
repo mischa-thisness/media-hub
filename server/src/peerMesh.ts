@@ -18,14 +18,17 @@ import {
   getLocalTmdbMetaMap,
   getMediaById,
   getShowWatchStats,
+  getStateTombstone,
   listArchivedMediaSnapshots,
   listChildren,
   listMediaByCategoriesPage,
   listPeerTombstones,
+  listStateTombstones,
   listUserRatings,
   listWatchlist,
   markPeerTombstoneApplied,
   normalizeTitleKey,
+  recordStateTombstone,
   setItemWatchedState,
   upsertArchivedMediaItem,
   upsertPeerTombstone,
@@ -846,9 +849,12 @@ function buildLocalSyncPayload() {
     }
   }
 
-  // 3. Watchlist & User Ratings (non-adult)
+  // 3. Watchlist & User Ratings (non-adult), plus their deletions (COR-11) so a removed entry or cleared
+  // rating is not brought back by a peer that still has it
   const watchlist = listWatchlist().filter((w) => w.mediaType !== 'adult');
   const ratings = listUserRatings(0).filter((r) => r.mediaType !== 'adult');
+  const watchlistTombstones = listStateTombstones('watchlist');
+  const ratingTombstones = listStateTombstones('rating');
 
   // 4. Watched-Archived Library Snapshots & Deletion Tombstones (strictly non-adult). COR-41: all of them, not
   // the newest 400, so a peer that was offline through many removals still converges. Delta sync sends only
@@ -861,7 +867,9 @@ function buildLocalSyncPayload() {
     nodeLabel: getVault().nodeLabel,
     playback: Array.from(playbackMap.values()),
     watchlist,
+    watchlistTombstones,
     ratings,
+    ratingTombstones,
     archivedItems,
     tombstones,
   };
@@ -876,6 +884,8 @@ interface SyncSenderContext {
 }
 
 const MAX_TOMBSTONES_PER_SYNC = 1000;
+/** Watchlist / rating deletion tombstones merged from one sync body at most (COR-11). */
+const MAX_STATE_TOMBSTONES_PER_SYNC = 5000;
 
 /** canonicalKey -> local (non-adult) media item id; an indexed lookup on media_items.canonical_key (PERF-17). */
 type LocalCanonicalLookup = (canonicalKey: string) => string | null;
@@ -972,12 +982,35 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
   // 1. Merge playback records (Last-Write-Wins on lastPlayedAt)
   playbackMerged = mergePlaybackRecords(payload?.playback, fromNode, lookupLocalByCanonicalKey);
 
-  // 2. Merge watchlist (additive by key) and 3. user ratings, in one transaction (PERF-3)
+  // 2. Merge watchlist and 3. user ratings, in one transaction (PERF-3). Deletions travel as tombstones
+  // (COR-11): the newer of an entry's addedAt / updatedAt and its deletedAt wins, on both sides.
   withTransaction(() => {
+    const stateTombstones = (raw: unknown): Array<{ key: string; deletedAt: number }> => {
+      const out: Array<{ key: string; deletedAt: number }> = [];
+      for (const t of Array.isArray(raw) ? raw.slice(0, MAX_STATE_TOMBSTONES_PER_SYNC) : []) {
+        const key = String((t as any)?.key || '').trim();
+        // Clamped to our clock; an implausibly future deletion is not believed at all
+        const when = normalizeDeletedAt((t as any)?.deletedAt);
+        if (key && when) out.push({ key, deletedAt: when.effective });
+      }
+      return out;
+    };
+
+    for (const t of stateTombstones(payload?.watchlistTombstones)) {
+      recordStateTombstone('watchlist', t.key, t.deletedAt);
+      const row = db.prepare(`SELECT added_at FROM watchlist WHERE key = ?`).get(t.key) as { added_at?: number } | undefined;
+      if (row && Number(row.added_at ?? 0) <= t.deletedAt) {
+        db.prepare(`DELETE FROM watchlist WHERE key = ?`).run(t.key);
+        watchlistMerged++;
+      }
+    }
+
     for (const w of Array.isArray(payload?.watchlist) ? payload.watchlist : []) {
       const key = String(w?.key || '').trim();
       const title = String(w?.title || '').trim();
       if (!key || !title || w.mediaType === 'adult') continue;
+      const deletedAt = getStateTombstone('watchlist', key);
+      if (deletedAt > 0 && Number(w.addedAt || 0) <= deletedAt) continue;
       const exists = db.prepare(`SELECT 1 FROM watchlist WHERE key = ?`).get(key);
       if (!exists) {
         const { key: _k, mediaType, title: _t, subtitle, year, poster, backdrop, rating, addedAt, ...rest } = w;
@@ -1000,13 +1033,24 @@ async function applyIncomingSyncPayload(payload: any, fromNode: string, sender: 
       }
     }
 
-    // 3. Merge user ratings (Last-Write-Wins on updatedAt)
+    // 3. Merge user ratings (Last-Write-Wins on updatedAt; a cleared rating is a tombstone)
+    for (const t of stateTombstones(payload?.ratingTombstones)) {
+      recordStateTombstone('rating', t.key, t.deletedAt);
+      const row = db.prepare(`SELECT updated_at FROM user_ratings WHERE key = ?`).get(t.key) as { updated_at?: number } | undefined;
+      if (row && Number(row.updated_at ?? 0) <= t.deletedAt) {
+        db.prepare(`DELETE FROM user_ratings WHERE key = ?`).run(t.key);
+        ratingsMerged++;
+      }
+    }
+
     for (const r of Array.isArray(payload?.ratings) ? payload.ratings : []) {
       const key = String(r?.key || '').trim();
       const title = String(r?.title || '').trim();
       const stars = Number(r?.stars ?? 0);
       const updatedAt = Number(r?.updatedAt ?? 0);
       if (!key || !title || stars <= 0 || r.mediaType === 'adult') continue;
+      const clearedAt = getStateTombstone('rating', key);
+      if (clearedAt > 0 && updatedAt <= clearedAt) continue;
       const cur = db.prepare(`SELECT updated_at FROM user_ratings WHERE key = ?`).get(key) as { updated_at?: number } | undefined;
       if (!cur || updatedAt > Number(cur.updated_at ?? 0)) {
         upsertUserRating({
@@ -1305,13 +1349,30 @@ const STATE_SYNC_VERSION = 2;
 const STATE_SYNC_FULL_RESEND_MS = 6 * 60 * 60_000;
 const MAX_SERVED_SYNC_STATES = 64;
 
-type SyncSection = 'playback' | 'watchlist' | 'ratings' | 'archivedItems' | 'tombstones';
-const SYNC_SECTIONS: SyncSection[] = ['playback', 'watchlist', 'ratings', 'archivedItems', 'tombstones'];
+type SyncSection =
+  | 'playback'
+  | 'watchlist'
+  | 'watchlistTombstones'
+  | 'ratings'
+  | 'ratingTombstones'
+  | 'archivedItems'
+  | 'tombstones';
+const SYNC_SECTIONS: SyncSection[] = [
+  'playback',
+  'watchlist',
+  'watchlistTombstones',
+  'ratings',
+  'ratingTombstones',
+  'archivedItems',
+  'tombstones',
+];
+/** Sections whose records are identified by `key` rather than `canonicalKey`. */
+const KEYED_SYNC_SECTIONS = new Set<SyncSection>(['watchlist', 'watchlistTombstones', 'ratings', 'ratingTombstones']);
 type SyncFingerprints = Record<SyncSection, Map<string, string>>;
 type LocalSyncPayload = ReturnType<typeof buildLocalSyncPayload>;
 
 function syncRecordId(section: SyncSection, rec: any): string {
-  return section === 'watchlist' || section === 'ratings' ? String(rec?.key ?? '') : String(rec?.canonicalKey ?? '');
+  return KEYED_SYNC_SECTIONS.has(section) ? String(rec?.key ?? '') : String(rec?.canonicalKey ?? '');
 }
 
 function fingerprintSyncPayload(payload: LocalSyncPayload): SyncFingerprints {
@@ -1355,7 +1416,15 @@ const SYNC_BATCH_MAX_RECORDS = 1000;
 /** Requests one peer gets per sync round at most; whatever is left goes out in the next round. */
 const MAX_SYNC_EXCHANGES_PER_ROUND = 200;
 /** Batches follow the order applyIncomingSyncPayload merges sections in. */
-const SYNC_BATCH_ORDER: SyncSection[] = ['playback', 'watchlist', 'ratings', 'tombstones', 'archivedItems'];
+const SYNC_BATCH_ORDER: SyncSection[] = [
+  'playback',
+  'watchlist',
+  'watchlistTombstones',
+  'ratings',
+  'ratingTombstones',
+  'tombstones',
+  'archivedItems',
+];
 
 /** Batch size in bytes: SYNC_BATCH_MAX_BYTES, or lower via MEDIAHUB_PEER_SYNC_BATCH_BYTES (at least 1 KiB). */
 function resolveSyncBatchBytes(): number {

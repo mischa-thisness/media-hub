@@ -734,6 +734,63 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.equal(denied.status, 403);
   });
 
+  it('COR-11: removed watchlist entries and cleared ratings stay gone when a peer still has them', async () => {
+    const db = dbMod.getDb();
+    const wl = (key: string) => db.prepare(`SELECT added_at FROM watchlist WHERE key = ?`).get(key) as { added_at: number } | undefined;
+    const rating = (key: string) => db.prepare(`SELECT stars FROM user_ratings WHERE key = ?`).get(key) as { stars: number } | undefined;
+    const entry = { mediaType: 'movie', title: 'Tomb Film', subtitle: '', year: '2026' };
+
+    // Local add then remove leaves a tombstone; the peer's older copy must not bring it back
+    assert.equal(dbMod.toggleWatchlistItem({ key: 'movie:cor11', ...entry }), true);
+    const addedAt = wl('movie:cor11')!.added_at;
+    assert.equal(dbMod.toggleWatchlistItem({ key: 'movie:cor11', ...entry }), false);
+    assert.ok(dbMod.getStateTombstone('watchlist', 'movie:cor11') >= addedAt);
+    dbMod.upsertUserRating({ key: 'movie:cor11', mediaType: 'movie', title: 'Tomb Film', stars: 4 });
+    const ratedAt = dbMod.getUserRating('movie:cor11')!.updatedAt;
+    dbMod.upsertUserRating({ key: 'movie:cor11', mediaType: 'movie', title: 'Tomb Film', stars: 0 });
+    assert.equal(rating('movie:cor11'), undefined);
+
+    const stale = await signedPost(peerToken, '/api/hub/peer/remote/sync', {
+      nodeName: 'desk-pc',
+      watchlist: [{ key: 'movie:cor11', ...entry, addedAt }],
+      ratings: [{ key: 'movie:cor11', mediaType: 'movie', title: 'Tomb Film', stars: 4, updatedAt: ratedAt }],
+    });
+    assert.equal(stale.status, 200);
+    assert.equal(wl('movie:cor11'), undefined);
+    assert.equal(rating('movie:cor11'), undefined);
+    // ...and our answer tells the peer about both deletions
+    const answer = JSON.parse(stale.body);
+    assert.ok(answer.watchlistTombstones.some((t: any) => t.key === 'movie:cor11'));
+    assert.ok(answer.ratingTombstones.some((t: any) => t.key === 'movie:cor11'));
+
+    // A re-add on the peer after the removal wins (last write wins)
+    const later = Date.now() + 1000;
+    const readd = await signedPost(peerToken, '/api/hub/peer/remote/sync', {
+      nodeName: 'desk-pc',
+      watchlist: [{ key: 'movie:cor11', ...entry, addedAt: later }],
+      ratings: [{ key: 'movie:cor11', mediaType: 'movie', title: 'Tomb Film', stars: 5, updatedAt: later }],
+    });
+    assert.equal(readd.status, 200);
+    assert.ok(wl('movie:cor11'));
+    assert.equal(rating('movie:cor11')?.stars, 5);
+
+    // A deletion made on the peer removes our older copy; a far-future deletion is not believed
+    dbMod.toggleWatchlistItem({ key: 'movie:cor11b', ...entry });
+    dbMod.upsertUserRating({ key: 'movie:cor11b', mediaType: 'movie', title: 'Tomb Film', stars: 3 });
+    const removedOnPeer = await signedPost(peerToken, '/api/hub/peer/remote/sync', {
+      nodeName: 'desk-pc',
+      watchlistTombstones: [
+        { key: 'movie:cor11b', deletedAt: Date.now() + 500 },
+        { key: 'movie:cor11', deletedAt: Date.now() + 400 * 86_400_000 },
+      ],
+      ratingTombstones: [{ key: 'movie:cor11b', deletedAt: Date.now() + 500 }],
+    });
+    assert.equal(removedOnPeer.status, 200);
+    assert.equal(wl('movie:cor11b'), undefined);
+    assert.equal(rating('movie:cor11b'), undefined);
+    assert.ok(wl('movie:cor11'));
+  });
+
   it('records the acting identity for every state-changing request without logging token values', async () => {
     const raw = fs.readFileSync(auditMod.getAuditLogPath(), 'utf8');
     for (const tok of [peerToken, deviceToken, autoPeerToken, LEGACY_TOKEN]) assert.equal(raw.includes(tok), false);
