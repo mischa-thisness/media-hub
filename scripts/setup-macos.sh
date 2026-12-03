@@ -87,7 +87,7 @@ echo "==> Creating MediaHub data & library folders..."
 for d in \
   "$DATA_DIR" \
   "$MEDIA_ROOT/Movies" "$MEDIA_ROOT/TV" "$MEDIA_ROOT/Music" "$MEDIA_ROOT/Audiobooks" \
-  "$MEDIA_ROOT/Books" "$MEDIA_ROOT/Games" "$MEDIA_ROOT/Whisparr" \
+  "$MEDIA_ROOT/Books" "$MEDIA_ROOT/Games" \
   "$DOWNLOADS_ROOT/tor/incom" "$DOWNLOADS_ROOT/tor/comp"; do
   mkdir -p "$d"
 done
