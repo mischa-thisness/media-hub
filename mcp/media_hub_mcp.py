@@ -151,6 +151,11 @@ def _remote_token_configured() -> bool:
     return bool(_get_configured_remote_token() or _get_configured_remote_token_sha256())
 
 
+def _local_token_required() -> bool:
+    """MEDIAHUB_MCP_REQUIRE_TOKEN: loopback callers must present the token too (mirrors server/src/mcp.ts)."""
+    return os.environ.get("MEDIAHUB_MCP_REQUIRE_TOKEN", "").strip().lower() in ("1", "true", "yes")
+
+
 def _remote_token_matches(provided: str) -> bool:
     """Constant-time check of a presented bearer token against the plain token or its configured SHA-256."""
     if not provided:
@@ -1197,6 +1202,11 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return False
                 self.token_authenticated = True
+            elif tok_configured and _local_token_required():
+                # MEDIAHUB_MCP_REQUIRE_TOKEN=1 (same switch as the daemon): loopback callers need the token too,
+                # which is what SECURITY.md tells shared machines to set.
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return False
             else:
                 # Without a token only a genuinely local caller is served: loopback socket, no reverse-proxy
                 # headers (a local proxy relays remote clients from 127.0.0.1), and a Host naming loopback on
@@ -1554,6 +1564,21 @@ def run_self_test() -> int:
                 assert c_bad == 401
                 c_none, _, _ = _http_call(f"{base}/api/v1/status", headers={"X-Forwarded-For": "203.0.113.7"})
                 assert c_none == 401
+                # MEDIAHUB_MCP_REQUIRE_TOKEN=1: a plain loopback caller without the token is refused as well.
+                old_require = os.environ.pop("MEDIAHUB_MCP_REQUIRE_TOKEN", None)
+                try:
+                    c_loop, _, _ = _http_call(f"{base}/api/v1/status", headers={"Host": f"localhost:{tk_port}"})
+                    assert c_loop == 200
+                    os.environ["MEDIAHUB_MCP_REQUIRE_TOKEN"] = "1"
+                    c_req, _, _ = _http_call(f"{base}/api/v1/status", headers={"Host": f"localhost:{tk_port}"})
+                    assert c_req == 401
+                    c_req_ok, _, _ = _http_call(f"{base}/api/v1/status", headers=good)
+                    assert c_req_ok == 200
+                finally:
+                    if old_require is None:
+                        os.environ.pop("MEDIAHUB_MCP_REQUIRE_TOKEN", None)
+                    else:
+                        os.environ["MEDIAHUB_MCP_REQUIRE_TOKEN"] = old_require
             finally:
                 srv.shutdown()
                 srv.server_close()
