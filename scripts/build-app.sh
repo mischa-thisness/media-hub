@@ -66,6 +66,14 @@ NODE_PATH_FOR_APP="$(command -v node || true)"
 if [[ -n "$NODE_PATH_FOR_APP" ]]; then
   plutil -replace MediaHubNodePath -string "$NODE_PATH_FOR_APP" "$APP_BUNDLE/Contents/Info.plist"
 fi
+# A custom data dir or port set while building is recorded too: the app opened from Finder does not see the
+# environment setup-macos.sh writes into the LaunchAgent, and would otherwise look for :3100 and the default dir.
+if [[ -n "${MEDIAHUB_DATA_DIR:-}" ]]; then
+  plutil -replace MediaHubDataDir -string "$(cd "$MEDIAHUB_DATA_DIR" 2>/dev/null && pwd || echo "$MEDIAHUB_DATA_DIR")" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "${PORT:-}" ]]; then
+  plutil -replace MediaHubPort -string "$PORT" "$APP_BUNDLE/Contents/Info.plist"
+fi
 
 TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/MediaHubApp.XXXXXX")"
 trap 'rm -f "$TMP_BIN"' EXIT
@@ -92,7 +100,7 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 
 # Install (or refresh) the com.mediahub.daemon LaunchAgent from macos/com.mediahub.daemon.plist and restart it.
 # Set MEDIAHUB_SKIP_LAUNCHAGENT=1 to manage the daemon yourself; the app then starts node on its own when
-# nothing answers on :3100.
+# nothing answers on its port (PORT, default 3100).
 if [[ "${MEDIAHUB_SKIP_LAUNCHAGENT:-0}" == "1" ]]; then
   echo "==> MEDIAHUB_SKIP_LAUNCHAGENT=1: leaving $PLIST alone."
 else

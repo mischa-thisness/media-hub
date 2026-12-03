@@ -6,7 +6,8 @@ namespace MediaHubApp;
 /// </summary>
 internal static class LocalPathPolicy
 {
-    public const string HubOrigin = "http://localhost:3100";
+    /// <summary>The hub origin, http://localhost:&lt;PORT, default 3100&gt; (COR-39).</summary>
+    public static string HubOrigin => HubConfig.HubOrigin;
 
     /// <summary>
     /// True only for a fully qualified path on a drive letter (C:\...). UNC (\\server\share), device (\\?\, \\.\),
@@ -73,14 +74,14 @@ internal static class LocalPathPolicy
 
     /// <summary>
     /// True when <paramref name="url"/> is a document on the hub origin itself (scheme, host and port exactly
-    /// http://localhost:3100). Other localhost ports, 127.0.0.1 and every other site are refused.
+    /// http://localhost:&lt;hub port&gt;). Other localhost ports, 127.0.0.1 and every other site are refused.
     /// </summary>
     public static bool IsHubDocument(string? url)
     {
         if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
         return uri.Scheme == Uri.UriSchemeHttp
             && string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-            && uri.Port == 3100
+            && uri.Port == HubConfig.Port
             && string.IsNullOrEmpty(uri.UserInfo);
     }
 }

@@ -50,12 +50,29 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var window: NSWindow!
     private var webView: WKWebView!
     private var popouts: [PopoutWindowController] = []
-    private let hubOrigin = "http://localhost:3100"
-    /// Same rule as the server (platform.ts): MEDIAHUB_DATA_DIR wins, else ~/Library/Application Support/MediaHub.
+    /// The daemon's main port (COR-39). Same variable as the server (PORT), then the MediaHubPort value
+    /// scripts/build-app.sh records in Info.plist (apps opened from Finder do not see the LaunchAgent's
+    /// environment), else 3100. Port 0 (an ephemeral port) cannot be known here and also means 3100.
+    private let hubPort: Int = {
+        func valid(_ raw: String?) -> Int? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespaces), let n = Int(raw), n >= 1, n <= 65535 else { return nil }
+            return n
+        }
+        if let env = valid(ProcessInfo.processInfo.environment["PORT"]) { return env }
+        if let recorded = valid(Bundle.main.object(forInfoDictionaryKey: "MediaHubPort") as? String) { return recorded }
+        return 3100
+    }()
+    private var hubOrigin: String { "http://localhost:\(hubPort)" }
+    private var apiBase: String { "http://127.0.0.1:\(hubPort)" }
+    /// Same rule as the server (platform.ts): MEDIAHUB_DATA_DIR wins, then the MediaHubDataDir value build-app.sh
+    /// records in Info.plist (COR-39), else ~/Library/Application Support/MediaHub.
     private let dataDir: String = {
         let env = ProcessInfo.processInfo.environment["MEDIAHUB_DATA_DIR"] ?? ""
         if !env.isEmpty {
             return URL(fileURLWithPath: env).standardizedFileURL.path
+        }
+        if let recorded = Bundle.main.object(forInfoDictionaryKey: "MediaHubDataDir") as? String, recorded.hasPrefix("/") {
+            return URL(fileURLWithPath: recorded).standardizedFileURL.path
         }
         return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/MediaHub")
     }()
@@ -105,7 +122,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func probeDaemon(timeout: TimeInterval = 1.0) -> DaemonProbe {
-        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/health") else { return .down }
+        guard let url = URL(string: "\(apiBase)/api/hub/health") else { return .down }
         final class Box { var value: DaemonProbe = .slow }
         let result = Box()
         let sem = DispatchSemaphore(value: 0)
@@ -161,7 +178,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return out.contains("state = running") ? .running : .notRunning
     }
 
-    /// Makes sure something answers on :3100 before the window loads, like DaemonManager.EnsureDaemonReady on
+    /// Makes sure something answers on the hub port before the window loads, like DaemonManager.EnsureDaemonReady on
     /// Windows: (1) a daemon is already up, (2) start the com.mediahub.daemon LaunchAgent if it is installed but
     /// not running, (3) otherwise start `node server/dist/index.js` from this checkout and stop it when the app quits.
     /// A daemon that is running but slow to answer (its event loop busy with a copy or a big query) is never
@@ -238,7 +255,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
 
     private func startOwnedDaemon() {
         guard let entry = locateServerEntry(), let node = locateNode() else {
-            NSLog("MediaHub: no daemon on :3100 and no server/dist/index.js or node to start one. Run scripts/build-app.sh.")
+            NSLog("MediaHub: no daemon on :\(hubPort) and no server/dist/index.js or node to start one. Run scripts/build-app.sh.")
             return
         }
         let serverDir = ((entry as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
@@ -256,6 +273,9 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         var env = ProcessInfo.processInfo.environment
         let nodeDir = (node as NSString).deletingLastPathComponent
         env["PATH"] = "\(nodeDir):/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        // The daemon this app starts must serve the port and data dir the app talks to (COR-39).
+        env["PORT"] = String(hubPort)
+        env["MEDIAHUB_DATA_DIR"] = dataDir
         proc.environment = env
         proc.standardInput = FileHandle.nullDevice
         if let log = FileHandle(forWritingAtPath: logPath) {
@@ -498,17 +518,17 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return FileManager.default.fileExists(atPath: raw)
     }
 
-    /// True for the hub page itself: the main frame, on exactly http://localhost:3100 (SEC-9). Sub-frames (the
+    /// True for the hub page itself: the main frame, on exactly http://localhost:<hub port> (SEC-9). Sub-frames (the
     /// YouTube embed, the sandboxed retro player, a PDF) and pages on other localhost ports cannot use the bridge.
     private func isHubMainFrame(_ frame: WKFrameInfo) -> Bool {
         guard frame.isMainFrame else { return false }
         let origin = frame.securityOrigin
-        return origin.protocol.lowercased() == "http" && origin.host.lowercased() == "localhost" && origin.port == 3100
+        return origin.protocol.lowercased() == "http" && origin.host.lowercased() == "localhost" && origin.port == hubPort
     }
 
     /// The main frame may only show the hub origin itself; anything else opens in the default browser.
     private func isHubURL(_ url: URL) -> Bool {
-        return url.scheme?.lowercased() == "http" && url.host?.lowercased() == "localhost" && url.port == 3100
+        return url.scheme?.lowercased() == "http" && url.host?.lowercased() == "localhost" && url.port == hubPort
             && url.user == nil && url.password == nil
     }
 
@@ -813,7 +833,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String, event: String? = nil, partIndex: Int? = nil) {
-        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/library/progress") else { return }
+        guard let url = URL(string: "\(apiBase)/api/hub/library/progress") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -9,7 +9,7 @@ namespace MediaHubApp;
 
 internal sealed class MainForm : Form
 {
-    private const string HubOrigin = LocalPathPolicy.HubOrigin;
+    private static readonly string HubOrigin = LocalPathPolicy.HubOrigin;
 
     private readonly WebView2 _webView;
     private readonly MpvPlayerBridge _player;

@@ -11,9 +11,9 @@ internal sealed class MpvPlayerBridge
     private readonly HttpClient _http;
     private readonly string _apiBase;
 
-    public MpvPlayerBridge(string apiBase = "http://127.0.0.1:3100")
+    public MpvPlayerBridge(string? apiBase = null)
     {
-        _apiBase = apiBase.TrimEnd('/');
+        _apiBase = (apiBase ?? HubConfig.ApiBase).TrimEnd('/');
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
     }
 

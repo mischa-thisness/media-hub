@@ -154,7 +154,7 @@ describe('Native shell bridges answer only the hub page and validate every path 
     assert.ok(player.includes('!req.Files.All(IsValidTarget)'));
     assert.ok(player.includes('LocalPathPolicy.IsExistingLocalFile(target)'));
     assert.equal(/File\.Exists\((target|sub)\)/.test(player), false, 'no File.Exists on an unchecked path');
-    assert.ok(policy.includes('uri.Port == 3100'));
+    assert.ok(policy.includes('uri.Port == HubConfig.Port'));
   });
 
   it('macOS: messages need the main frame on the hub origin, every IINA entry is checked', () => {
@@ -163,5 +163,30 @@ describe('Native shell bridges answer only the hub page and validate every path 
     assert.ok(swift.includes('files.allSatisfy({ isAllowedStreamURL($0) || isExistingAbsoluteFile($0) })'));
     assert.ok(swift.includes('if isHubURL(url) {'));
     assert.equal(swift.includes('if host == "localhost" || host == "127.0.0.1" {'), false);
+  });
+});
+
+// COR-39: the shells follow the daemon's PORT and data dir instead of hard-coding :3100 and the default folder.
+describe('Native shells use the configured port and data dir (COR-39)', () => {
+  it('Windows: one HubConfig reads PORT; no shell file hard-codes the hub URL', () => {
+    const config = read('windows/MediaHubApp/HubConfig.cs');
+    assert.ok(config.includes('Environment.GetEnvironmentVariable("PORT")'));
+    for (const file of ['DaemonManager.cs', 'LocalPathPolicy.cs', 'MainForm.cs', 'MpvPlayerBridge.cs']) {
+      const src = read(`windows/MediaHubApp/${file}`);
+      assert.equal(/(localhost|127\.0\.0\.1):3100/.test(src), false, file);
+    }
+    assert.ok(read('windows/MediaHubApp/LocalSession.cs').includes('"MEDIAHUB_DATA_DIR"'));
+  });
+
+  it('macOS: the app reads PORT / MEDIAHUB_DATA_DIR or the values build-app.sh records, and passes them on', () => {
+    const swift = read('MediaHubApp.swift');
+    assert.equal(/(localhost|127\.0\.0\.1):3100/.test(swift), false);
+    assert.ok(swift.includes('environment["PORT"]'));
+    assert.ok(swift.includes('forInfoDictionaryKey: "MediaHubPort"'));
+    assert.ok(swift.includes('forInfoDictionaryKey: "MediaHubDataDir"'));
+    assert.ok(swift.includes('env["PORT"] = String(hubPort)'));
+    const build = read('scripts/build-app.sh');
+    assert.ok(build.includes('MediaHubPort') && build.includes('MediaHubDataDir'));
+    assert.ok(/for key in MEDIAHUB_DATA_DIR [^\n]*\bPORT; do/.test(read('scripts/setup-macos.sh')));
   });
 });

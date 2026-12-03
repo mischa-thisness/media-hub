@@ -26,8 +26,9 @@ internal sealed class DaemonManager : IDisposable
     private NativeMethods.ChildProcessJob? _ownedJob;
     private DaemonLog? _ownedLog;
 
-    public DaemonManager(string apiBase = "http://127.0.0.1:3100")
+    public DaemonManager(string? apiBase = null)
     {
+        apiBase ??= HubConfig.ApiBase;
         _healthUrl = $"{apiBase.TrimEnd('/')}/api/hub/health";
         var baseUri = new Uri(apiBase);
         _host = baseUri.Host;
@@ -119,13 +120,13 @@ internal sealed class DaemonManager : IDisposable
         {
             if (probe.IsHealthySync())
             {
-                WriteLog("MediaHub daemon is already reachable on http://127.0.0.1:3100; exiting duplicate supervisor.");
+                WriteLog($"MediaHub daemon is already reachable on {HubConfig.ApiBase}; exiting duplicate supervisor.");
                 return 0;
             }
             // Port open but health slow: a running daemon busy with a scan, not a dead one.
             if (probe.IsPortAcceptingSync() && probe.WaitForHealthy(BusyDaemonWaitMs))
             {
-                WriteLog("MediaHub daemon on http://127.0.0.1:3100 answered after a busy wait; exiting duplicate supervisor.");
+                WriteLog($"MediaHub daemon on {HubConfig.ApiBase} answered after a busy wait; exiting duplicate supervisor.");
                 return 0;
             }
         }
@@ -179,7 +180,7 @@ internal sealed class DaemonManager : IDisposable
             using var probe = new DaemonManager();
             if (probe.IsHealthySync())
             {
-                WriteLog("Another MediaHub daemon is answering on http://127.0.0.1:3100; supervisor stopping.");
+                WriteLog($"Another MediaHub daemon is answering on {HubConfig.ApiBase}; supervisor stopping.");
                 return 0;
             }
         }
@@ -235,7 +236,7 @@ internal sealed class DaemonManager : IDisposable
     }
 
     /// <summary>
-    /// Ensures the local MediaHub Node.js daemon (127.0.0.1:3100) is reachable.
+    /// Ensures the local MediaHub Node.js daemon (127.0.0.1:PORT, default 3100) is reachable.
     /// First checks health; if down, attempts to start Scheduled Task "MediaHubDaemon",
     /// and if still down spawns bundled/repo server/dist/index.js via node.exe cleanly in the background.
     /// </summary>

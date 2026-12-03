@@ -7,8 +7,8 @@
 #
 # Options: --server-dir DIR (default: <repo>/server), --node PATH (default: `command -v node`).
 # The LaunchAgent runs `node <server-dir>/dist/index.js`, starts at login, restarts after a crash and logs to
-# ~/Library/Logs/MediaHub/daemon.log. MEDIAHUB_DATA_DIR, MEDIAHUB_MEDIA_DIR and MEDIAHUB_DOWNLOADS_DIR, when set
-# while this script runs, are written into the LaunchAgent so the daemon keeps using the same folders.
+# ~/Library/Logs/MediaHub/daemon.log. MEDIAHUB_DATA_DIR, MEDIAHUB_MEDIA_DIR, MEDIAHUB_DOWNLOADS_DIR and PORT, when set
+# here, go into the LaunchAgent (build the app with the same MEDIAHUB_DATA_DIR / PORT so it finds them).
 # Written for the bash 3.2 that ships with macOS.
 set -euo pipefail
 
@@ -66,7 +66,7 @@ render_plist() {
   plutil -replace WorkingDirectory -string "$server_dir" "$out"
   # launchd starts agents with a bare PATH; ffprobe, iina-cli helpers and adb usually live in Homebrew.
   plutil -replace EnvironmentVariables.PATH -string "$node_dir:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$out"
-  for key in MEDIAHUB_DATA_DIR MEDIAHUB_MEDIA_DIR MEDIAHUB_DOWNLOADS_DIR; do
+  for key in MEDIAHUB_DATA_DIR MEDIAHUB_MEDIA_DIR MEDIAHUB_DOWNLOADS_DIR PORT; do
     if [[ -n "${!key:-}" ]]; then
       plutil -replace "EnvironmentVariables.$key" -string "${!key}" "$out"
     fi
@@ -144,7 +144,7 @@ if [[ "$REGISTER_DAEMON" -eq 1 ]]; then
     echo "ERROR: launchctl bootstrap gui/$UID_NUM $PLIST failed. Check: launchctl print gui/$UID_NUM/$LABEL" >&2
     exit 1
   fi
-  echo "    $LABEL is loaded; the daemon serves http://127.0.0.1:3100 once it has started (logs: $LOG_DIR/daemon.log)"
+  echo "    $LABEL is loaded; the daemon serves http://127.0.0.1:${PORT:-3100} once it has started (logs: $LOG_DIR/daemon.log)"
 fi
 
 echo ""
