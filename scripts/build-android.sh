@@ -76,12 +76,44 @@ if [[ "${SKIP_INSTALL:-0}" != "1" ]] && [[ -x "$ADB_BIN" ]]; then
       exit 1
     fi
     PROVISION_FILE="$HOME/.config/mediahub-android/provision.json"
+    EXTERNAL_PROVISION="/sdcard/Android/data/dev.mediahub.android/files/provision.json"
+    PROVISION_EXTERNAL=0
     if [[ -f "$PROVISION_FILE" ]]; then
-      echo "==> Pushing one-time Mesh provisioning file (auto-encrypted & wiped on launch)..."
-      "$ADB_BIN" "${DEVICE_ARG[@]}" shell "mkdir -p /sdcard/Android/data/dev.mediahub.android/files"
-      "$ADB_BIN" "${DEVICE_ARG[@]}" push "$PROVISION_FILE" /sdcard/Android/data/dev.mediahub.android/files/provision.json >/dev/null
+      PROVISION_INTERNAL=0
+      if [[ "$BUILD_VARIANT" == "debug" ]]; then
+        # Debuggable builds allow run-as: stream the file straight into app-internal storage (mode 600),
+        # so the token never touches shared storage.
+        echo "==> Writing one-time Mesh provisioning file into app-internal storage..."
+        if "$ADB_BIN" "${DEVICE_ARG[@]}" shell "run-as dev.mediahub.android sh -c 'umask 077; mkdir -p files && cat > files/provision.json'" < "$PROVISION_FILE"; then
+          PROVISION_INTERNAL=1
+        fi
+      fi
+      if [[ "$PROVISION_INTERNAL" != "1" ]]; then
+        # Release builds are not debuggable, so run-as is unavailable. App-scoped external storage is not
+        # readable by other apps (Android 11+, minSdk 33); the app ingests and deletes the file at launch,
+        # and this script removes it afterwards in any case.
+        echo "==> Pushing one-time Mesh provisioning file (ingested and deleted at launch)..."
+        "$ADB_BIN" "${DEVICE_ARG[@]}" shell "mkdir -p /sdcard/Android/data/dev.mediahub.android/files"
+        "$ADB_BIN" "${DEVICE_ARG[@]}" push "$PROVISION_FILE" "$EXTERNAL_PROVISION" >/dev/null
+        PROVISION_EXTERNAL=1
+      fi
     fi
     "$ADB_BIN" "${DEVICE_ARG[@]}" shell am start -n dev.mediahub.android/.MainActivity >/dev/null
+    if [[ "$PROVISION_EXTERNAL" == "1" ]]; then
+      # Wait up to 15 s for the app to ingest the file, then delete any leftover copy.
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        if [[ -z "$("$ADB_BIN" "${DEVICE_ARG[@]}" shell "[ -e $EXTERNAL_PROVISION ] && echo present" 2>/dev/null | tr -d '\r')" ]]; then
+          break
+        fi
+        sleep 1
+      done
+      if [[ -n "$("$ADB_BIN" "${DEVICE_ARG[@]}" shell "[ -e $EXTERNAL_PROVISION ] && echo present" 2>/dev/null | tr -d '\r')" ]]; then
+        "$ADB_BIN" "${DEVICE_ARG[@]}" shell "rm -f $EXTERNAL_PROVISION"
+        echo "WARNING: the app did not ingest provision.json within 15 s; removed it from the phone. Enter the settings in the app instead." >&2
+      else
+        echo "==> Provisioning file ingested and removed from the phone."
+      fi
+    fi
     echo "==> MediaHub installed and launched on Android!"
   else
     echo "==> No ADB device online; skipping install."
