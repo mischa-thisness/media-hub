@@ -3287,7 +3287,8 @@ export async function removeFilesAcrossMesh(opts: {
   // For key-colliding categories only the selected peer item itself is affected (COR-10).
   const isAffected = (it: any): boolean => (byKey ? affectedKeys.has(buildCanonicalKey(it)) : it?.id === opts.itemId);
   for (const entry of peerCache.values()) {
-    if (effectiveScope !== 'mesh' && parsedPeer && entry.peer.name.toLowerCase() !== parsedPeer.peerName.toLowerCase()) {
+    // Local scope touches no peer except the owner of a selected peer item; other peers keep their copies.
+    if (effectiveScope !== 'mesh' && (!parsedPeer || entry.peer.name.toLowerCase() !== parsedPeer.peerName.toLowerCase())) {
       continue;
     }
     if (keepWatched) {
