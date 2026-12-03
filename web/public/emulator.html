@@ -30,36 +30,110 @@
   <div id="game"></div>
   <div id="err"></div>
   <script>
+    // Origin isolation (SEC-5): this page runs third-party EmulatorJS code, so it must never run on the hub
+    // origin. The daemon serves it with "Content-Security-Policy: sandbox allow-scripts allow-downloads" and the
+    // SPA frames it with the same sandbox, which gives it an opaque origin: no hub API, no session secret, no
+    // parent DOM and no native bridge. It cannot fetch the ROM itself, so the parent sends the bytes with
+    // postMessage. If it ever finds itself on a real origin it refuses to load the runtime.
     const ALLOWED_CORES = new Set(['nes', 'snes', 'gba', 'gb', 'n64', 'nds', 'segaMD', 'psx']);
+    const EMULATORJS_DATA = 'https://cdn.emulatorjs.org/stable/data/';
+    const MAX_ROM_BYTES = 1024 * 1024 * 1024;
     const params = new URLSearchParams(window.location.search);
     const rawCore = params.get('core') || 'snes';
     const core = ALLOWED_CORES.has(rawCore) ? rawCore : 'snes';
-    const rom = params.get('rom') || '';
-    const title = params.get('title') || 'Retro Game';
+    const title = (params.get('title') || 'Retro Game').slice(0, 200);
+    // The hub origin this page was loaded from: in an opaque-origin sandbox window.origin is "null", but the URL
+    // still names the server, which is also the SPA's origin.
+    const hubOrigin = new URL(window.location.href).origin;
 
-    const validRom = rom.startsWith('/api/hub/file/') && !rom.includes('..') && !rom.includes('//');
-    if (!validRom) {
+    function showError(message) {
       document.getElementById('game').style.display = 'none';
       const el = document.getElementById('err');
       el.style.display = 'flex';
-      el.textContent = 'Invalid or missing local ROM URL.';
-    } else {
+      el.textContent = message;
+    }
+
+    // Opaque origins have no persistent storage: localStorage access throws and IndexedDB refuses to open.
+    // Give EmulatorJS an in-memory localStorage and hide IndexedDB so it falls back to its no-cache path.
+    // Save states then last for this session only; EmulatorJS's own save export still downloads a file.
+    function installMemoryStorage() {
+      let broken = false;
+      try {
+        void window.localStorage.length;
+      } catch (_) {
+        broken = true;
+      }
+      if (broken) {
+        const mem = new Map();
+        const store = {
+          getItem: (k) => (mem.has(String(k)) ? mem.get(String(k)) : null),
+          setItem: (k, v) => void mem.set(String(k), String(v)),
+          removeItem: (k) => void mem.delete(String(k)),
+          clear: () => mem.clear(),
+          key: (i) => Array.from(mem.keys())[i] ?? null,
+          get length() {
+            return mem.size;
+          },
+        };
+        try {
+          Object.defineProperty(window, 'localStorage', { value: store, configurable: true });
+        } catch (_) {}
+      }
+      let idbBroken = !window.indexedDB;
+      if (!idbBroken) {
+        try {
+          const probe = window.indexedDB.open('mediahub-probe');
+          probe.onerror = () => {};
+        } catch (_) {
+          idbBroken = true;
+        }
+      }
+      if (idbBroken) {
+        try {
+          Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true });
+        } catch (_) {}
+      }
+    }
+
+    function startEmulator(rom, fileName) {
+      const blobUrl = URL.createObjectURL(new Blob([rom]));
       window.EJS_player = '#game';
       window.EJS_core = core;
-      window.EJS_gameUrl = rom;
-      window.EJS_gameName = title;
-      window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+      window.EJS_gameUrl = blobUrl;
+      window.EJS_gameName = fileName ? fileName.replace(/\.[^.]+$/, '').slice(0, 200) || title : title;
+      window.EJS_pathtodata = EMULATORJS_DATA;
       window.EJS_color = '#6366f1';
       window.EJS_startOnLoaded = true;
       const script = document.createElement('script');
-      script.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
-      script.onerror = () => {
-        document.getElementById('game').style.display = 'none';
-        const el = document.getElementById('err');
-        el.style.display = 'flex';
-        el.textContent = 'Unable to load EmulatorJS runtime (check network connection).';
-      };
+      script.src = EMULATORJS_DATA + 'loader.js';
+      script.onerror = () => showError('Unable to load EmulatorJS runtime (check network connection).');
       document.body.appendChild(script);
+    }
+
+    if (window.origin !== 'null' || window.parent === window) {
+      showError('The retro player only runs inside MediaHub’s sandboxed player window.');
+    } else {
+      installMemoryStorage();
+      let started = false;
+      window.addEventListener('message', (event) => {
+        if (started || event.source !== window.parent || event.origin !== hubOrigin) return;
+        const data = event.data;
+        if (!data || data.type !== 'mediahub-emulator-rom') return;
+        if (data.error) {
+          started = true;
+          showError(String(data.error).slice(0, 300));
+          return;
+        }
+        if (!(data.rom instanceof ArrayBuffer) || data.rom.byteLength === 0 || data.rom.byteLength > MAX_ROM_BYTES) {
+          started = true;
+          showError('Invalid or missing local ROM.');
+          return;
+        }
+        started = true;
+        startEmulator(data.rom, typeof data.fileName === 'string' ? data.fileName : '');
+      });
+      // Only the hub SPA may answer; embedded by any other page, this message is dropped.
+      window.parent.postMessage({ type: 'mediahub-emulator-ready' }, hubOrigin);
     }
   </script>
 </body>

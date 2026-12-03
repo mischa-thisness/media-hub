@@ -139,6 +139,19 @@ function denyScope(req: express.Request, res: express.Response, identity: Access
   res.status(403).json({ error: 'Token scope does not allow this route', requiredScope: needed });
 }
 
+/**
+ * The retro player page runs third-party EmulatorJS code. However it is reached (framed by the SPA, opened
+ * directly, or under another spelling of the path that the static handler resolves to the same file), the
+ * browser must give it an opaque origin so it can never act with the hub origin's authority (SEC-5).
+ */
+export const EMULATOR_PAGE_CSP = 'sandbox allow-scripts allow-downloads';
+
+export function setStaticSecurityHeaders(res: { setHeader(name: string, value: string): unknown }, filePath: string): void {
+  if (path.basename(filePath).toLowerCase() === 'emulator.html') {
+    res.setHeader('Content-Security-Policy', EMULATOR_PAGE_CSP);
+  }
+}
+
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -414,7 +427,7 @@ export function createApp() {
   });
 
   // Serve built MediaHub React SPA
-  app.use(express.static(WEB_DIST));
+  app.use(express.static(WEB_DIST, { setHeaders: setStaticSecurityHeaders }));
   app.get(/.*/, (_req, res) => {
     res.sendFile(path.join(WEB_DIST, 'index.html'));
   });
