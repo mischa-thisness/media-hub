@@ -13,15 +13,16 @@
 - **Private-LAN Apple TV Bridge:** `:3101` (6-digit desktop PIN pairing + UDP `:3102` discovery + zero-transcode fMP4 HLS remux + Live Top Shelf feed)
 - **Peer Mesh Federation:** `:8446` (two-way CRDT watch progress, delete tombstones & shared FTS5 torrent index)
 
-## MCP Tools (12)
+## MCP Tools (13)
 - `mediahub_status` (read-only): Daemon health, library counts, active playback, Transmission queue, Prowlarr indexers, Sonos/ADB hardware, AI status
 - `mediahub_library_search` (read-only): Search & filter local movies, TV, music, books, audiobooks, games with ratings and watch progress
 - `mediahub_discover` (read-only): Search TMDB, OpenLibrary, Apple Books/Audiobooks, Apple Music, Steam/Retro, streaming channels, curated critic lists, editorial collections, Prowlarr releases, or local IMDb SQLite ratings
 - `mediahub_item_details` (read-only): Full metadata, files, subtitles, episodes/tracks, watch progress, collections, and ratings for local `item_id` or TMDB `tmdb_id`
 - `mediahub_watchlist` (read/write): `list`, `add`, `remove`, `mark_watched`, `mark_unwatched`, `set_rating`, `list_ratings`, `history`
 - `mediahub_playback` (read/write): `status`, `play`, `pause`, `resume`, `toggle`, `seek`, `stop`, `volume`, `subtitles` via native IINA / mpv JSON IPC
-- `mediahub_downloads` (read/write): `list`, `add` (magnet/URL/smart Prowlarr/Custom Sources/Book Mirrors), `pause`, `resume`, `remove` (guarded `confirm_delete_data`), `start_daemon`
+- `mediahub_downloads` (read/write): `list`, `add` (magnet/URL/smart Prowlarr/Custom Sources/Book Mirrors), `pause`, `resume`, `remove` (`delete_data` is two-step: first call returns a summary + `confirmation_token`), `start_daemon`
 - `mediahub_library_ops` (write): `scan`, `organize`, `search_subtitles`, `fetch_subtitles`, `refresh_trackers`, `scout_episodes`, `organizer_log`, `storage_summary`
+- `mediahub_remove_files` (destructive): move an item's files to the Trash, `scope` `local` (default) or `mesh`; two-step, the first call returns a summary + single-use `confirmation_token` that must be echoed back after the user approves
 - `mediahub_ai_dossier` (read-only): `status`, `title_dossier`, `episode_recap`, `concierge`, `ask_discovery`
 - `mediahub_cinema_mode` (read/write): `status`, `sonos_cinema` (Night Mode / Speech Enhancement), `pixel_push` (Android ADB travel-sync)
 - `mediahub_collections` (read/write): `list`, `get`, `create`, `rename`, `add_item`, `remove_item`, `delete`
@@ -45,6 +46,7 @@
 - Private-LAN Apple TV bridge (`:3101`) is restricted to RFC 1918 / Tailscale CGNAT addresses and gated behind 6-digit PIN pairing + Bearer auth.
 - Optional remote access via timing-safe `Authorization: Bearer <MEDIAHUB_MCP_TOKEN>` and master toggle `agent_mcp_enabled`.
 - **Strictly SFW-only (`sfw_only: true`) and automatic secret redaction (`secrets.json` keys and tokens are never exposed to AI agents).**
+- Destructive tools need a two-step `confirmation_token`; tool arguments are validated against each tool's `inputSchema`; titles, overviews and peer text in tool results are untrusted data.
 
 ## Key Documentation
 - [README.md](README.md): Overview, features, Apple TV 4K, AI/MCP quickstart, build instructions, and security model

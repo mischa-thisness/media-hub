@@ -96,8 +96,34 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
 
   let server: http.Server;
   let port = 0;
+  let mockTrans: http.Server;
+  const transCalls: string[] = [];
+  const mockTorrents = [
+    { id: 99, name: 'Sample.Release.2026', downloadDir: path.join(DOWNLOADS_DIR, 'tor'), totalSize: 1234 },
+    { id: 7, name: 'Legacy.Private.Release', downloadDir: path.join(MEDIA_DIR, 'Whisparr'), totalSize: 10 },
+    { id: 5, name: 'Outside.Release', downloadDir: path.join(TEST_ROOT, 'Elsewhere'), totalSize: 10 },
+  ];
 
   before(async () => {
+    // Mock Transmission RPC so no test ever reaches a real Transmission daemon on this machine.
+    mockTrans = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const parsed = body ? JSON.parse(body) : {};
+        transCalls.push(`${parsed.method}:${JSON.stringify(parsed.arguments?.ids ?? null)}`);
+        const ids: number[] | undefined = parsed.arguments?.ids;
+        const out =
+          parsed.method === 'torrent-get'
+            ? { torrents: mockTorrents.filter((t) => !ids || ids.includes(t.id)) }
+            : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result: 'success', arguments: out }));
+      });
+    });
+    await new Promise<void>((resolve) => mockTrans.listen(0, '127.0.0.1', () => resolve()));
+    process.env.TRANSMISSION_RPC_URL = `http://127.0.0.1:${(mockTrans.address() as any).port}/transmission/rpc`;
+
     dbMod = await import('../db.js');
     playerMod = await import('../player.js');
     indexMod = await import('../index.js');
@@ -176,6 +202,9 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    if (mockTrans) {
+      await new Promise<void>((resolve) => mockTrans.close(() => resolve()));
+    }
     try {
       dbMod?.getDb()?.close();
     } catch {}
@@ -201,11 +230,11 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
     assert.deepEqual(JSON.parse(ping.body).result, {});
   });
 
-  it('lists all 12 annotated tools, 5 resources, and 4 prompts', async () => {
+  it('lists all 13 annotated tools, 5 resources, and 4 prompts', async () => {
     const toolsRes = await mcpRpc(port, { jsonrpc: '2.0', id: 10, method: 'tools/list' });
     assert.equal(toolsRes.status, 200);
     const tools = JSON.parse(toolsRes.body).result.tools;
-    assert.equal(tools.length, 12);
+    assert.equal(tools.length, 13);
     const expectedTools = [
       'mediahub_status',
       'mediahub_library_search',
@@ -215,6 +244,7 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
       'mediahub_playback',
       'mediahub_downloads',
       'mediahub_library_ops',
+      'mediahub_remove_files',
       'mediahub_ai_dossier',
       'mediahub_cinema_mode',
       'mediahub_collections',
@@ -402,16 +432,81 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
     assert.equal(aiRes.status, 200);
     assert.equal(JSON.parse(aiRes.body).synthesis.verdict, 'Essential Watch');
 
-    // 6. Downloads destructive delete_data requires explicit confirm_delete_data=true
-    const delGuard = await rawRequest({
-      port,
-      method: 'POST',
-      reqPath: '/api/v1/tool/mediahub_downloads',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'remove', id: 99, delete_data: true }),
-    });
+    // 6. Downloads delete_data is two-step: a self-set boolean no longer deletes anything
+    const callDownloads = (args: Record<string, any>) =>
+      rawRequest({
+        port,
+        method: 'POST',
+        reqPath: '/api/v1/tool/mediahub_downloads',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+      });
+    const delGuard = await callDownloads({ action: 'remove', id: 99, delete_data: true, confirm_delete_data: true });
     assert.equal(delGuard.status, 400);
-    assert.equal(JSON.parse(delGuard.body).error, 'confirmation_required');
+    const guardBody = JSON.parse(delGuard.body);
+    assert.equal(guardBody.error, 'confirmation_required');
+    assert.equal(guardBody.summary.name, 'Sample.Release.2026');
+    assert.equal(typeof guardBody.confirmation_token, 'string');
+    assert.equal(transCalls.some((c) => c.startsWith('torrent-remove')), false);
+
+    const wrongId = await callDownloads({ action: 'remove', id: 5, delete_data: true, confirmation_token: guardBody.confirmation_token });
+    assert.equal(wrongId.status, 403, 'data outside Media/Downloads may not be deleted by agents');
+    const forged = await callDownloads({ action: 'remove', id: 99, delete_data: true, confirmation_token: 'confirm_made_up' });
+    assert.equal(forged.status, 400);
+    assert.equal(JSON.parse(forged.body).error, 'invalid_confirmation_token');
+    assert.equal(transCalls.some((c) => c.startsWith('torrent-remove')), false);
+    // (The confirmed path is covered without a library rescan in federation.test and mcp_guards.test.)
+
+    // Legacy Private Mode (Whisparr) torrents are invisible and untouchable through the agent surface
+    for (const args of [
+      { action: 'remove', id: 7 },
+      { action: 'pause', id: 7 },
+    ]) {
+      const r = await callDownloads(args);
+      assert.equal(r.status, 404);
+      assert.equal(JSON.parse(r.body).error, 'torrent_not_found');
+    }
+    assert.equal(transCalls.includes('torrent-remove:[7]'), false);
+    assert.equal(transCalls.includes('torrent-stop:[7]'), false);
+    const listed = JSON.parse((await rawRequest({ port, reqPath: '/api/v1/downloads' })).body);
+    assert.equal(listed.torrents.some((t: any) => t.id === 7), false);
+    assert.equal(listed.torrents.some((t: any) => t.id === 99), true);
+  });
+
+  it('validates tool arguments against the declared inputSchema and annotates destructive tools', async () => {
+    const callTool = async (name: string, args: unknown) => {
+      const r = await mcpRpc(port, { jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name, arguments: args } });
+      return JSON.parse(r.body).result;
+    };
+    const wrongType = await callTool('mediahub_library_search', { limit: 'lots' });
+    assert.equal(wrongType.isError, true);
+    assert.equal(wrongType.structuredContent.error, 'invalid_arguments');
+    const unknownArg = await callTool('mediahub_downloads', { action: 'list', confirm_everything: true });
+    assert.equal(unknownArg.structuredContent.error, 'invalid_arguments');
+    const outOfRange = await callTool('mediahub_watchlist', { action: 'set_rating', key: 'movie:1', stars: 9 });
+    assert.equal(outOfRange.structuredContent.error, 'invalid_arguments');
+    const missingRequired = await callTool('mediahub_remove_files', {});
+    assert.equal(missingRequired.structuredContent.error, 'invalid_arguments');
+    const nullOptional = await callTool('mediahub_library_search', { query: null, limit: 5 });
+    assert.equal(nullOptional.isError, false);
+
+    const moved = await callTool('mediahub_library_ops', { action: 'remove_files', item_id: 'mov_br2049', confirm_remove_files: true });
+    assert.equal(moved.structuredContent.error, 'tool_moved');
+
+    const preview = await callTool('mediahub_remove_files', { item_id: 'mov_br2049' });
+    assert.equal(preview.structuredContent.error, 'confirmation_required');
+    assert.equal(preview.structuredContent.summary.title, 'Blade Runner 2049');
+    assert.equal(preview.structuredContent.summary.scope, 'local');
+    assert.match(preview.structuredContent.confirmation_token, /^confirm_/);
+    assert.equal(fs.existsSync(path.join(MEDIA_DIR, 'Movies', 'Blade Runner 2049 (2017).mkv')), true);
+
+    const tools = JSON.parse((await mcpRpc(port, { jsonrpc: '2.0', id: 41, method: 'tools/list' })).body).result.tools;
+    const removeTool = tools.find((t: any) => t.name === 'mediahub_remove_files');
+    assert.equal(removeTool.annotations.destructiveHint, true);
+    assert.equal(removeTool.annotations.idempotentHint, false);
+    assert.equal(removeTool.annotations.readOnlyHint, false);
+    const libOps = tools.find((t: any) => t.name === 'mediahub_library_ops');
+    assert.equal(libOps.inputSchema.properties.action.enum.includes('remove_files'), false);
   });
 
   it('controls live mpv JSON IPC socket/pipe end-to-end (status, pause, seek, volume, subtitles)', async () => {
@@ -510,7 +605,7 @@ describe('MediaHub Embedded MCP, OpenAPI 3.1, SSE & Security Guardrails Suite', 
     assert.equal(manifestRes.headers['cache-control'], 'no-store');
     const manifest = JSON.parse(manifestRes.body);
     assert.equal(manifest.name, 'MediaHub');
-    assert.equal(manifest.capabilities.tools.length, 12);
+    assert.equal(manifest.capabilities.tools.length, 13);
     assert.equal(manifest.guardrails.sfw_only, true);
 
     const openApiRes = await rawRequest({ port, reqPath: '/openapi.json' });

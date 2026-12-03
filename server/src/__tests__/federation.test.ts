@@ -719,26 +719,70 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(newRow.filesRemoved, false);
   });
 
-  it('requires confirm_remove_files=true on MCP remove_files and blocks legacy adult rows', async () => {
-    const noConfirm = await rawReq({
-      port: mainPort,
-      method: 'POST',
-      reqPath: '/api/v1/tool/mediahub_library_ops',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'remove_files', item_id: 'mov_peer_1' }),
-    });
-    assert.equal(noConfirm.status, 400);
-    assert.equal(JSON.parse(noConfirm.body).error, 'confirmation_required');
+  it('requires a two-step confirmation token on mediahub_remove_files and blocks legacy adult rows', async () => {
+    const callTool = (name: string, args: Record<string, any>) =>
+      rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: `/api/v1/tool/${name}`,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+      });
 
-    const adultAttempt = await rawReq({
-      port: mainPort,
-      method: 'POST',
-      reqPath: '/api/v1/tool/mediahub_library_ops',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'remove_files', item_id: 'adult_peer_1', confirm_remove_files: true }),
-    });
+    // The old library_ops action is gone; self-set booleans no longer remove anything.
+    const moved = await callTool('mediahub_library_ops', { action: 'remove_files', item_id: 'mov_peer_1', confirm_remove_files: true });
+    assert.equal(moved.status, 400);
+    assert.equal(JSON.parse(moved.body).error, 'tool_moved');
+
+    const adultAttempt = await callTool('mediahub_remove_files', { item_id: 'adult_peer_1' });
     assert.equal(adultAttempt.status, 400);
     assert.equal(JSON.parse(adultAttempt.body).error, 'unsupported_category');
+
+    const movDir = path.join(MEDIA_DIR, 'Movies', 'Agent Removal Film (2026)');
+    fs.mkdirSync(movDir, { recursive: true });
+    const movPath = path.join(movDir, 'Agent Removal Film (2026).mkv');
+    fs.writeFileSync(movPath, 'AGENT-REMOVAL-BYTES');
+    dbMod
+      .getDb()
+      .prepare(
+        `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, enriched)
+         VALUES ('mov_agent_rm', 'movie', 'Agent Removal Film', 'agent removal film', '2026', 445566, ?, 19, 5400, 1000, 1)`
+      )
+      .run(movPath);
+
+    // Step 1: no token -> nothing removed, summary + token returned.
+    const preview = await callTool('mediahub_remove_files', { item_id: 'mov_agent_rm' });
+    assert.equal(preview.status, 400);
+    const previewBody = JSON.parse(preview.body);
+    assert.equal(previewBody.error, 'confirmation_required');
+    assert.equal(previewBody.summary.title, 'Agent Removal Film');
+    assert.equal(previewBody.summary.scope, 'local');
+    assert.equal(typeof previewBody.confirmation_token, 'string');
+    assert.equal(fs.existsSync(movPath), true);
+
+    // A token is bound to its arguments and is single-use.
+    const mismatch = await callTool('mediahub_remove_files', {
+      item_id: 'mov_agent_rm',
+      scope: 'mesh',
+      confirmation_token: previewBody.confirmation_token,
+    });
+    assert.equal(mismatch.status, 400);
+    assert.equal(JSON.parse(mismatch.body).reason, 'mismatch');
+    assert.equal(fs.existsSync(movPath), true);
+
+    const forged = await callTool('mediahub_remove_files', { item_id: 'mov_agent_rm', confirmation_token: 'confirm_made_up' });
+    assert.equal(JSON.parse(forged.body).error, 'invalid_confirmation_token');
+    assert.equal(fs.existsSync(movPath), true);
+
+    // Step 2: fresh token echoed with identical arguments -> files go to the Trash.
+    const preview2 = JSON.parse((await callTool('mediahub_remove_files', { item_id: 'mov_agent_rm' })).body);
+    const done = await callTool('mediahub_remove_files', { item_id: 'mov_agent_rm', confirmation_token: preview2.confirmation_token });
+    assert.equal(done.status, 200);
+    assert.equal(JSON.parse(done.body).ok, true);
+    assert.equal(fs.existsSync(movPath), false);
+
+    const replay = await callTool('mediahub_remove_files', { item_id: 'mov_agent_rm', confirmation_token: preview2.confirmation_token });
+    assert.equal(JSON.parse(replay.body).error, 'invalid_confirmation_token');
   });
 
   it('allows authenticated Tailscale native clients to stream local+peer media & subs while removed adult routes stay 404/400', async () => {

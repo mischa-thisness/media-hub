@@ -53,7 +53,7 @@ Licensed under the [MIT License](LICENSE).
 - **AI-Native / Full Embedded & Stdio MCP Controllability (Zero Extra Dependencies):**
   - **Embedded Streamable HTTP MCP (`http://127.0.0.1:3100/mcp`):** Built directly into MediaHub's Node 22 TypeScript server (`server/src/mcp.ts`) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero extra processes.
   - **Universal Stdio & Standalone HTTP MCP (`mcp/media_hub_mcp.py`):** Pure Python 3.9+ stdlib bridge (zero `pip` packages) that proxies live `:3100/mcp` and falls back to strict read-only SQLite (`mediahub.db`) inspection when the daemon is stopped.
-  - **12 Intent-Shaped Tools + 5 Live Resources + 4 Prompts:** Full read/write agent control over local library search, multi-catalog discovery, watchlists, star ratings, custom collections, live native IINA/mpv JSON IPC playback, Transmission downloads, zero-copy organizing, OpenSubtitles `.srt` fetching, AI critic dossiers & spoiler-free recaps, Sonos Cinema Mode, and Android ADB travel-sync.
+  - **13 Intent-Shaped Tools + 5 Live Resources + 4 Prompts:** Full read/write agent control over local library search, multi-catalog discovery, watchlists, star ratings, custom collections, live native IINA/mpv JSON IPC playback, Transmission downloads, zero-copy organizing, OpenSubtitles `.srt` fetching, AI critic dossiers & spoiler-free recaps, Sonos Cinema Mode, and Android ADB travel-sync.
   - **Local REST API v1 + OpenAPI 3.1.0 + Live SSE Events:** `/.well-known/agent.json`, `/openapi.json`, `/api/v1/*`, `POST /api/v1/tool/:name`, and real-time `/api/v1/events` SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/media-hub/SKILL.md](skills/media-hub/SKILL.md).
 
 ---
@@ -310,14 +310,14 @@ No API keys, tokens, or personal data are stored in this repository. Runtime pat
 - **Per-Device Tokens, Scopes & Removal Approval:** Every peer hub and phone gets its own revocable, scoped access token (`cd server && npm run tokens -- issue --name <who> --kind peer|device`); `secrets.json` stores only hashes. Peers get read + sync, phones get read + playback, and nothing short of an explicit `client:admin` scope can delete storage, change settings or run the organizer. File removals requested by another hub wait for approval in Ops Center → Storage, state-changing peer calls are signed against replay, and `audit.log` records which token did what. The old shared `peerToken` keeps working with reduced scopes until you retire it (see [SECURITY.md](SECURITY.md) for the migration steps).
 - **Optional Remote Bearer Auth & Kill Switch:** Remote agent access requires explicitly setting `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` (verified via constant-time `crypto.timingSafeEqual`). Toggle `agent_mcp_enabled` to `false` (or set `MEDIAHUB_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/tool/*` (`503`).
 - **Strictly SFW & Secret Isolation:** MediaHub strips adult/XXX categories and releases unconditionally across discovery, local FTS5 indexing, Peer Mesh sync, Apple TV feeds, and AI routes. `secrets.json` API keys and tokens are automatically redacted from all config outputs.
-- **Recoverable Cleanup & Guarded Deletes:** File removals send items to OS Trash / Recycle Bin, path containment is symlink-aware (`isPathInside`), subtitle downloads enforce a strict domain allowlist, and destructive torrent file deletion requires `confirm_delete_data: true`.
+- **Recoverable Cleanup & Guarded Deletes:** File removals send items to OS Trash / Recycle Bin, path containment is symlink-aware (`isPathInside`), subtitle downloads enforce a strict domain allowlist, and agent-driven file removal (`mediahub_remove_files`, `mediahub_downloads` remove with `delete_data`) is two-step: the first call only returns a summary and a short-lived single-use `confirmation_token` that must be echoed back after the user approves.
 
 ---
 
 ## Documentation
 
 - [tvos/MediaHubTV/README.md](tvos/MediaHubTV/README.md) — Native Apple TV 4K Liquid Glass app, Top Shelf Extension, PIN pairing, and wireless deploy guide.
-- [mcp/README.md](mcp/README.md) — MCP client setup, 12 tools, 5 resources, 4 prompts, REST/SSE API, and guardrails.
+- [mcp/README.md](mcp/README.md) — MCP client setup, 13 tools, 5 resources, 4 prompts, REST/SSE API, and guardrails.
 - [skills/media-hub/SKILL.md](skills/media-hub/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Developer & coding-agent workspace context.
