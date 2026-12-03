@@ -69,6 +69,40 @@ def resolve_secrets_path() -> Path:
     return resolve_data_dir() / "secrets.json"
 
 
+_SECRETS_WARNED: set = set()
+
+
+def _read_secrets_json() -> Dict[str, Any]:
+    """secrets.json as a dict ({} when missing or unusable).
+
+    "utf-8-sig" drops the BOM that Windows PowerShell 5.1 `Set-Content -Encoding UTF8` (and many editors)
+    put in front of the file; plain json.loads rejects it. A file that exists but does not parse is reported
+    once on stderr instead of silently reading as empty (COR-13).
+    """
+    sec_path = resolve_secrets_path()
+    try:
+        text = sec_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        _warn_secrets_once(sec_path, f"could not be read ({exc})")
+        return {}
+    try:
+        raw = json.loads(text)
+    except Exception as exc:
+        _warn_secrets_once(sec_path, f"is not valid JSON and is ignored ({exc})")
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _warn_secrets_once(sec_path: Path, what: str) -> None:
+    key = f"{sec_path}|{what}"
+    if key in _SECRETS_WARNED:
+        return
+    _SECRETS_WARNED.add(key)
+    print(f"[MediaHub Python MCP] {sec_path} {what}", file=sys.stderr)
+
+
 def _is_adult(value: Any) -> bool:
     return str(value or "").strip().lower() in ADULT_TOKENS
 
@@ -121,29 +155,19 @@ def _get_configured_remote_token() -> str:
     env_tok = os.environ.get("MEDIAHUB_MCP_TOKEN", "").strip()
     if env_tok:
         return env_tok
-    sec_path = resolve_secrets_path()
-    if sec_path.exists():
-        try:
-            raw = json.loads(sec_path.read_text(encoding="utf-8"))
-            tok = str(raw.get("agentRemoteToken") or raw.get("agent_remote_token") or "").strip()
-            if tok:
-                return tok
-        except Exception:
-            pass
+    raw = _read_secrets_json()
+    tok = str(raw.get("agentRemoteToken") or raw.get("agent_remote_token") or "").strip()
+    if tok:
+        return tok
     return ""
 
 
 def _get_configured_remote_token_sha256() -> str:
     """`agentRemoteTokenSha256` in secrets.json: SHA-256 (hex) of the agent token, so the file need not hold it."""
-    sec_path = resolve_secrets_path()
-    if sec_path.exists():
-        try:
-            raw = json.loads(sec_path.read_text(encoding="utf-8"))
-            digest = str(raw.get("agentRemoteTokenSha256") or "").strip().lower()
-            if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
-                return digest
-        except Exception:
-            pass
+    raw = _read_secrets_json()
+    digest = str(raw.get("agentRemoteTokenSha256") or "").strip().lower()
+    if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
+        return digest
     return ""
 
 
@@ -170,13 +194,7 @@ def _remote_token_matches(provided: str) -> bool:
 
 
 def _read_sanitized_config() -> Dict[str, Any]:
-    secrets_raw: Dict[str, Any] = {}
-    sec_path = resolve_secrets_path()
-    if sec_path.exists():
-        try:
-            secrets_raw = json.loads(sec_path.read_text(encoding="utf-8"))
-        except Exception:
-            secrets_raw = {}
+    secrets_raw: Dict[str, Any] = _read_secrets_json()
 
     tmdb_set = bool(os.environ.get("TMDB_API_KEY") or secrets_raw.get("tmdbApiKey"))
     tmdb_token_set = bool(os.environ.get("TMDB_READ_ACCESS_TOKEN") or secrets_raw.get("tmdbReadAccessToken"))
@@ -1429,6 +1447,10 @@ def run_self_test() -> int:
             assert _remote_token_matches(digest_token)
             assert not _remote_token_matches("selftest_wrong_token")
             assert http_bind_error("0.0.0.0") is None
+            # COR-13: a BOM (Windows PowerShell 5.1 Set-Content -Encoding UTF8) must not hide the secrets.
+            sec_file.write_text("﻿" + original_secrets, encoding="utf-8")
+            assert _get_configured_remote_token() == "selftest_secret_tok_5678"
+            assert _read_secrets_json().get("tmdbApiKey") == "selftest_secret_tmdb_1234"
             sec_file.write_text(original_secrets, encoding="utf-8")
 
             # 1. Offline Python Stdio MCP Protocol & Guardrails Verification

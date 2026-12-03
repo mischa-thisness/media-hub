@@ -317,7 +317,7 @@ No API keys, tokens, or personal data are stored in this repository. Runtime pat
 | **Sonos Config** | `~/.config/sonos-beam/config.json` | `%APPDATA%\sonos-beam\config.json` |
 | **Media Library** | `~/Media/{Movies,TV,Music,Audiobooks,Books,Games}` | `%USERPROFILE%\Media\{Movies,TV,Music,Audiobooks,Books,Games}` |
 
-**`secrets.json` keys.** Every key is optional; an environment variable, where one is listed, wins over the file. Keep the file readable only by your user: it is plain JSON.
+**`secrets.json` keys.** Every key is optional; an environment variable, where one is listed, wins over the file. Keep the file readable only by your user: it is plain JSON (UTF-8; a leading byte-order mark, as Windows PowerShell 5.1 and some editors write, is fine). If the file does not parse, the server and the Python MCP bridge ignore it and log a warning naming the file, so check `daemon.log` when your keys seem to have no effect.
 
 | Key | Env | Purpose |
 | :--- | :--- | :--- |

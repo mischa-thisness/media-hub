@@ -194,6 +194,31 @@ describe('SEC-21 TMDB credentials stay out of URLs; the agent token can be store
     });
     fs.rmSync(SECRETS_FILE, { force: true });
   });
+
+  it('COR-13: reads a secrets.json that starts with a UTF-8 BOM and warns about one that does not parse', async () => {
+    fs.writeFileSync(SECRETS_FILE, `﻿${JSON.stringify({ tmdbApiKey: FAKE_V3_KEY, nodeName: 'bom-node' }, null, 2)}\r\n`);
+    await withEnv({ TMDB_API_KEY: undefined, TMDB_READ_ACCESS_TOKEN: undefined }, () => {
+      const v = vault.getVault();
+      assert.equal(v.tmdbApiKey, FAKE_V3_KEY);
+      assert.equal(v.nodeName, 'bom-node');
+    });
+
+    fs.writeFileSync(SECRETS_FILE, '{ "tmdbApiKey": ');
+    const warnings: string[] = [];
+    const realWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    };
+    try {
+      assert.equal(vault.readJson(SECRETS_FILE), null);
+      assert.equal(vault.readJson(path.join(process.env.MEDIAHUB_DATA_DIR!, 'missing.json')), null);
+    } finally {
+      console.warn = realWarn;
+    }
+    assert.equal(warnings.length, 1, 'one warning for the broken file, none for a missing one');
+    assert.match(warnings[0], /secrets\.json is not valid JSON/);
+    fs.rmSync(SECRETS_FILE, { force: true });
+  });
 });
 
 after(async () => {

@@ -22,12 +22,34 @@ function readProwlarrApiKey(): string {
   return '';
 }
 
-function readJson<T = Record<string, any>>(filePath: string): T | null {
+const reportedJsonErrors = new Set<string>();
+
+/**
+ * Reads a JSON config file. A leading UTF-8 BOM (written by Windows PowerShell 5.1 `Set-Content -Encoding UTF8`
+ * and kept by many editors) is ignored. A missing file returns null quietly; a file that exists but does not
+ * parse also returns null, with one warning per file and message so a broken secrets.json is not silent (COR-13).
+ */
+export function readJson<T = Record<string, any>>(filePath: string): T | null {
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
-  } catch {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') warnJsonOnce(filePath, `could not be read (${err?.code || err?.message || err})`);
     return null;
   }
+  try {
+    return JSON.parse(text.replace(/^﻿/, '')) as T;
+  } catch (err: any) {
+    warnJsonOnce(filePath, `is not valid JSON and is ignored (${err?.message || err})`);
+    return null;
+  }
+}
+
+function warnJsonOnce(filePath: string, what: string): void {
+  const key = `${filePath}\n${what}`;
+  if (reportedJsonErrors.has(key)) return;
+  reportedJsonErrors.add(key);
+  console.warn(`[MediaHub] ${filePath} ${what}`);
 }
 
 export interface PeerNodeConfig {

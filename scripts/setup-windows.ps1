@@ -59,7 +59,8 @@ if (-not (Test-Path $SecretsFile)) {
         prowlarrApiKey = ""
         transmissionRpcUrl = "http://127.0.0.1:9091/transmission/rpc"
     } | ConvertTo-Json -Depth 2
-    Set-Content -Path $SecretsFile -Value $template -Encoding UTF8
+    # UTF-8 without a BOM: Windows PowerShell 5.1's "Set-Content -Encoding UTF8" writes one (COR-13).
+    [System.IO.File]::WriteAllText($SecretsFile, $template + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding $false))
     Write-Host "==> Created $SecretsFile (add your free TMDB API key before launching)." -ForegroundColor Yellow
 } else {
     Write-Host "    Existing secrets.json preserved at $SecretsFile"
