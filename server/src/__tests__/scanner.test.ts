@@ -162,6 +162,21 @@ describe('library scanner (PERF-1 / COR-30)', () => {
     assert.equal(Number(revived.archived_at || 0), 0);
   });
 
+  it('drops rows when a staging folder is emptied; the empty-root guard is for library roots only (COR-6)', async () => {
+    const db = dbMod.getDb();
+    const staging = path.join(MEDIA_DIR, 'Game Downloads');
+    fs.mkdirSync(staging, { recursive: true });
+    const staged = ['One Setup.msi', 'Two Setup.msi', 'Three Setup.msi'].map((n) => path.join(staging, n));
+    for (const f of staged) fs.writeFileSync(f, 'x');
+    await scannerMod.scanAllLibraries();
+    const count = () =>
+      staged.filter((f) => db.prepare(`SELECT 1 FROM media_items WHERE file_path = ?`).get(f)).length;
+    assert.equal(count(), 3, 'staged installers indexed');
+    for (const f of staged) fs.rmSync(f);
+    await scannerMod.scanAllLibraries();
+    assert.equal(count(), 0, 'an emptied staging folder is not mistaken for an offline drive');
+  });
+
   it('does not create library folders on an empty or missing custom media root (COR-6 / ENG-V3)', () => {
     const custom = path.join(TEST_ROOT, 'mount-point');
     assert.equal(scannerMod.mayCreateLibraryFolders(custom, true), false, 'missing custom root');

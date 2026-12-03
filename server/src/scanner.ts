@@ -535,6 +535,8 @@ async function runScan(): Promise<ScanResult> {
      WHERE id = ? AND file_path != ? AND (file_path LIKE 'archived://%' OR COALESCE(archived_at, 0) > 0)
        AND NOT EXISTS (SELECT 1 FROM media_items WHERE file_path = ?)`
   );
+  // Archiving the last playable track or episode also archived its album or show; a reclaimed child revives it.
+  const reviveParentStmt = db.prepare(`UPDATE media_items SET archived_at = 0 WHERE id = ? AND COALESCE(archived_at, 0) > 0`);
   const rowAtPathStmt = db.prepare(`SELECT id FROM media_items WHERE file_path = ?`);
   const idTakenStmt = db.prepare(`SELECT 1 FROM media_items WHERE id = ?`);
   /**
@@ -548,7 +550,8 @@ async function runScan(): Promise<ScanResult> {
     try {
       if (typeof args[0] === 'string' && typeof filePath === 'string' && !filePath.startsWith('virtual://')) {
         const baseId = args[0];
-        reclaimArchivedStmt.run(filePath, baseId, filePath, filePath);
+        const reclaimed = reclaimArchivedStmt.run(filePath, baseId, filePath, filePath);
+        if (Number(reclaimed.changes) > 0 && typeof args[2] === 'string' && args[2]) reviveParentStmt.run(args[2]);
         const atPath = rowAtPathStmt.get(filePath) as { id: string } | undefined;
         if (atPath) {
           args[0] = atPath.id; // the row for this path keeps its id (and its watch progress)
@@ -615,10 +618,14 @@ async function runScan(): Promise<ScanResult> {
     }
     return false;
   };
-  /** walkFiles for one library root, with the unavailable-root bookkeeping and the empty-mount-point guard. */
-  const walkRoot = (root: string): string[] => {
+  /**
+   * walkFiles for one library root, with the unavailable-root bookkeeping and the empty-mount-point guard. The
+   * guard is off for staging folders (Downloads/tor, Game Downloads): emptying those is routine, and their rows
+   * must go when the files do.
+   */
+  const walkRoot = (root: string, staging = false): string[] => {
     const files = walkFiles(root, [], root, unavailableDirs);
-    if (files.length === 0 && !unavailableDirs.has(root)) {
+    if (!staging && files.length === 0 && !unavailableDirs.has(root)) {
       // An existing but completely empty root while the DB still lists several active files under it looks
       // like an unmounted mount point (the bare directory is still there), not like a deliberate wipe.
       let indexed = 0;
@@ -652,7 +659,7 @@ async function runScan(): Promise<ScanResult> {
     }
 
     for (const src of videoSources) {
-      for (const filePath of walkRoot(src.dir)) {
+      for (const filePath of walkRoot(src.dir, src.dir === DOWNLOADS_TOR)) {
         const ext = path.extname(filePath).toLowerCase();
         if (!VIDEO_EXTS.has(ext)) continue;
         // Skip tiny sample clips (< 25 MB)
@@ -1092,7 +1099,7 @@ async function runScan(): Promise<ScanResult> {
     // --- 5. GAMES & RETRO ROMS (Media/Games) + game download staging (Media/Game Downloads) ---
     const gameFiles: Array<{ filePath: string; staged: boolean }> = [
       ...walkRoot(GAMES_ROOT).map((filePath) => ({ filePath, staged: false })),
-      ...walkRoot(GAME_DOWNLOADS_ROOT).map((filePath) => ({ filePath, staged: true })),
+      ...walkRoot(GAME_DOWNLOADS_ROOT, true).map((filePath) => ({ filePath, staged: true })),
     ];
     for (const { filePath, staged } of gameFiles) {
       const ext = path.extname(filePath).toLowerCase();
