@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { withLocalSession } from './localSessionHeader.js';
 
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-v43-test-'));
 const DATA_DIR = path.join(TEST_ROOT, 'data');
@@ -32,7 +33,7 @@ function rawReq(opts: {
   body?: string;
 }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
-    const hdrs: Record<string, string | number> = { ...(opts.headers || {}) };
+    const hdrs: Record<string, string | number> = withLocalSession({ ...(opts.headers || {}) });
     if (opts.body !== undefined && !('Content-Length' in hdrs)) {
       hdrs['Content-Length'] = Buffer.byteLength(opts.body, 'utf8');
     }

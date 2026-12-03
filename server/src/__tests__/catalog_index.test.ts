@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { sessionFetch } from './localSessionHeader.js';
 
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-catalog-test-'));
 const DATA_DIR = path.join(TEST_ROOT, 'data');
@@ -287,7 +288,7 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     );
 
     // 2. Import pasted list via HTTP API -> Dune Part Two + Arrival should immediately match local SQLite index!
-    const impResp = await fetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/import`, {
+    const impResp = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -303,7 +304,7 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     assert.equal(impData.matchedCount, 2);
 
     // 3. Filter matched-only & sort by seeders via GET /api/hub/playlists/:id
-    const detailResp = await fetch(
+    const detailResp = await sessionFetch(
       `http://127.0.0.1:${mainPort}/api/hub/playlists/${encodeURIComponent(impData.playlist.id)}?filter=matched&sort=seeders`
     );
     assert.equal(detailResp.status, 200);
@@ -336,24 +337,24 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     assert.equal(liveMatch.newlyMatched, 1);
 
     // 5. Index REST stats & search work end-to-end
-    const statsResp = await fetch(`http://127.0.0.1:${mainPort}/api/hub/index/stats`);
+    const statsResp = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/index/stats`);
     const stats: any = await statsResp.json();
     assert.ok(stats.total >= 6);
 
-    const searchResp = await fetch(`http://127.0.0.1:${mainPort}/api/hub/index/search?q=unmatched&category=movie`);
+    const searchResp = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/index/search?q=unmatched&category=movie`);
     const searchData: any = await searchResp.json();
     assert.equal(searchData.total, 1);
     assert.equal(searchData.items[0].seeders, 77);
 
     // 6. Built-in playlists exist and cannot be deleted; custom playlist deletes cleanly
-    const plResp = await fetch(`http://127.0.0.1:${mainPort}/api/hub/playlists`);
+    const plResp = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/playlists`);
     const plData: any = await plResp.json();
     assert.ok(plData.playlists.length >= 13);
 
-    const delBuiltin = await fetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/builtin:metacritic-movies`, { method: 'DELETE' });
+    const delBuiltin = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/builtin:metacritic-movies`, { method: 'DELETE' });
     assert.equal(delBuiltin.status, 400);
 
-    const delCustom = await fetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/${encodeURIComponent(impData.playlist.id)}`, {
+    const delCustom = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/playlists/${encodeURIComponent(impData.playlist.id)}`, {
       method: 'DELETE',
     });
     assert.equal(delCustom.status, 200);
@@ -364,21 +365,21 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     const vaultMod = await import('../vault.js');
 
     // 1. Peer endpoints reject unauthenticated requests (401)
-    const unauthIdx = await fetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/torrent-index`);
+    const unauthIdx = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/torrent-index`);
     assert.equal(unauthIdx.status, 401);
-    const unauthPl = await fetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/playlists`);
+    const unauthPl = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/playlists`);
     assert.equal(unauthPl.status, 401);
 
     // 2. Authenticated delta export paginates cleanly and reaches 0 remaining rows
     const authHdr = { Authorization: `Bearer ${TEST_PEER_TOKEN}` };
-    const delta1: any = await fetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/torrent-index?since=0&limit=100`, {
+    const delta1: any = await sessionFetch(`http://127.0.0.1:${mainPort}/api/hub/peer/remote/torrent-index?since=0&limit=100`, {
       headers: authHdr,
     }).then((r) => r.json());
     assert.equal(delta1.ok, true);
     assert.ok(delta1.rows.length >= 6);
     assert.equal(delta1.hasMore, false);
 
-    const delta2: any = await fetch(
+    const delta2: any = await sessionFetch(
       `http://127.0.0.1:${mainPort}/api/hub/peer/remote/torrent-index?since=${delta1.nextSince}&afterId=${delta1.nextAfterId}&limit=100`,
       { headers: authHdr }
     ).then((r) => r.json());
@@ -701,7 +702,7 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     );
 
     const base = `http://127.0.0.1:${mainPort}`;
-    const createRes = await fetch(`${base}/api/hub/sources`, {
+    const createRes = await sessionFetch(`${base}/api/hub/sources`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -717,14 +718,14 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     assert.equal(created.source.id, 'community-movie-mirror');
 
     // Dynamic Torznab bridge advertises valid capabilities XML for the custom source
-    const capsRes = await fetch(`${base}/torznab/custom/community-movie-mirror?t=caps`);
+    const capsRes = await sessionFetch(`${base}/torznab/custom/community-movie-mirror?t=caps`);
     assert.equal(capsRes.status, 200);
     const capsXml = await capsRes.text();
     assert.match(capsXml, /<caps>/);
     assert.match(capsXml, /Community Movie Mirror/);
 
     // Bulk JSON import adds book mirror + redacts API keys on GET
-    const impRes = await fetch(`${base}/api/hub/sources/import`, {
+    const impRes = await sessionFetch(`${base}/api/hub/sources/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -738,7 +739,7 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     const imp = (await impRes.json()) as any;
     assert.equal(imp.imported, 2);
 
-    const listRes = await fetch(`${base}/api/hub/sources`);
+    const listRes = await sessionFetch(`${base}/api/hub/sources`);
     const listed = (await listRes.json()) as any;
     assert.equal(listed.configuredCount, 3);
     assert.equal(listed.bookMirrorCount, 1);
@@ -746,9 +747,9 @@ describe('MediaHub Local FTS5 Torrent Index, Critic Aggregators & Curated Playli
     assert.equal(tz?.apiKey, '••••••••');
 
     // Delete cleanly
-    const delRes = await fetch(`${base}/api/hub/sources/community-movie-mirror`, { method: 'DELETE' });
+    const delRes = await sessionFetch(`${base}/api/hub/sources/community-movie-mirror`, { method: 'DELETE' });
     assert.equal(delRes.status, 200);
-    const capsAfter = await fetch(`${base}/torznab/custom/community-movie-mirror?t=caps`);
+    const capsAfter = await sessionFetch(`${base}/torznab/custom/community-movie-mirror?t=caps`);
     assert.equal(capsAfter.status, 404);
   });
 });

@@ -28,6 +28,14 @@ import {
   markPeerSurface,
   resolveListenerPlan,
 } from './locality.js';
+import {
+  getLocalSessionSecret,
+  hasValidLocalSession,
+  isLocalSessionEnforced,
+  isSameListenerOrigin,
+  LOCAL_SESSION_ERROR_CODE,
+  localRequestNeedsSession,
+} from './localSession.js';
 import { createMcpRouter, hasValidAgentBearerToken, isAgentRoutePath } from './mcp.js';
 import { getOrganizerIntervalMs, runMediaOrganizer } from './organizer.js';
 import {
@@ -234,9 +242,33 @@ export function createApp() {
       });
     }
     const origin = req.headers.origin;
-    if (origin && !isAllowedOrigin(origin)) {
+    // Local browser requests must come from this listener's own origin (SEC-10): a web app on another
+    // localhost port is a different site as far as the hub is concerned. Remote clients keep the loopback rule
+    // (the Android loopback proxy passes its own http://127.0.0.1:<port> origin on).
+    const originOk = local ? isSameListenerOrigin(origin ?? '', req.socket?.localPort) : isAllowedOrigin(origin);
+    if (origin && !originOk) {
       res.status(403).json({ error: 'Cross-origin access to local MediaHub daemon is forbidden' });
       return;
+    }
+
+    // Local session secret (SEC-10): loopback alone does not prove the caller is the hub owner's UI, so
+    // state-changing client-API requests (and side-effect GETs) need X-MediaHub-Session, unless they carry
+    // a valid access token with the scope for the route.
+    if (local && clientRoute && isLocalSessionEnforced()) {
+      const qIdx = req.url.indexOf('?');
+      const rawQuery = qIdx >= 0 ? req.url.slice(qIdx + 1) : '';
+      if (localRequestNeedsSession(req.method, req.path, rawQuery)) {
+        const tokenOk = identityHasScope(identity, requiredClientScope(req.method, req.path));
+        if (!tokenOk && !hasValidLocalSession(req)) {
+          res.status(401).json({
+            error:
+              'MediaHub local session required: this request must come from the MediaHub app or a browser opened ' +
+              'with "npm run tokens -- session-url".',
+            code: LOCAL_SESSION_ERROR_CODE,
+          });
+          return;
+        }
+      }
     }
     next();
   });
@@ -332,6 +364,8 @@ export function createApp() {
 
   // Boot vault secrets
   getVault();
+  // Local session secret (<data dir>/session.key) that the shells hand to the SPA (SEC-10).
+  getLocalSessionSecret();
   // Paired Apple TV table; moves TVs paired before per-device TV tokens into the access-token store.
   ensureTvTables();
 
@@ -522,6 +556,12 @@ async function startDaemon(): Promise<void> {
       `[MediaHub v${MEDIAHUB_VERSION}] The shared peerToken is deprecated: it is accepted with reduced scopes only ` +
         `(no storage delete, settings, organizer or unattended removals). Issue one token per peer and device with ` +
         `"npm run tokens -- issue" and then remove peerToken from secrets.json (${issuedTokens.length} per-device token(s) configured).`
+    );
+  }
+  if (!isLocalSessionEnforced()) {
+    console.warn(
+      `[MediaHub v${MEDIAHUB_VERSION}] MEDIAHUB_LOCAL_SESSION=off: local state-changing requests are accepted without ` +
+        'the X-MediaHub-Session secret. Any local process or OS user can then trigger downloads, removals and clean-ups.'
     );
   }
   if (listenPlan.peer && hasAnyAccessCredential()) {

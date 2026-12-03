@@ -595,15 +595,26 @@ export function getRetiredLeftovers(): Array<{ name: string; path: string; exist
   return targets.map((t) => ({ ...t, exists: fs.existsSync(t.path) })).filter((t) => t.exists);
 }
 
-export async function trashRetiredLeftovers(): Promise<{ trashed: string[]; count: number }> {
+/**
+ * Trash only the retired folders the user selected (SEC-10). Each requested path must exactly match an
+ * entry of getRetiredLeftovers() as it is now; anything else is reported back in `rejected` and left alone.
+ */
+export async function trashRetiredLeftovers(
+  selectedPaths: string[]
+): Promise<{ trashed: string[]; count: number; rejected: string[] }> {
   const existing = getRetiredLeftovers();
+  const norm = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const wanted = new Set(selectedPaths.map((p) => norm(String(p))));
+  const selected = existing.filter((item) => wanted.has(norm(item.path)));
+  const known = new Set(selected.map((item) => norm(item.path)));
+  const rejected = selectedPaths.map(String).filter((p) => !known.has(norm(p)));
   const trashed: string[] = [];
-  for (const item of existing) {
+  for (const item of selected) {
     await safeTrash(item.path);
     if (!fs.existsSync(item.path)) {
       trashed.push(item.name);
       recordOrganizerAction('trash_retired', item.path, TRASH_NAME, 'Reclaimed retired daemon leftover');
     }
   }
-  return { trashed, count: trashed.length };
+  return { trashed, count: trashed.length, rejected };
 }

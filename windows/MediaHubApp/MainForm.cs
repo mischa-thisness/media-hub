@@ -157,6 +157,12 @@ internal sealed class MainForm : Form
         core.ContainsFullScreenElementChanged += OnHtmlFullScreenChanged;
         _webView.KeyDown += OnMainFormKeyDown;
 
+        // Local session secret (SEC-10): added to the hub page's own fetch/XHR calls to the hub, so page script
+        // never sees it. Images, media and navigations do not need it (the daemon only checks state changes).
+        core.AddWebResourceRequestedFilter($"{HubOrigin}/*", CoreWebView2WebResourceContext.Fetch);
+        core.AddWebResourceRequestedFilter($"{HubOrigin}/*", CoreWebView2WebResourceContext.XmlHttpRequest);
+        core.WebResourceRequested += OnHubResourceRequested;
+
         core.Navigate($"{HubOrigin}/");
 
         if (!string.IsNullOrWhiteSpace(verifyDumpPath))
@@ -340,6 +346,26 @@ internal sealed class MainForm : Form
         pop.FormClosed += (_, _) => _popouts.Remove(pop);
         _popouts.Add(pop);
         pop.Show();
+    }
+
+    private void OnHubResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        try
+        {
+            // Only while the main frame shows the hub itself: another localhost page loaded in this view must not
+            // get its requests to the hub signed with the owner's secret.
+            string? source = _webView.CoreWebView2?.Source;
+            if (source == null || !source.StartsWith($"{HubOrigin}/", StringComparison.OrdinalIgnoreCase)) return;
+            string? secret = LocalSession.Read();
+            if (secret != null)
+            {
+                e.Request.Headers.SetHeader(LocalSession.HeaderName, secret);
+            }
+        }
+        catch
+        {
+            // Never break a request over the header; the daemon answers 401 and the UI shows it.
+        }
     }
 
     // --- Navigation & External Protocol Policy ---

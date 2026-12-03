@@ -18,6 +18,7 @@ import {
   type AccessTokenKind,
 } from './accessTokens.js';
 import { recordAudit } from './auditLog.js';
+import { getLocalSessionSecret } from './localSession.js';
 import { MEDIAHUB_DIR } from './platform.js';
 
 // ============================================================
@@ -43,6 +44,7 @@ Usage:
   tokens export <id|name>
   tokens import '<json printed by export>'
   tokens retire-legacy
+  tokens session-url [--port <port>]
 
   --kind peer      another MediaHub hub (default scopes: ${DEFAULT_SCOPES.peer.join(', ')})
   --kind device    a phone or tablet    (default scopes: ${DEFAULT_SCOPES.device.join(', ')})
@@ -51,6 +53,8 @@ Usage:
   --unsigned       peer tokens only: do not require signed requests (for a hub that is not upgraded yet)
   export / import  copy a token's record (hash only, never the token) to a second hub so one device
                    token works on both, e.g. the phone's primary and failover hub
+  session-url      print the link that lets a plain browser on THIS machine use the local web UI
+                   (carries the local session secret from session.key; do not share it)
 
 Data directory: ${MEDIAHUB_DIR}`;
 
@@ -67,7 +71,7 @@ function parseFlags(args: string[]): { flags: Map<string, string | true>; positi
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq > 0) flags.set(a.slice(2, eq), a.slice(eq + 1));
-      else if (i + 1 < args.length && !args[i + 1].startsWith('--') && ['name', 'kind', 'scopes'].includes(a.slice(2))) {
+      else if (i + 1 < args.length && !args[i + 1].startsWith('--') && ['name', 'kind', 'scopes', 'port'].includes(a.slice(2))) {
         flags.set(a.slice(2), args[++i]);
       } else flags.set(a.slice(2), true);
     } else positional.push(a);
@@ -183,6 +187,16 @@ export function runTokenCli(argv: string[]): CliResult {
         if ((process.env.MEDIAHUB_PEER_TOKEN || '').trim()) {
           lines.push('Note: MEDIAHUB_PEER_TOKEN is still set in the environment and keeps the legacy token active.');
         }
+        return { code: 0, lines };
+      }
+      case 'session-url': {
+        const portRaw = typeof flags.get('port') === 'string' ? String(flags.get('port')) : process.env.PORT || '3100';
+        const port = Number(portRaw);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return { code: 2, lines: [`session-url: invalid port "${portRaw}"`] };
+        // The fragment is never sent to the daemon; the web UI stores it and removes it from the address bar.
+        lines.push(`http://localhost:${port}/#mh-session=${getLocalSessionSecret()}`);
+        lines.push('');
+        lines.push('Open this link in a browser on this machine. It grants full control of the hub: do not share it.');
         return { code: 0, lines };
       }
       default:

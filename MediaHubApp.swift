@@ -249,6 +249,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         cfg.preferences.setValue(true, forKey: "fullScreenEnabled")
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.userContentController.add(self, name: "mediahub")
+        installLocalSessionScript(on: cfg.userContentController)
 
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = self
@@ -276,7 +277,45 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     @objc private func reloadPage() {
+        // Pick up a rotated session.key before the page loads again.
+        installLocalSessionScript(on: webView.configuration.userContentController)
         webView.reload()
+    }
+
+    // MARK: - Local session secret (SEC-10)
+
+    /// The daemon's local session secret from <data dir>/session.key (owner-only). The daemon refuses state-changing
+    /// local requests without it in X-MediaHub-Session. nil until the daemon has created the file.
+    private func readLocalSession() -> String? {
+        let path = (dataDir as NSString).appendingPathComponent("session.key")
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        guard value.count >= 32, value.count <= 256, value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return value
+    }
+
+    /// Hands the secret to the hub page only (main frame, hub origin); the SPA's apiFetch sends it as a header.
+    private func installLocalSessionScript(on controller: WKUserContentController) {
+        controller.removeAllUserScripts()
+        guard let secret = readLocalSession() else { return }
+        let js = "if (window.location.origin === \(jsStringLiteral(hubOrigin))) { window.__mediahubLocalSession = \(jsStringLiteral(secret)); }"
+        controller.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+
+    // MARK: - JavaScript dialogs
+
+    /// window.confirm() (used before destructive actions such as the retired-folder cleanup). Without this
+    /// delegate method WKWebView answers every confirm() with false.
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "MediaHub"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
     private func notifyToast(_ msg: String) {
@@ -618,6 +657,10 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // The daemon refuses local POSTs without the session secret (SEC-10).
+        if let session = readLocalSession() {
+            req.setValue(session, forHTTPHeaderField: "X-MediaHub-Session")
+        }
         var payload: [String: Any] = [
             "itemId": itemId,
             "positionSec": Int(pos),

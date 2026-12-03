@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { withLocalSession } from './localSessionHeader.js';
 
 // Isolated temporary MediaHub directories BEFORE dynamic imports (zero mutation to user's real data!)
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-tokens-test-'));
@@ -47,7 +48,7 @@ function rawReq(opts: {
   body?: string;
 }): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
-    const hdrs: Record<string, string | number> = { ...(opts.headers || {}) };
+    const hdrs: Record<string, string | number> = withLocalSession({ ...(opts.headers || {}) });
     if (opts.body !== undefined && !('Content-Length' in hdrs)) {
       hdrs['Content-Length'] = Buffer.byteLength(opts.body, 'utf8');
     }

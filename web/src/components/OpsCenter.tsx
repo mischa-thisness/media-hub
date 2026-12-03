@@ -306,9 +306,17 @@ export const OpsCenter: React.FC<Props> = ({
   };
 
   const handleCleanRetired = async () => {
+    // The daemon trashes only the folders named here, and only while they are still on its retired list.
+    const paths = retiredLeftovers.map((r) => r.path);
+    if (paths.length === 0) return;
+    const listing = retiredLeftovers.map((r) => `• ${r.name}: ${shortenHomePath(r.path)}`).join('\n');
+    if (!window.confirm(`Move these ${paths.length} folders to ${plat.trashLabel}?\n\n${listing}`)) return;
     setCleaningRetired(true);
     try {
-      const r = await apiFetch<{ count: number }>('/api/hub/storage/clean-retired', { method: 'POST' });
+      const r = await apiFetch<{ count: number }>('/api/hub/storage/clean-retired', {
+        method: 'POST',
+        body: JSON.stringify({ paths }),
+      });
       onToast(`Moved ${r.count} retired daemon directories to ${plat.trashLabel}`);
       onRefreshAll();
     } catch (e: any) {

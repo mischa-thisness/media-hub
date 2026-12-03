@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { sessionFetch } from './localSessionHeader.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-tv-test-'));
 process.env.NODE_ENV = 'test';
@@ -57,10 +58,10 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
 
   /** Starts a PIN locally and claims it the way the Apple TV does on the LAN bridge. */
   async function pairTv(deviceName: string): Promise<any> {
-    const startRes = await fetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
+    const startRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
     assert.equal(startRes.status, 200);
     const { pin } = (await startRes.json()) as any;
-    const claimRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+    const claimRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
       body: JSON.stringify({ pin, deviceName }),
@@ -159,13 +160,13 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
 
   it('completes 6-digit PIN pairing, enforces single-use PIN, authenticates LAN requests, and revokes devices', async () => {
     // 1. Start pairing from local desktop
-    const startRes = await fetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
+    const startRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
     assert.equal(startRes.status, 200);
     const startData: any = await startRes.json();
     assert.match(startData.pin, /^\d{6}$/);
 
     // 2. Wrong PIN returns 403
-    const badRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+    const badRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
       body: JSON.stringify({ pin: '000000', deviceName: 'Wrong TV' }),
@@ -173,7 +174,7 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(badRes.status, 403);
 
     // 3. Correct PIN succeeds and returns per-device token + hubs
-    const okRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+    const okRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
       body: JSON.stringify({ pin: startData.pin, deviceName: 'Living Room', model: 'AppleTV14,1' }),
@@ -200,7 +201,7 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     );
 
     // 4. Replaying same PIN fails (single-use)
-    const replayRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+    const replayRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
       body: JSON.stringify({ pin: startData.pin, deviceName: 'Replay TV' }),
@@ -257,7 +258,7 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     }
 
     // 6. Revoke device immediately invalidates token
-    const delRes = await fetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, {
+    const delRes = await sessionFetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, {
       method: 'DELETE',
     });
     assert.equal(delRes.status, 200);
@@ -373,7 +374,7 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
 
     const hlsTv = await pairTv('HLS Test TV');
     const tok = hlsTv.token as string;
-    const infoRes = await fetch(`${baseUrl}/api/hub/tv/stream/mov_tv_hls_test/info?token=${encodeURIComponent(tok)}`, {
+    const infoRes = await sessionFetch(`${baseUrl}/api/hub/tv/stream/mov_tv_hls_test/info?token=${encodeURIComponent(tok)}`, {
       headers: { Host: '192.168.1.50:3101', Authorization: `Bearer ${tok}` },
     });
     assert.equal(infoRes.status, 200);
@@ -382,14 +383,14 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(info.videoAction, 'copy');
     assert.equal(info.subtitles.length, 1);
 
-    const masterRes = await fetch(`${baseUrl}${info.hlsPath}`, { headers: { Host: '192.168.1.50:3101' } });
+    const masterRes = await sessionFetch(`${baseUrl}${info.hlsPath}`, { headers: { Host: '192.168.1.50:3101' } });
     assert.equal(masterRes.status, 200);
     const masterText = await masterRes.text();
     assert.match(masterText, /#EXT-X-MEDIA:TYPE=SUBTITLES/);
     assert.match(masterText, /video\.m3u8/);
 
     const videoLine = masterText.split('\n').find((l) => l.includes('video.m3u8'))!.trim();
-    const videoRes = await fetch(`${baseUrl}${videoLine}`, { headers: { Host: '192.168.1.50:3101' } });
+    const videoRes = await sessionFetch(`${baseUrl}${videoLine}`, { headers: { Host: '192.168.1.50:3101' } });
     assert.equal(videoRes.status, 200);
     const sessionKey = videoRes.headers.get('x-mediahub-hls-session')!;
     assert.match(sessionKey, /^[a-f0-9]{16}$/);
@@ -399,17 +400,17 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
 
     const initMatch = videoPl.match(/URI="([^"]+init\.mp4[^"]*)"/);
     assert.ok(initMatch?.[1]);
-    const initRes = await fetch(`${baseUrl}${initMatch[1]}`, { headers: { Host: '192.168.1.50:3101' } });
+    const initRes = await sessionFetch(`${baseUrl}${initMatch[1]}`, { headers: { Host: '192.168.1.50:3101' } });
     assert.equal(initRes.status, 200);
     const initBuf = Buffer.from(await initRes.arrayBuffer());
     assert.ok(initBuf.length > 100);
 
-    const vttRes = await fetch(`${baseUrl}${info.subtitles[0].vttPath}`, { headers: { Host: '192.168.1.50:3101' } });
+    const vttRes = await sessionFetch(`${baseUrl}${info.subtitles[0].vttPath}`, { headers: { Host: '192.168.1.50:3101' } });
     assert.equal(vttRes.status, 200);
     const vttTxt = await vttRes.text();
     assert.match(vttTxt, /MediaHub TV Ready/);
 
-    const stopRes = await fetch(`${baseUrl}/api/hub/tv/hls/${sessionKey}`, {
+    const stopRes = await sessionFetch(`${baseUrl}/api/hub/tv/hls/${sessionKey}`, {
       method: 'DELETE',
       headers: { Host: '192.168.1.50:3101', Authorization: `Bearer ${tok}` },
     });
@@ -426,9 +427,9 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(unauthShelf.status, 403);
 
     // Pair a TV -> LAN Top Shelf request is allowed (200) with SFW arrays
-    const startRes = await fetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
+    const startRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/start`, { method: 'POST' });
     const startData: any = await startRes.json();
-    const claimRes = await fetch(`${baseUrl}/api/hub/tv/pair/claim`, {
+    const claimRes = await sessionFetch(`${baseUrl}/api/hub/tv/pair/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Host: '192.168.1.50:3101' },
       body: JSON.stringify({ pin: startData.pin, deviceName: 'Living Room' }),
@@ -454,6 +455,6 @@ describe('MediaHub Apple TV LAN Pairing, Security & Zero-Transcode fMP4 HLS Remu
     assert.equal(badTrailer.status, 400);
 
     // Clean up paired TV
-    await fetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, { method: 'DELETE' });
+    await sessionFetch(`${baseUrl}/api/hub/tv/devices/${encodeURIComponent(claim.deviceId)}`, { method: 'DELETE' });
   });
 });

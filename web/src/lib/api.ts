@@ -102,10 +102,56 @@ export function resolveImgSrc(url: string | null | undefined): string | null {
   return url;
 }
 
+// --- Local session secret (SEC-10) ---
+// The daemon refuses state-changing local requests that do not carry X-MediaHub-Session. The Windows shell adds
+// the header to the page's requests itself; the macOS shell injects window.__mediahubLocalSession; a plain browser
+// gets the value once from the link `npm run tokens -- session-url` prints (#mh-session=..., a URL fragment, so it
+// never reaches the server or its logs) and keeps it in this origin's localStorage.
+const LOCAL_SESSION_HEADER = 'X-MediaHub-Session';
+const LOCAL_SESSION_STORAGE_KEY = 'mediahub.localSession';
+const LOCAL_SESSION_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+
+function captureLocalSessionFromLocation(): void {
+  if (typeof window === 'undefined') return;
+  const m = /(?:^#|&)mh-session=([A-Za-z0-9_-]{32,256})(?:&|$)/.exec(window.location.hash || '');
+  if (!m) return;
+  try {
+    window.localStorage.setItem(LOCAL_SESSION_STORAGE_KEY, m[1]);
+  } catch {
+    // storage disabled: the value is still used for this page load below
+    window.__mediahubLocalSession = m[1];
+  }
+  // Drop the secret from the address bar and history.
+  window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+}
+
+captureLocalSessionFromLocation();
+
+function getLocalSession(): string | null {
+  if (typeof window === 'undefined') return null;
+  const injected = window.__mediahubLocalSession;
+  if (typeof injected === 'string' && LOCAL_SESSION_PATTERN.test(injected)) return injected;
+  try {
+    const stored = window.localStorage.getItem(LOCAL_SESSION_STORAGE_KEY);
+    return stored && LOCAL_SESSION_PATTERN.test(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Same-origin path such as /api/hub/..., never an absolute or protocol-relative URL. */
+function isSameOriginPath(path: string): boolean {
+  return path.startsWith('/') && !path.startsWith('//');
+}
+
 export async function apiFetch<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers ?? {});
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+  const session = isSameOriginPath(path) ? getLocalSession() : null;
+  if (session && !headers.has(LOCAL_SESSION_HEADER)) {
+    headers.set(LOCAL_SESSION_HEADER, session);
   }
   const res = await fetch(path, { ...init, headers });
   const failoverNotice = res.headers.get('X-MediaHub-Failover-Notice');
@@ -149,6 +195,8 @@ declare global {
     __mediahubProgressUpdated?: () => void;
     __mediahubMeshUpdated?: (state: AndroidMeshState) => void;
     __mediahubAndroidBack?: () => boolean;
+    /** Local session secret injected by the macOS shell (SEC-10). */
+    __mediahubLocalSession?: string;
   }
 }
 

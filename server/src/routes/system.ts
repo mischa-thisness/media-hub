@@ -239,9 +239,15 @@ systemRouter.get('/organizer/log', (_req, res) => {
   res.json({ log: listOrganizerLog(80), retiredLeftovers: getRetiredLeftovers() });
 });
 
-systemRouter.post('/storage/clean-retired', async (_req, res) => {
+// Trashes only the retired folders the user ticked: body { paths: [...] } with paths taken from
+// GET /organizer/log -> retiredLeftovers. A body-less request (the old "trash everything" call) is refused.
+systemRouter.post('/storage/clean-retired', async (req, res) => {
+  const paths = req.body?.paths;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 64 || !paths.every((p) => typeof p === 'string' && p.trim())) {
+    return res.status(400).json({ error: 'Select the retired folders to move to the trash: body { "paths": [ ... ] }.' });
+  }
   try {
-    const result = await trashRetiredLeftovers();
+    const result = await trashRetiredLeftovers(paths.map((p: string) => p.trim()));
     res.json({ ok: true, ...result });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -272,21 +278,11 @@ systemRouter.get('/ai/status', (_req, res) => {
   res.json(getAiCapabilitiesStatus());
 });
 
-systemRouter.get('/ai/concierge', async (req, res) => {
+// Read-only: returns the cached brief, never runs the AI CLI. Generating one is POST /ai/concierge (SEC-10),
+// so a plain <img src=".../ai/concierge?force=1"> on some web page can no longer spawn it.
+systemRouter.get('/ai/concierge', (_req, res) => {
   const cachedBrief = getCachedConcierge();
-  if (cachedBrief && req.query.force !== '1') {
-    return res.json({ cached: true, brief: cachedBrief });
-  }
-  if (req.query.generate === '1' || req.query.force === '1') {
-    try {
-      const tier = (String(req.query.tier || 'neon-xhigh') as AiModelTier);
-      const brief = await generateHomeConcierge({ tier, force: req.query.force === '1' });
-      return res.json({ cached: false, brief });
-    } catch (err: any) {
-      return res.status(502).json({ error: err.message, brief: cachedBrief });
-    }
-  }
-  return res.json({ cached: false, brief: null });
+  res.json({ cached: Boolean(cachedBrief), brief: cachedBrief });
 });
 
 systemRouter.post('/ai/concierge', async (req, res) => {
@@ -404,9 +400,20 @@ systemRouter.post('/subtitles/download', async (req, res) => {
 });
 
 // --- On-Open Autonomous Episode, Quality Upgrade & Release Calendar Scout ---
-systemRouter.get('/scout', async (req, res) => {
+// GET honours the scout's own freshness window only; ?force=1 is ignored (SEC-10).
+systemRouter.get('/scout', async (_req, res) => {
   try {
-    res.json(await runOnOpenScout(req.query.force === '1'));
+    res.json(await runOnOpenScout(false));
+  } catch (err: any) {
+    res.status(502).json({ error: err.message, alerts: [], calendar: [] });
+  }
+});
+
+// Forced re-scout (queries TMDB and every Prowlarr indexer). POST, so it needs the local session secret
+// (or a client:admin token) and cannot be triggered by an <img> tag on some web page.
+systemRouter.post('/scout', async (_req, res) => {
+  try {
+    res.json(await runOnOpenScout(true));
   } catch (err: any) {
     res.status(502).json({ error: err.message, alerts: [], calendar: [] });
   }

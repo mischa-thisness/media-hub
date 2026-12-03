@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { withLocalSession } from './localSessionHeader.js';
 
 // Isolated temporary MediaHub directories BEFORE dynamic imports (zero mutation to user's real data!)
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-game-launch-test-'));
@@ -29,7 +30,7 @@ process.env.NODE_ENV = 'test';
 
 function request(port: number, method: string, reqPath: string, body?: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const headers: Record<string, string | number> = { Host: `localhost:${port}` };
+    const headers: Record<string, string | number> = withLocalSession({ Host: `localhost:${port}` });
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(body, 'utf8');

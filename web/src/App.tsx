@@ -492,8 +492,14 @@ export function App() {
     if (opts.generate || opts.force) setConciergeLoading(true);
     try {
       const tierParam = opts.tier || aiTier;
-      const qs = opts.force ? `?force=1&tier=${tierParam}` : opts.generate ? `?generate=1&tier=${tierParam}` : '';
-      const d = await apiFetch<{ brief: ConciergeBrief | null }>(`/api/hub/ai/concierge${qs}`);
+      // GET only reads the cached brief; generating one (runs the AI CLI) is a POST.
+      const d =
+        opts.force || opts.generate
+          ? await apiFetch<{ brief: ConciergeBrief | null }>('/api/hub/ai/concierge', {
+              method: 'POST',
+              body: JSON.stringify({ tier: tierParam, force: Boolean(opts.force) }),
+            })
+          : await apiFetch<{ brief: ConciergeBrief | null }>('/api/hub/ai/concierge');
       if (d.brief) setConcierge(d.brief);
     } catch (e: any) {
       if (opts.generate || opts.force) showToast(e.message || 'Antigravity concierge unavailable');
@@ -1314,7 +1320,7 @@ export function App() {
                     </h2>
                     <button
                       onClick={async () => {
-                        const sc = await apiFetch<{ alerts: ScoutAlert[]; calendar: CalendarEntry[] }>('/api/hub/scout?force=1').catch(() => null);
+                        const sc = await apiFetch<{ alerts: ScoutAlert[]; calendar: CalendarEntry[] }>('/api/hub/scout', { method: 'POST' }).catch(() => null);
                         if (sc) {
                           setScoutAlerts(sc.alerts || []);
                           setCalendarItems(sc.calendar || []);

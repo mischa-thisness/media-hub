@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { sessionFetch } from './localSessionHeader.js';
 
 // Isolated temp directories BEFORE importing server modules.
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mediahub-contract-test-'));
@@ -171,7 +172,7 @@ describe('Web to server route contract (ENG-6 / COR-36)', () => {
       ['GET', '/torznab/nope/nope'],
       ['GET', '/mcp/nope'],
     ]) {
-      const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+      const res = await sessionFetch(`http://127.0.0.1:${port}${p}`, {
         method,
         headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
         body: method === 'POST' ? '{}' : undefined,

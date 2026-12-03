@@ -456,6 +456,9 @@ internal sealed class MpvPlayerBridge
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json")
             };
+            // The daemon refuses local POSTs without the session secret (SEC-10).
+            string? session = LocalSession.Read();
+            if (session != null) req.Headers.TryAddWithoutValidation(LocalSession.HeaderName, session);
             using var resp = await _http.SendAsync(req);
         }
         catch
