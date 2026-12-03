@@ -101,7 +101,7 @@ The Python `--http` bridge applies the same rules as the daemon:
 | `mediahub_playback` | No | No | `status`, `play`, `pause`, `resume`, `toggle`, `seek`, `stop`, `volume`, `subtitles` via native IINA / mpv JSON IPC |
 | `mediahub_downloads` | No | Yes* | `list`, `add` (magnet/URL/smart Prowlarr, Custom Sources, or Book Mirrors), `pause`, `resume`, `remove` (*`delete_data` is two-step, see below), `start_daemon` |
 | `mediahub_library_ops` | No | No | `scan`, `organize`, `search_subtitles`, `fetch_subtitles`, `refresh_trackers`, `scout_episodes`, `organizer_log`, `storage_summary` |
-| `mediahub_remove_files` | No | Yes | Move a library item's files to the OS Trash / Recycle Bin, `scope` `local` (default) or `mesh` (every Peer Mesh node), `keep_watched`, `watched_only`. Two-step confirmation (see below) |
+| `mediahub_remove_files` | No | Yes | Move a library item's files to the OS Trash / Recycle Bin, `scope` `local` (default) or `mesh` (every Peer Mesh node), `keep_watched` (keep an archived record, default true; the watched state is unchanged), `mark_watched` (also mark it watched, default false), `watched_only`. Two-step confirmation (see below) |
 | `mediahub_ai_dossier` | Yes | No | `status`, `title_dossier` (critic/AV dossier), `episode_recap` (spoiler-free), `concierge`, `ask_discovery` |
 | `mediahub_cinema_mode` | No | No | `status`, `sonos_cinema` (Sonos Beam Night Mode / Speech Enhancement), `pixel_push` (Android ADB travel-sync) |
 | `mediahub_collections` | No | No | `list`, `get`, `create`, `rename`, `add_item`, `remove_item`, `delete` custom collections/playlists |

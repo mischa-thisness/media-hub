@@ -2728,6 +2728,7 @@ export interface MeshRemovalResult {
   title: string;
   category: string;
   keepWatched: boolean;
+  markWatched: boolean;
   watchedOnly: boolean;
   scope: 'mesh' | 'local';
   totalFreedBytes: number;
@@ -2736,7 +2737,12 @@ export interface MeshRemovalResult {
   archivedItem: any | null;
 }
 
-function buildSnapshotFromFederatedItem(item: any, parentShow: any | null, archivedAt: number): ArchivedItemSnapshot | null {
+function buildSnapshotFromFederatedItem(
+  item: any,
+  parentShow: any | null,
+  archivedAt: number,
+  markWatched = false
+): ArchivedItemSnapshot | null {
   if (!item || item.category === 'adult') return null;
   const canonicalKey = buildCanonicalKey({
     category: item.category,
@@ -2782,7 +2788,8 @@ function buildSnapshotFromFederatedItem(item: any, parentShow: any | null, archi
     videoRes: String(item.videoRes || ''),
     audioCodec: String(item.audioCodec || ''),
     extra: safeExtra,
-    completed: true,
+    // COR-32: the snapshot carries the real watched state unless the user explicitly marked it watched
+    completed: markWatched || Boolean(item.completed),
     playCount: Math.max(1, Number(item.playCount ?? 1)),
     lastPlayedAt: Number(item.lastPlayedAt || archivedAt),
     archivedAt,
@@ -2797,12 +2804,15 @@ function buildSnapshotFromFederatedItem(item: any, parentShow: any | null, archi
 export async function removeFilesAcrossMesh(opts: {
   itemId: string;
   keepWatched?: boolean;
+  /** Mark the kept records watched (default false: the real watched state is kept, COR-32). */
+  markWatched?: boolean;
   scope?: 'mesh' | 'local';
   watchedOnly?: boolean;
   source?: string;
 }): Promise<MeshRemovalResult> {
   const vault = getVault();
   const keepWatched = opts.keepWatched !== false;
+  const markWatched = keepWatched && opts.markWatched === true;
   const watchedOnly = Boolean(opts.watchedOnly);
   const source = opts.source || 'manual';
   const now = Date.now();
@@ -2816,6 +2826,7 @@ export async function removeFilesAcrossMesh(opts: {
       title: '',
       category: '',
       keepWatched,
+      markWatched,
       watchedOnly,
       scope: opts.scope === 'local' ? 'local' : 'mesh',
       totalFreedBytes: 0,
@@ -2869,7 +2880,7 @@ export async function removeFilesAcrossMesh(opts: {
   if (item.category === 'tv_show') {
     const targetEps = children.filter((e) => (watchedOnly ? e.completed : true));
     if (!watchedOnly) {
-      const showSnap = buildSnapshotFromFederatedItem(item, null, now);
+      const showSnap = buildSnapshotFromFederatedItem(item, null, now, markWatched);
       if (showSnap) targetSnapshots.push(showSnap);
       if (primaryCanonicalKey) {
         tombstoneSpecs.push({
@@ -2886,7 +2897,7 @@ export async function removeFilesAcrossMesh(opts: {
       }
     }
     for (const ep of targetEps) {
-      const epSnap = buildSnapshotFromFederatedItem(ep, item, now);
+      const epSnap = buildSnapshotFromFederatedItem(ep, item, now, markWatched);
       if (epSnap) {
         targetSnapshots.push(epSnap);
         tombstoneSpecs.push({
@@ -2906,7 +2917,7 @@ export async function removeFilesAcrossMesh(opts: {
       }
     }
   } else {
-    const snap = buildSnapshotFromFederatedItem(item, parentShow, now);
+    const snap = buildSnapshotFromFederatedItem(item, parentShow, now, markWatched);
     if (snap) targetSnapshots.push(snap);
     if (primaryCanonicalKey && item.category !== 'adult') {
       tombstoneSpecs.push({
@@ -2932,6 +2943,7 @@ export async function removeFilesAcrossMesh(opts: {
       ? {
           itemId: opts.itemId,
           keepWatched,
+          markWatched,
           watchedOnly,
           source,
           deletedAt: now,
@@ -2946,6 +2958,7 @@ export async function removeFilesAcrossMesh(opts: {
           seasonNum: item.seasonNum ?? null,
           episodeNum: item.episodeNum ?? null,
           keepWatched,
+          markWatched,
           watchedOnly,
           source,
           deletedAt: now,
@@ -2965,7 +2978,8 @@ export async function removeFilesAcrossMesh(opts: {
       for (const snap of targetSnapshots) {
         const up = upsertArchivedMediaItem(snap, source);
         if (!archivedItem && up && up.category === item.category) archivedItem = up;
-        // Also record completed in peer_progress for CRDT progress convergence
+        // Also record completed in peer_progress for CRDT progress convergence (only for watched items)
+        if (!snap.completed) continue;
         getDb()
           .prepare(
             `INSERT INTO peer_progress (canonical_key, position_sec, duration_sec, completed, play_count, last_played_at, source_node)
@@ -3013,6 +3027,7 @@ export async function removeFilesAcrossMesh(opts: {
                 seasonNum: item.seasonNum ?? null,
                 episodeNum: item.episodeNum ?? null,
                 keepWatched,
+                markWatched,
                 watchedOnly,
                 requestedBy: vault.nodeName,
                 deletedAt: now,
@@ -3086,8 +3101,10 @@ export async function removeFilesAcrossMesh(opts: {
         if (affectedKeys.has(k)) {
           it.filesRemoved = true;
           it.archivedAt = now;
-          it.completed = true;
-          it.progressPct = 100;
+          if (markWatched) {
+            it.completed = true;
+            it.progressPct = 100;
+          }
           it.sizeBytes = 0;
           it.filePath = '';
           it.streamUrl = '';
@@ -3112,6 +3129,7 @@ export async function removeFilesAcrossMesh(opts: {
     title: item.title,
     category: item.category,
     keepWatched,
+    markWatched,
     watchedOnly,
     scope: effectiveScope,
     totalFreedBytes,
@@ -3122,6 +3140,7 @@ export async function removeFilesAcrossMesh(opts: {
     title: item.title,
     category: item.category,
     keepWatched,
+    markWatched,
     watchedOnly,
     scope: effectiveScope,
     totalFreedBytes,
@@ -3634,6 +3653,8 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     // The acting identity comes from the token, never from the request body.
     const requestedBy = describeIdentity(identity);
     const keepWatched = b.keepWatched !== false;
+    // Older hubs never send markWatched; their removals then keep the real watched state here (COR-32).
+    const markWatched = keepWatched && b.markWatched === true;
     const watchedOnly = Boolean(b.watchedOnly);
     const when = normalizeDeletedAt(b.deletedAt ?? Date.now());
     if (!when) {
@@ -3644,7 +3665,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     try {
       // Try exact remoteId first, then fallback to canonicalKey/metadata match
       const candidates: LocalRemovalRequest[] = [];
-      if (b.remoteId) candidates.push({ itemId: String(b.remoteId), keepWatched, watchedOnly });
+      if (b.remoteId) candidates.push({ itemId: String(b.remoteId), keepWatched, markWatched, watchedOnly });
       candidates.push({
         canonicalKey: typeof b.canonicalKey === 'string' ? b.canonicalKey : undefined,
         category: typeof b.category === 'string' ? b.category : undefined,
@@ -3655,6 +3676,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
         seasonNum: numOrNull(b.seasonNum),
         episodeNum: numOrNull(b.episodeNum),
         keepWatched,
+        markWatched,
         watchedOnly,
       });
 

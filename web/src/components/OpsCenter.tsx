@@ -773,7 +773,11 @@ export const OpsCenter: React.FC<Props> = ({
                         </div>
                         <div className="text-[10px] text-zinc-400 truncate">
                           Requested by {req.requestedBy} · {fmtAge(req.receivedAt)} ·{' '}
-                          {req.keepWatched ? 'keeps it as watched in the library' : 'removes it from the library'}
+                          {req.keepWatched
+                            ? req.markWatched
+                              ? 'keeps it as watched in the library'
+                              : 'keeps it in the library'
+                            : 'removes it from the library'}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">

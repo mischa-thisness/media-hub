@@ -30,7 +30,7 @@ Use this skill whenever the user wants to search or browse their local media lib
 - **Native IINA / mpv IPC playback:** `mediahub_playback` (`status`, `play`, `pause`, `resume`, `toggle`, `seek`, `stop`, `volume`, `subtitles`)
 - **Downloads:** `mediahub_downloads` (`list`, `add`, `pause`, `resume`, `remove`, `start_daemon`)
 - **Maintenance & subtitles:** `mediahub_library_ops` (`scan`, `organize`, `search_subtitles`, `fetch_subtitles`, `refresh_trackers`, `scout_episodes`, `organizer_log`, `storage_summary`)
-- **Remove media files (destructive):** `mediahub_remove_files` (`item_id`, `scope`: `local` default | `mesh`, `keep_watched`, `watched_only`, `confirmation_token`)
+- **Remove media files (destructive):** `mediahub_remove_files` (`item_id`, `scope`: `local` default | `mesh`, `keep_watched` (keep an archived record, default true), `mark_watched` (default false; only when the user asks), `watched_only`, `confirmation_token`)
 - **AI Critic Dossier & Spoiler-Free Recap:** `mediahub_ai_dossier` (`status`, `title_dossier`, `episode_recap`, `concierge`, `ask_discovery`)
 - **Sonos Cinema Mode & Android Travel Sync:** `mediahub_cinema_mode` (`status`, `sonos_cinema`, `pixel_push`)
 - **Custom Collections & Playlists:** `mediahub_collections` (`list`, `get`, `create`, `rename`, `add_item`, `remove_item`, `delete`)

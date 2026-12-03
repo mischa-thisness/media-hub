@@ -515,6 +515,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "item_id": {"type": "string", "maxLength": 300},
             "scope": {"type": "string", "enum": ["local", "mesh"]},
             "keep_watched": {"type": "boolean"},
+            "mark_watched": {"type": "boolean"},
             "watched_only": {"type": "boolean"},
             "confirmation_token": {"type": "string", "maxLength": 200},
         },

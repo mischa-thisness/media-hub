@@ -147,6 +147,7 @@ export const CinemaModal: React.FC<Props> = ({
     sizeBytes: number;
   } | null>(null);
   const [removeKeepWatched, setRemoveKeepWatched] = useState(true);
+  const [removeMarkWatched, setRemoveMarkWatched] = useState(false);
   const [removeAcrossMesh, setRemoveAcrossMesh] = useState(true);
   const [removingFiles, setRemovingFiles] = useState(false);
 
@@ -533,6 +534,7 @@ export const CinemaModal: React.FC<Props> = ({
     sizeBytes?: number;
   }) => {
     setRemoveKeepWatched(true);
+    setRemoveMarkWatched(false);
     setRemoveAcrossMesh(true);
     setRemovePrompt({
       itemId: opts.itemId,
@@ -553,6 +555,7 @@ export const CinemaModal: React.FC<Props> = ({
         body: JSON.stringify({
           itemId: removePrompt.itemId,
           keepWatched: removeKeepWatched,
+          markWatched: removeKeepWatched && removeMarkWatched,
           scope: removeAcrossMesh ? 'mesh' : 'local',
           watchedOnly: Boolean(removePrompt.watchedOnly),
         }),
@@ -579,7 +582,11 @@ export const CinemaModal: React.FC<Props> = ({
       }
       const freedTxt = whereParts.length > 0 ? `Freed on ${whereParts.join(' + ')}` : 'Files cleared';
       const queuedTxt = offlinePeers.length > 0 ? ` · Queued ${offlinePeers.join(', ')} via Mesh sync` : '';
-      const keptTxt = res.keepWatched ? ' · Kept as watched in library' : ' · Removed from library';
+      const keptTxt = res.keepWatched
+        ? res.markWatched
+          ? ' · Kept as watched in library'
+          : ' · Kept in library'
+        : ' · Removed from library';
       const approvalTxt = approvalPeers.length > 0 ? ` · Waiting for approval on ${approvalPeers.join(', ')}` : '';
       onToast(`${freedTxt}${queuedTxt}${approvalTxt}${keptTxt}`);
 
@@ -2631,12 +2638,29 @@ export const CinemaModal: React.FC<Props> = ({
                     className="mt-0.5 accent-emerald-400"
                   />
                   <div>
-                    <div className="font-semibold text-emerald-200">Keep as Watched in Library</div>
+                    <div className="font-semibold text-emerald-200">Keep in Library</div>
                     <div className="text-[11px] text-zinc-400">
-                      Marks watched and preserves the library entry, watch history &amp; Discover badges so you know you&apos;ve seen it.
+                      Preserves the library entry, watch progress, history &amp; Discover badges. The watched state stays as it is.
                     </div>
                   </div>
                 </label>
+
+                {removeKeepWatched && (
+                  <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white/[0.04] border border-white/10 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={removeMarkWatched}
+                      onChange={(e) => setRemoveMarkWatched(e.target.checked)}
+                      className="mt-0.5 accent-emerald-400"
+                    />
+                    <div>
+                      <div className="font-semibold text-zinc-200">Mark as Watched</div>
+                      <div className="text-[11px] text-zinc-400">
+                        Also marks it watched (history, recommendations and peers). Leave off for a wrong or bad download.
+                      </div>
+                    </div>
+                  </label>
+                )}
 
                   <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-cyan-500/[0.07] border border-cyan-400/25 cursor-pointer">
                     <input
@@ -2675,7 +2699,9 @@ export const CinemaModal: React.FC<Props> = ({
                   {removingFiles
                     ? 'Removing...'
                     : removeKeepWatched
-                    ? 'Remove Files & Keep Watched'
+                    ? removeMarkWatched
+                      ? 'Remove Files & Keep Watched'
+                      : 'Remove Files & Keep Entry'
                     : 'Remove Files & Delete Entry'}
                 </button>
               </div>

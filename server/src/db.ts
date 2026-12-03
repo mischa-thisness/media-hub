@@ -1696,10 +1696,12 @@ export function buildArchivedSnapshotFromItem(item: any, archivedAt = Date.now()
 /**
  * Transitions an existing local media_items row to an archived (files removed) state
  * while preserving all metadata, ratings, watch history, and watched status.
+ * The item is marked watched only when `markWatched` is true (an explicit user choice, COR-32);
+ * otherwise its existing progress and watched flag are kept exactly as they are.
  */
 export function archiveMediaItem(
   itemId: string,
-  keepWatched = true,
+  markWatched = false,
   source = 'manual',
   archivedAt = Date.now()
 ): { item: ReturnType<typeof hydrateItem>; canonicalKey: string } | null {
@@ -1707,7 +1709,7 @@ export function archiveMediaItem(
   if (!item) return null;
 
   const canonicalKey = getCanonicalKeyForLocalItem(item);
-  if (keepWatched) {
+  if (markWatched) {
     if (!item.completed) {
       setItemWatchedState(itemId, true, source);
     } else {
@@ -1738,7 +1740,7 @@ export function archiveMediaItem(
     // Merge playback & history into the existing archived row and drop the duplicate
     db.prepare(`UPDATE OR IGNORE playback_state SET item_id = ? WHERE item_id = ?`).run(conflict.id, itemId);
     db.prepare(`UPDATE playback_history SET item_id = ? WHERE item_id = ?`).run(conflict.id, itemId);
-    if (keepWatched) {
+    if (markWatched) {
       db.prepare(
         `INSERT INTO playback_state (item_id, position_sec, duration_sec, completed, play_count, last_played_at)
          VALUES (?, ?, ?, 1, 1, ?)

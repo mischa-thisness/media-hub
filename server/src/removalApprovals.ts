@@ -140,6 +140,7 @@ export async function submitIncomingRemoval(inc: IncomingRemoval): Promise<{
     seasonNum: chosen.seasonNum ?? null,
     episodeNum: chosen.episodeNum ?? null,
     keepWatched: chosen.keepWatched !== false,
+    markWatched: chosen.keepWatched !== false && chosen.markWatched === true,
     watchedOnly: Boolean(chosen.watchedOnly),
   };
 
@@ -250,6 +251,7 @@ export async function approveRemovalRequest(id: string): Promise<RemovalDecision
     seasonNum: r.seasonNum != null ? Number(r.seasonNum) : null,
     episodeNum: r.episodeNum != null ? Number(r.episodeNum) : null,
     keepWatched: r.keepWatched !== false,
+    markWatched: r.keepWatched !== false && r.markWatched === true,
     watchedOnly: Boolean(r.watchedOnly),
     source: `peer:${rec.identityLabel}`,
     deletedAt: rec.deletedAt,
@@ -317,6 +319,7 @@ export function describeRemovalRequests(status: PeerRemovalRequestStatus | 'all'
     matchCount: r.matchCount,
     matchedTitles: Array.isArray(r.request.matchedTitles) ? r.request.matchedTitles.map(String) : [],
     keepWatched: r.request.keepWatched !== false,
+    markWatched: r.request.keepWatched !== false && r.request.markWatched === true,
     watchedOnly: Boolean(r.request.watchedOnly),
     deletedAt: r.deletedAt,
     receivedAt: r.receivedAt,

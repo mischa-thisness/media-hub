@@ -445,7 +445,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       method: 'POST',
       reqPath: '/api/hub/library/remove-files',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId: 'mov_fin_1', keepWatched: true, scope: 'local' }),
+      body: JSON.stringify({ itemId: 'mov_fin_1', keepWatched: true, markWatched: true, scope: 'local' }),
     });
     assert.equal(remRes.status, 200);
     const body = JSON.parse(remRes.body);
@@ -546,6 +546,41 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
       process.env.MEDIAHUB_TRASH_DIR = savedTrash;
       mockTorrents = mockTorrents.filter((t) => t.id !== 43);
     }
+  });
+
+  it('keeps the real watched state when files are removed without "mark as watched" (COR-32)', async () => {
+    const db = dbMod.getDb();
+    const movDir = path.join(MEDIA_DIR, 'Movies', 'Wrong Download (2026)');
+    fs.mkdirSync(movDir, { recursive: true });
+    const movPath = path.join(movDir, 'Wrong Download (2026).mkv');
+    fs.writeFileSync(movPath, 'BAD-RELEASE-BYTES');
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, enriched)
+       VALUES ('mov_wrong_1', 'movie', 'Wrong Download', 'wrong download', '2026', 665544, ?, 17, 5400, 1000, 1)`
+    ).run(movPath);
+    dbMod.upsertPlaybackProgress('mov_wrong_1', 300, 5400, undefined, 'test');
+
+    const remRes = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/library/remove-files',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: 'mov_wrong_1', scope: 'local' }),
+    });
+    assert.equal(remRes.status, 200, remRes.body);
+    const body = JSON.parse(remRes.body);
+    assert.equal(body.keepWatched, true);
+    assert.equal(body.markWatched, false);
+    assert.equal(fs.existsSync(movPath), false);
+    const row = dbMod.getMediaById('mov_wrong_1');
+    assert.ok(row);
+    assert.equal(row.filesRemoved, true, 'kept in the library as an archived entry');
+    assert.equal(row.completed, false, 'not marked watched');
+    assert.equal(row.positionSec, 300, 'resume position kept');
+    const fake = db
+      .prepare(`SELECT COUNT(*) AS n FROM playback_history WHERE item_id = 'mov_wrong_1' AND (completed = 1 OR progress_pct = 100)`)
+      .get() as { n: number };
+    assert.equal(fake.n, 0, 'no fake 100% history entry');
   });
 
   it('propagates file removal bidirectionally across Peer Mesh (Win <-> Mac), keeps watched locally, and blocks adult over mesh', async () => {
@@ -753,12 +788,12 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(approveRes.status, 200);
     assert.equal(JSON.parse(approveRes.body).trashedCount, 1);
 
-    // Older local copy MUST be moved to Trash & archived as Watched!
+    // Older local copy MUST be moved to Trash & archived, keeping its real (unwatched) state (COR-32)
     assert.equal(fs.existsSync(oldFile), false);
     const oldRow = dbMod.getMediaById('mov_old_tomb');
     assert.ok(oldRow);
     assert.equal(oldRow.filesRemoved, true);
-    assert.equal(oldRow.completed, true);
+    assert.equal(oldRow.completed, false);
 
     // Newer re-download MUST be protected and remain intact on disk!
     assert.equal(fs.existsSync(newFile), true);

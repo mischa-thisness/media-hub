@@ -34,6 +34,8 @@ export interface MeshRemovalResult {
   title: string;
   category: string;
   keepWatched: boolean;
+  /** Older hubs do not send it. */
+  markWatched?: boolean;
   watchedOnly: boolean;
   scope: 'mesh' | 'local';
   totalFreedBytes: number;
@@ -688,6 +690,7 @@ export interface PeerRemovalRequest {
   matchCount: number;
   matchedTitles: string[];
   keepWatched: boolean;
+  markWatched?: boolean;
   watchedOnly: boolean;
   deletedAt: number;
   receivedAt: number;

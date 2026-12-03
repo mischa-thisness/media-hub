@@ -202,7 +202,7 @@ libraryRouter.post('/watched', async (req, res) => {
 // Remove media files (to OS Trash / Recycle Bin + Transmission seed cleanup) while optionally
 // keeping the item as Watched in Library, propagating across the Peer Mesh (Win <-> Mac)!
 libraryRouter.post('/remove-files', async (req, res) => {
-  const { itemId, keepWatched, scope, watchedOnly } = req.body ?? {};
+  const { itemId, keepWatched, markWatched, scope, watchedOnly } = req.body ?? {};
   if (!itemId || !String(itemId).trim()) {
     return res.status(400).json({ ok: false, error: 'Missing itemId' });
   }
@@ -210,6 +210,7 @@ libraryRouter.post('/remove-files', async (req, res) => {
     const result = await removeFilesAcrossMesh({
       itemId: String(itemId).trim(),
       keepWatched: keepWatched !== false,
+      markWatched: markWatched === true,
       scope: scope === 'local' ? 'local' : 'mesh',
       watchedOnly: Boolean(watchedOnly),
       source: 'manual',

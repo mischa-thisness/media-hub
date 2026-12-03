@@ -152,7 +152,10 @@ export interface LocalRemovalRequest {
   year?: string;
   seasonNum?: number | null;
   episodeNum?: number | null;
+  /** Keep an archived record of the item in the library (default true); false removes it from the library. */
   keepWatched?: boolean;
+  /** Also mark the kept record as watched (default false: its real watched state and progress are kept, COR-32). */
+  markWatched?: boolean;
   watchedOnly?: boolean;
   source?: string;
   deletedAt?: number;
@@ -245,6 +248,7 @@ export function findLocalItemsMatchingRequest(req: LocalRemovalRequest): any[] {
 export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<LocalRemovalResult> {
   const vault = getVault();
   const keepWatched = req.keepWatched !== false;
+  const markWatched = keepWatched && req.markWatched === true;
   const watchedOnly = Boolean(req.watchedOnly);
   const source = req.source || 'manual';
   const now = req.deletedAt || Date.now();
@@ -460,7 +464,7 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
     if (cKey) canonicalSet.add(cKey);
 
     if (keepWatched) {
-      const archived = archiveMediaItem(item.id, true, source, now);
+      const archived = archiveMediaItem(item.id, markWatched, source, now);
       if (archived?.item) {
         result.archivedCount++;
         const snap = buildArchivedSnapshotFromItem(archived.item, now);
@@ -483,7 +487,7 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
 
     if (keepWatched) {
       if (!watchedOnly && playableLeft.length === 0) {
-        const archived = archiveMediaItem(cont.id, remainingChildren.length === 0, source, now);
+        const archived = archiveMediaItem(cont.id, markWatched && remainingChildren.length === 0, source, now);
         if (archived?.item) {
           const snap = buildArchivedSnapshotFromItem(archived.item, now);
           if (snap) result.archivedSnapshots.push(snap);
@@ -506,7 +510,7 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
       result.trashedPaths[0],
       TRASH_NAME,
       `Removed ${result.trashedPaths.length} item(s) (${formatBytes(result.freedBytes)}) for "${label}" · ${
-        keepWatched ? 'kept as watched in library' : 'removed from library'
+        keepWatched ? (markWatched ? 'kept as watched in library' : 'kept in library') : 'removed from library'
       }`
     );
   }
