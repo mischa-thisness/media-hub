@@ -9,7 +9,7 @@ namespace MediaHubApp;
 
 internal sealed class MainForm : Form
 {
-    private const string HubOrigin = "http://localhost:3100";
+    private const string HubOrigin = LocalPathPolicy.HubOrigin;
 
     private readonly WebView2 _webView;
     private readonly MpvPlayerBridge _player;
@@ -236,6 +236,10 @@ internal sealed class MainForm : Form
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        // Only the hub page itself may drive the native side (SEC-9): not another localhost port, not 127.0.0.1,
+        // not any other site. Frames do not reach this handler (they would need CoreWebView2Frame events), and the
+        // retro player and peer-relayed files run in opaque-origin sandboxes besides.
+        if (!LocalPathPolicy.IsHubDocument(e.Source)) return;
         try
         {
             using var doc = JsonDocument.Parse(e.WebMessageAsJson);
@@ -316,7 +320,9 @@ internal sealed class MainForm : Form
     private static void HandleRevealInExplorer(JsonElement body)
     {
         string fp = GetString(body, "filePath");
-        if (string.IsNullOrWhiteSpace(fp)) return;
+        // Local drive paths (or a configured UNC library root) only: any other UNC path would make Explorer (and
+        // File.Exists) authenticate to that server.
+        if (!LocalPathPolicy.IsAllowedPath(fp)) return;
         try
         {
             string full = Path.GetFullPath(fp);
@@ -384,8 +390,9 @@ internal sealed class MainForm : Form
 
         if (scheme is "http" or "https")
         {
-            string host = uri.Host.ToLowerInvariant();
-            if (host != "localhost" && host != "127.0.0.1")
+            // The bridge-enabled main frame stays on the hub origin exactly (SEC-9); every other page, other
+            // localhost ports and 127.0.0.1 included, opens in the default browser instead.
+            if (!LocalPathPolicy.IsHubDocument(uri.ToString()))
             {
                 e.Cancel = true;
                 OpenExternal(uri.ToString());

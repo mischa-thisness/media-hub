@@ -420,8 +420,29 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return url.path.hasPrefix("/api/hub/peer/stream/") || url.path.hasPrefix("/api/hub/file/")
     }
 
+    /// An existing file named by an absolute path. Entries that pass start with "/" and so can never be read as
+    /// an iina-cli or mpv option (SEC-9).
+    private func isExistingAbsoluteFile(_ raw: String) -> Bool {
+        guard raw.hasPrefix("/"), !raw.contains("\0") else { return false }
+        return FileManager.default.fileExists(atPath: raw)
+    }
+
+    /// True for the hub page itself: the main frame, on exactly http://localhost:3100 (SEC-9). Sub-frames (the
+    /// YouTube embed, the sandboxed retro player, a PDF) and pages on other localhost ports cannot use the bridge.
+    private func isHubMainFrame(_ frame: WKFrameInfo) -> Bool {
+        guard frame.isMainFrame else { return false }
+        let origin = frame.securityOrigin
+        return origin.protocol.lowercased() == "http" && origin.host.lowercased() == "localhost" && origin.port == 3100
+    }
+
+    /// The main frame may only show the hub origin itself; anything else opens in the default browser.
+    private func isHubURL(_ url: URL) -> Bool {
+        return url.scheme?.lowercased() == "http" && url.host?.lowercased() == "localhost" && url.port == 3100
+            && url.user == nil && url.password == nil
+    }
+
     private func isAllowedSubtitleURL(_ raw: String) -> Bool {
-        if FileManager.default.fileExists(atPath: raw) { return true }
+        if isExistingAbsoluteFile(raw) { return true }
         guard let url = URL(string: raw),
               url.scheme?.lowercased() == "http",
               let host = url.host?.lowercased(),
@@ -439,8 +460,10 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let title = body["title"] as? String ?? "MediaHub"
         let resumeSec = (body["resumeSec"] as? NSNumber)?.intValue ?? 0
 
+        // Every entry is checked, not only the first: iina-cli has no end-of-options marker for files (its "--"
+        // starts mpv options), so an unchecked second entry such as --mpv-script=... would become an option.
         guard let primaryFile = files.first,
-              (isAllowedStreamURL(primaryFile) || FileManager.default.fileExists(atPath: primaryFile)) else {
+              files.allSatisfy({ isAllowedStreamURL($0) || isExistingAbsoluteFile($0) }) else {
             notifyToast("Media file not found on disk or peer stream unreachable — try rescanning Library.")
             return
         }
@@ -682,14 +705,15 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
+        guard isHubMainFrame(message.frameInfo),
+              let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
 
         switch action {
         case "playInIINA":
             handlePlayInIINA(body)
         case "revealInFinder":
-            if let fp = body["filePath"] as? String, !fp.isEmpty, FileManager.default.fileExists(atPath: fp) {
+            if let fp = body["filePath"] as? String, isExistingAbsoluteFile(fp) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: fp)])
             }
         case "launchGame":
@@ -727,8 +751,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let isMain = navigationAction.targetFrame?.isMainFrame ?? true
         if isMain {
             if scheme == "http" || scheme == "https" {
-                let host = url.host?.lowercased() ?? ""
-                if host == "localhost" || host == "127.0.0.1" {
+                if isHubURL(url) {
                     decisionHandler(.allow)
                 } else {
                     NSWorkspace.shared.open(url)

@@ -36,10 +36,25 @@ internal sealed class MpvPlayerBridge
             || uri.AbsolutePath.StartsWith("/api/hub/file/", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// A hub stream URL or an existing file on a local drive (SEC-9). Every entry is checked, not only the first,
+    /// and the drive-path rule refuses UNC paths before File.Exists can reach the network, as well as anything a
+    /// player could parse as an option (an entry starting with '-' or '/').
+    /// </summary>
     private static bool IsValidTarget(string target)
     {
         if (string.IsNullOrWhiteSpace(target)) return false;
-        return IsAllowedLocalStreamUrl(target) || File.Exists(target);
+        return IsAllowedLocalStreamUrl(target) || LocalPathPolicy.IsExistingLocalFile(target);
+    }
+
+    private static bool IsValidSubtitle(string sub)
+    {
+        if (string.IsNullOrWhiteSpace(sub)) return false;
+        if (LocalPathPolicy.IsExistingLocalFile(sub)) return true;
+        return Uri.TryCreate(sub, UriKind.Absolute, out var su)
+            && su.Scheme == Uri.UriSchemeHttp
+            && (su.Host == "127.0.0.1" || su.Host == "localhost")
+            && su.AbsolutePath.StartsWith("/api/hub/", StringComparison.OrdinalIgnoreCase);
     }
 
     public static PlayerCandidate? DiscoverPlayer()
@@ -127,7 +142,7 @@ internal sealed class MpvPlayerBridge
     /// </summary>
     public void Play(PlayRequest req, Action<string> notifyToast, Action notifyProgressUpdated)
     {
-        if (req.Files.Count == 0 || !IsValidTarget(req.Files[0]))
+        if (req.Files.Count == 0 || !req.Files.All(IsValidTarget))
         {
             notifyToast("Media file not found on disk or stream unreachable — try rescanning Library.");
             return;
@@ -162,6 +177,8 @@ internal sealed class MpvPlayerBridge
                 {
                     psi.ArgumentList.Add($"--start-time={req.ResumeSec}");
                 }
+                // End of options for VLC; MPC-HC has no such marker, and validated entries never look like options.
+                if (player.Name == "VLC") psi.ArgumentList.Add("--");
                 foreach (string f in req.Files) psi.ArgumentList.Add(f);
                 Process.Start(psi);
             }
@@ -199,8 +216,7 @@ internal sealed class MpvPlayerBridge
         }
         foreach (string sub in req.Subtitles)
         {
-            if (string.IsNullOrWhiteSpace(sub)) continue;
-            if (File.Exists(sub) || (Uri.TryCreate(sub, UriKind.Absolute, out var su) && su.Scheme == Uri.UriSchemeHttp && (su.Host == "127.0.0.1" || su.Host == "localhost")))
+            if (IsValidSubtitle(sub))
             {
                 mpvPsi.ArgumentList.Add($"--sub-file={sub}");
             }

@@ -141,3 +141,27 @@ describe('Peer-relayed bytes cannot become a page on the hub origin (SEC-8)', ()
     assert.equal(/setHeader\('Content-Type', safePeerContentType\(upstream/.test(src), false);
   });
 });
+
+// The desktop shells cannot be compiled or run by this suite, so it pins the checks in their source (SEC-9).
+describe('Native shell bridges answer only the hub page and validate every path (SEC-9)', () => {
+  it('Windows: e.Source must be the hub origin, every play entry is checked, UNC paths are refused', () => {
+    const form = read('windows/MediaHubApp/MainForm.cs');
+    const player = read('windows/MediaHubApp/MpvPlayerBridge.cs');
+    const policy = read('windows/MediaHubApp/LocalPathPolicy.cs');
+    assert.ok(form.includes('if (!LocalPathPolicy.IsHubDocument(e.Source)) return;'));
+    assert.ok(form.includes('if (!LocalPathPolicy.IsAllowedPath(fp)) return;'), 'reveal refuses UNC paths');
+    assert.ok(form.includes('if (!LocalPathPolicy.IsHubDocument(uri.ToString()))'), 'main frame stays on the hub origin');
+    assert.ok(player.includes('!req.Files.All(IsValidTarget)'));
+    assert.ok(player.includes('LocalPathPolicy.IsExistingLocalFile(target)'));
+    assert.equal(/File\.Exists\((target|sub)\)/.test(player), false, 'no File.Exists on an unchecked path');
+    assert.ok(policy.includes('uri.Port == 3100'));
+  });
+
+  it('macOS: messages need the main frame on the hub origin, every IINA entry is checked', () => {
+    const swift = read('MediaHubApp.swift');
+    assert.ok(swift.includes('guard isHubMainFrame(message.frameInfo),'));
+    assert.ok(swift.includes('files.allSatisfy({ isAllowedStreamURL($0) || isExistingAbsoluteFile($0) })'));
+    assert.ok(swift.includes('if isHubURL(url) {'));
+    assert.equal(swift.includes('if host == "localhost" || host == "127.0.0.1" {'), false);
+  });
+});
