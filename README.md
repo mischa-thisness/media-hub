@@ -263,6 +263,7 @@ cd media-hub
 
 - `-InstallDeps` prints the winget packages first and lets winget show and ask about each license; add `-AcceptAgreements` to accept them unattended.
 - `build-windows.ps1` installs dependencies with `npm ci` only and stops on any failure. It records the absolute `node.exe` it found on PATH in `node-path.txt` next to `MediaHub.exe`. The `MediaHubDaemon` logon task gets `--server-dir` and `--node` as absolute paths and never searches PATH, `MEDIAHUB_SERVER_DIR` or parent folders. After switching Node versions or installs, run `build-windows.ps1` or `setup-windows.ps1 -RegisterDaemon` again.
+- The `MediaHubDaemon` supervisor restarts `node` after a crash (2 s, doubling to 60 s). After five failures in a row, each within 5 minutes of starting, it stops and leaves the rest to the task's own restart setting. Server output goes to `daemon.log` in `%MEDIAHUB_DATA_DIR%\logs` (default `%LOCALAPPDATA%\MediaHub\logs`), which rolls over to `daemon.log.1` at 5 MB. When the app itself has to start the server, its output goes to the same log with a `[gui]` prefix.
 - Release builds of `MediaHub.exe` have WebView2 DevTools turned off and ignore `ARR_VERIFY_DUMP_PATH`; both remain in Debug builds.
 
 ### Apple TV 4K (`MediaHubTV` from macOS)

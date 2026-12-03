@@ -6,19 +6,25 @@ namespace MediaHubApp;
 
 internal sealed class DaemonManager : IDisposable
 {
-    private const long MaxLogBytes = 5L * 1024L * 1024L;
     private const string SupervisorMutexName = @"Local\MediaHubDaemonHost";
     // How long to keep waiting for /api/hub/health when a daemon is evidently already there (port open or
     // supervisor running) but busy, e.g. during the synchronous initial scan, before ever spawning a second node.
     private const int BusyDaemonWaitMs = 20000;
     // Written next to MediaHub.exe by build-windows.ps1 / setup-windows.ps1: the absolute node.exe chosen at install time.
     internal const string NodePathFileName = "node-path.txt";
+    // Supervisor restart policy (ENG-27): node is restarted with backoff after a crash. A run shorter than
+    // StableRunSeconds counts as a quick failure; after MaxQuickFailures in a row the supervisor gives up and
+    // leaves the rest to the scheduled task's own restart setting, so a broken install does not spin forever.
+    private const int MaxQuickFailures = 5;
+    private const int StableRunSeconds = 300;
+    private const int MaxRestartDelaySeconds = 60;
     private readonly string _healthUrl;
     private readonly string _host;
     private readonly int _port;
     private readonly HttpClient _http;
     private Process? _ownedServerProcess;
     private NativeMethods.ChildProcessJob? _ownedJob;
+    private DaemonLog? _ownedLog;
 
     public DaemonManager(string apiBase = "http://127.0.0.1:3100")
     {
@@ -90,7 +96,10 @@ internal sealed class DaemonManager : IDisposable
     /// (<c>MediaHub.exe --daemon</c>). Runs as a GUI-subsystem WinExe so Windows never creates
     /// or flashes a console window, attaches <c>node.exe</c> to a KILL_ON_JOB_CLOSE Job Object so
     /// stopping the task never leaves orphaned Node processes, and captures logs to
-    /// <c>%LOCALAPPDATA%\MediaHub\logs\daemon.log</c>.
+    /// <c>daemon.log</c> in the log folder (<c>%MEDIAHUB_DATA_DIR%\logs</c>, else <c>%LOCALAPPDATA%\MediaHub\logs</c>),
+    /// rolling it over to <c>daemon.log.1</c> whenever it passes 5 MB.
+    /// When node crashes it is restarted with backoff (2 s doubling to 60 s); after five quick failures in a row the
+    /// supervisor exits with node's exit code. A clean exit (code 0) is not restarted.
     /// Runs at every logon, so it only trusts absolute paths it was given (<c>--server-dir</c>, <c>--node</c>), the
     /// node.exe recorded at install time and the install directory itself: never PATH, MEDIAHUB_SERVER_DIR or a
     /// walk through parent directories, any of which a planted file could hijack (SEC-18).
@@ -103,27 +112,8 @@ internal sealed class DaemonManager : IDisposable
             return 0;
         }
 
-        string logDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "MediaHub",
-            "logs");
-        string logPath = Path.Combine(logDir, "daemon.log");
-
-        using var logWriter = OpenDaemonLog(logDir, logPath);
-        object logLock = new();
-
-        void WriteLog(string line)
-        {
-            if (logWriter == null) return;
-            lock (logLock)
-            {
-                try
-                {
-                    logWriter.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] {line}");
-                }
-                catch { }
-            }
-        }
+        using var log = DaemonLog.Open();
+        void WriteLog(string line) => log.Write(line);
 
         using (var probe = new DaemonManager())
         {
@@ -158,9 +148,48 @@ internal sealed class DaemonManager : IDisposable
         string serverDir = Directory.GetParent(Path.GetDirectoryName(serverEntry)!)?.FullName
             ?? Path.GetDirectoryName(serverEntry)!;
 
+        using var job = NativeMethods.ChildProcessJob.CreateKillOnClose();
+        int quickFailures = 0;
+        while (true)
+        {
+            var sw = Stopwatch.StartNew();
+            int exitCode = RunNodeOnce(nodeExe, serverEntry, serverDir, job, log);
+            sw.Stop();
+
+            if (exitCode == 0)
+            {
+                WriteLog("MediaHub daemon exited cleanly (code 0); supervisor stopping.");
+                return 0;
+            }
+
+            quickFailures = sw.Elapsed.TotalSeconds >= StableRunSeconds ? 1 : quickFailures + 1;
+            if (quickFailures >= MaxQuickFailures)
+            {
+                WriteLog($"ERROR: MediaHub daemon failed {quickFailures} times in a row within {StableRunSeconds} s of starting " +
+                    $"(last exit code {exitCode}); supervisor giving up. See the messages above for the cause.");
+                return exitCode;
+            }
+
+            int delaySeconds = Math.Min(MaxRestartDelaySeconds, 2 << (quickFailures - 1));
+            WriteLog($"MediaHub daemon exited with code {exitCode} after {sw.Elapsed.TotalSeconds:0} s; restarting in " +
+                $"{delaySeconds} s (quick failure {quickFailures}/{MaxQuickFailures}).");
+            Thread.Sleep(TimeSpan.FromSeconds(delaySeconds));
+
+            // Something else (the GUI fallback, a manual start) may have brought a daemon up meanwhile.
+            using var probe = new DaemonManager();
+            if (probe.IsHealthySync())
+            {
+                WriteLog("Another MediaHub daemon is answering on http://127.0.0.1:3100; supervisor stopping.");
+                return 0;
+            }
+        }
+    }
+
+    /// <summary>Starts node once, streams its output to the log and returns its exit code (1 when it could not start).</summary>
+    private static int RunNodeOnce(string nodeExe, string serverEntry, string serverDir, NativeMethods.ChildProcessJob? job, DaemonLog log)
+    {
         try
         {
-            using var job = NativeMethods.ChildProcessJob.CreateKillOnClose();
             var psi = new ProcessStartInfo
             {
                 FileName = nodeExe,
@@ -178,62 +207,30 @@ internal sealed class DaemonManager : IDisposable
             using var proc = new Process { StartInfo = psi };
             proc.OutputDataReceived += (_, e) =>
             {
-                if (e.Data != null) WriteLog(e.Data);
+                if (e.Data != null) log.Write(e.Data);
             };
             proc.ErrorDataReceived += (_, e) =>
             {
-                if (e.Data != null) WriteLog($"[stderr] {e.Data}");
+                if (e.Data != null) log.Write($"[stderr] {e.Data}");
             };
 
             if (!proc.Start())
             {
-                WriteLog("ERROR: Failed to start node.exe process.");
+                log.Write("ERROR: Failed to start node.exe process.");
                 return 1;
             }
 
             job?.AssignProcess(proc);
-            WriteLog($"Started hidden MediaHub daemon (pid={proc.Id}): {nodeExe} \"{serverEntry}\"");
+            log.Write($"Started hidden MediaHub daemon (pid={proc.Id}): {nodeExe} \"{serverEntry}\"");
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             proc.WaitForExit();
-            WriteLog($"MediaHub daemon exited with code {proc.ExitCode}.");
             return proc.ExitCode;
         }
         catch (Exception ex)
         {
-            WriteLog($"ERROR: Failed running hidden MediaHub daemon: {ex.Message}");
+            log.Write($"ERROR: Failed running hidden MediaHub daemon: {ex.Message}");
             return 1;
-        }
-    }
-
-    private static StreamWriter? OpenDaemonLog(string logDir, string logPath)
-    {
-        try
-        {
-            Directory.CreateDirectory(logDir);
-            if (File.Exists(logPath))
-            {
-                var info = new FileInfo(logPath);
-                if (info.Length > MaxLogBytes)
-                {
-                    string rotated = logPath + ".1";
-                    try
-                    {
-                        File.Move(logPath, rotated, overwrite: true);
-                    }
-                    catch { }
-                }
-            }
-
-            var fs = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            return new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
-            {
-                AutoFlush = true
-            };
-        }
-        catch
-        {
-            return null;
         }
     }
 
@@ -285,15 +282,37 @@ internal sealed class DaemonManager : IDisposable
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
-                RedirectStandardOutput = false,
-                RedirectStandardError = false
+                // A WinExe has no console, so unredirected output would be lost: log it like the supervisor does.
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
             };
             psi.ArgumentList.Add(serverEntry);
+            _ownedLog = DaemonLog.Open();
+            DaemonLog log = _ownedLog;
             _ownedJob = NativeMethods.ChildProcessJob.CreateKillOnClose();
-            _ownedServerProcess = Process.Start(psi);
-            if (_ownedServerProcess != null)
+            var proc = new Process { StartInfo = psi };
+            proc.OutputDataReceived += (_, e) =>
             {
-                _ownedJob?.AssignProcess(_ownedServerProcess);
+                if (e.Data != null) log.Write($"[gui] {e.Data}");
+            };
+            proc.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data != null) log.Write($"[gui] [stderr] {e.Data}");
+            };
+            if (proc.Start())
+            {
+                _ownedServerProcess = proc;
+                _ownedJob?.AssignProcess(proc);
+                log.Write($"[gui] Started MediaHub daemon from the app (pid={proc.Id}): {nodeExe} \"{serverEntry}\"");
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+            }
+            else
+            {
+                proc.Dispose();
+                log.Write("[gui] ERROR: Failed to start node.exe process.");
             }
             WaitForHealthy(8000);
         }
@@ -448,7 +467,128 @@ internal sealed class DaemonManager : IDisposable
             _ownedServerProcess = null;
             _ownedJob?.Dispose();
             _ownedJob = null;
+            _ownedLog?.Dispose();
+            _ownedLog = null;
             _http.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Thread-safe append-only daemon log that rolls over to <c>daemon.log.1</c> while running, not only at
+/// supervisor start (COR-40): the supervisor lives for the whole logon session, so a start-time check let the
+/// file grow without bound.
+/// </summary>
+internal sealed class DaemonLog : IDisposable
+{
+    internal const long DefaultMaxBytes = 5L * 1024L * 1024L;
+    private readonly object _lock = new();
+    private readonly string _filePath;
+    private readonly long _maxBytes;
+    private StreamWriter? _writer;
+    private long _bytes;
+
+    private DaemonLog(string filePath, long maxBytes)
+    {
+        _filePath = filePath;
+        _maxBytes = maxBytes;
+        lock (_lock)
+        {
+            OpenLocked();
+        }
+    }
+
+    public string FilePath => _filePath;
+
+    /// <summary>
+    /// <c>%MEDIAHUB_DATA_DIR%\logs</c> when that variable holds an absolute path (the server keeps its data there
+    /// too), otherwise <c>%LOCALAPPDATA%\MediaHub\logs</c>.
+    /// </summary>
+    public static string ResolveLogDir()
+    {
+        string? dataDir = Environment.GetEnvironmentVariable("MEDIAHUB_DATA_DIR");
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(dataDir) && Path.IsPathFullyQualified(dataDir.Trim()))
+            {
+                return Path.Combine(Path.GetFullPath(dataDir.Trim()), "logs");
+            }
+        }
+        catch { }
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MediaHub",
+            "logs");
+    }
+
+    public static DaemonLog Open(long maxBytes = DefaultMaxBytes) =>
+        new(Path.Combine(ResolveLogDir(), "daemon.log"), maxBytes);
+
+    public void Write(string line)
+    {
+        lock (_lock)
+        {
+            if (_writer == null) return;
+            string text = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] {line}";
+            try
+            {
+                _writer.WriteLine(text);
+                _bytes += Encoding.UTF8.GetByteCount(text) + Environment.NewLine.Length;
+            }
+            catch
+            {
+                return;
+            }
+            if (_bytes > _maxBytes)
+            {
+                try { _writer.Dispose(); } catch { }
+                _writer = null;
+                RotateLocked();
+                OpenLocked();
+                // If the rename failed (another process holds the file), try again after another _maxBytes.
+                if (_bytes > _maxBytes) _bytes = 0;
+            }
+        }
+    }
+
+    private void OpenLocked()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
+            if (File.Exists(_filePath) && new FileInfo(_filePath).Length > _maxBytes)
+            {
+                RotateLocked();
+            }
+            // FileShare.Delete lets another MediaHub process rotate the file while this one still has it open.
+            var fs = new FileStream(_filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            _bytes = fs.Length;
+            _writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
+            {
+                AutoFlush = true
+            };
+        }
+        catch
+        {
+            _writer = null;
+        }
+    }
+
+    private void RotateLocked()
+    {
+        try
+        {
+            File.Move(_filePath, _filePath + ".1", overwrite: true);
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
         }
     }
 }
