@@ -21,11 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -260,7 +257,7 @@ fun MeshSettingsPanel(
       trailingIcon = {
         IconButton(onClick = { showToken = !showToken }) {
           Icon(
-            imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+            painter = painterResource(if (showToken) R.drawable.ic_visibility_off else R.drawable.ic_visibility),
             contentDescription = "Toggle token visibility",
             tint = Color(0xFF94A3B8),
           )
@@ -356,7 +353,7 @@ private fun HubStatusCard(
       contentAlignment = Alignment.Center,
     ) {
       Icon(
-        imageVector = if (isPrimary) Icons.Rounded.Computer else Icons.Rounded.LaptopMac,
+        painter = painterResource(if (isPrimary) R.drawable.ic_computer else R.drawable.ic_laptop_mac),
         contentDescription = null,
         tint = if (hub.online) CyanStream else Color(0xFF94A3B8),
         modifier = Modifier.size(20.dp),

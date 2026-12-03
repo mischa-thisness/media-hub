@@ -97,7 +97,8 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
-  implementation(libs.androidx.compose.material.icons)
+  // Core icons only; the few extended icons the app uses are vector drawables in res/drawable.
+  implementation(libs.androidx.compose.material.icons.core)
   debugImplementation(libs.androidx.compose.ui.tooling)
 
   // Native hardware-accelerated ExoPlayer + FFmpeg audio codecs (AC3/EAC3/DTS/TrueHD/FLAC) + OkHttp direct streaming + MediaSession

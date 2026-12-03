@@ -37,7 +37,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
@@ -61,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -478,7 +478,7 @@ class MainActivity : ComponentActivity() {
       verticalArrangement = Arrangement.Center,
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = Color(0xFFFB7185), modifier = Modifier.size(48.dp))
+      Icon(painterResource(R.drawable.ic_cloud_off), contentDescription = null, tint = Color(0xFFFB7185), modifier = Modifier.size(48.dp))
       Spacer(modifier = Modifier.height(14.dp))
       Text("MediaHub Hubs Offline", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
       Spacer(modifier = Modifier.height(6.dp))
