@@ -42,7 +42,7 @@ import {
   getPlatformDescriptor,
   isPathInside,
   MEDIA_ROOT,
-  moveToTrash,
+  trashPath,
 } from '../platform.js';
 import { scanAllLibraries } from '../scanner.js';
 import { runOnOpenScout } from '../scout.js';
@@ -195,9 +195,11 @@ systemRouter.delete('/storage/item', async (req, res) => {
   if (!fs.existsSync(resolved)) return res.status(404).json({ error: 'Path does not exist' });
 
   try {
-    const ok = await moveToTrash(resolved);
-    if (!ok) {
-      return res.status(500).json({ error: 'Could not move item to Trash / Recycle Bin' });
+    const trashed = await trashPath(resolved);
+    if (!trashed.ok) {
+      return res.status(500).json({
+        error: `Could not move item to Trash / Recycle Bin${trashed.reason ? ` (${trashed.reason})` : ''}; nothing was deleted`,
+      });
     }
     deleteMediaByPathPrefix(resolved);
     res.json({ ok: true, trashed: resolved });

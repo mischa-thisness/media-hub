@@ -24,6 +24,7 @@ import {
   isPathInside,
   MEDIA_ROOT,
   moveToTrash,
+  trashPath,
 } from './platform.js';
 import { detachMatchingTransmissionTorrents } from './torrentClient.js';
 import { formatBytes, getVault } from './vault.js';
@@ -395,14 +396,16 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
       targetBytes = 0;
     }
 
-    const ok = await moveToTrash(resolved);
-    if (ok) {
+    const trashed = await trashPath(resolved);
+    if (trashed.ok) {
       result.trashedPaths.push(resolved);
       result.freedBytes += targetBytes;
       successfullyTrashedPrimary.add(nk);
     } else {
       failedPrimary.add(nk);
-      result.errors.push(`Could not move "${path.basename(resolved)}" to ${TRASH_NAME}`);
+      result.errors.push(
+        `Could not move "${path.basename(resolved)}" to ${TRASH_NAME}${trashed.reason ? ` (${trashed.reason})` : ''}; it was not deleted`
+      );
     }
   }
 

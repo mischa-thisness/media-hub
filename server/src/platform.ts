@@ -277,11 +277,132 @@ export function isPathInside(targetPath: string, rootDir: string, allowEqual = f
   }
 }
 
+/** Outcome of a Trash / Recycle Bin move. `reason` says why nothing was moved. */
+export interface TrashResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/** Total size in bytes of a file or folder tree (symlinks are not followed; unreadable entries count as 0). */
+export function pathSizeBytes(targetPath: string): number {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch {
+    return 0;
+  }
+  if (!st.isDirectory()) return st.size;
+  let total = 0;
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(targetPath);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) total += pathSizeBytes(path.join(targetPath, name));
+  return total;
+}
+
 /**
- * Cross-platform Recycle Bin / Trash move (100% recoverable; never rm -rf).
+ * PowerShell script for the Windows Recycle Bin move (COR-17). Windows deletes an item permanently when it
+ * cannot be recycled (network share, removable drive, larger than the bin's limit, bin set to "delete
+ * immediately", NoRecycleFiles policy), and the VisualBasic DeleteFile/DeleteDirectory helpers do that
+ * silently with OnlyErrorDialogs. So the script refuses (exit 3, NOT_RECYCLABLE on stderr) in all of those
+ * cases, and otherwise calls SHFileOperation with FOF_ALLOWUNDO | FOF_NOERRORUI so no dialog can hang in the
+ * hidden daemon session. Inputs come from the environment: MEDIAHUB_TRASH_TARGET (path),
+ * MEDIAHUB_TRASH_BYTES (size), and MEDIAHUB_TRASH_DRYRUN=1 (checks only, used by the tests).
  */
-export async function moveToTrash(targetPath: string): Promise<boolean> {
-  if (!fs.existsSync(targetPath)) return false;
+export const WINDOWS_RECYCLE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$target = $env:MEDIAHUB_TRASH_TARGET
+$bytes = [int64]$env:MEDIAHUB_TRASH_BYTES
+function Deny([string]$why) { [Console]::Error.WriteLine("NOT_RECYCLABLE: $why"); exit 3 }
+if ([string]::IsNullOrEmpty($target)) { Deny 'no target' }
+if ($target.StartsWith('\\')) { Deny 'network paths have no Recycle Bin' }
+$root = [System.IO.Path]::GetPathRoot($target)
+$drive = New-Object System.IO.DriveInfo($root)
+if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) { Deny "drives of type $($drive.DriveType) have no Recycle Bin" }
+$policyKeys = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer')
+$percent = $null
+foreach ($k in $policyKeys) {
+  $p = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
+  if ($p -and $p.NoRecycleFiles -eq 1) { Deny 'the Recycle Bin is turned off by policy' }
+  if ($p -and $null -eq $percent -and $null -ne $p.RecycleBinSize) { $percent = [int64]$p.RecycleBinSize }
+}
+# Unknown limit: assume 5% of the drive, below the Windows default, so an unsure case is refused, not deleted.
+$maxBytes = [int64]($drive.TotalSize * 0.05)
+$letter = $root.TrimEnd('\')
+$vol = Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$letter'" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($vol -and $vol.DeviceID -match '(\{[0-9A-Fa-f-]+\})') {
+  $bb = Get-ItemProperty -Path ('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\' + $Matches[1]) -ErrorAction SilentlyContinue
+  if ($bb -and $bb.NukeOnDelete -eq 1) { Deny 'the Recycle Bin deletes files on this drive immediately' }
+  if ($bb -and $null -ne $bb.MaxCapacity) { $maxBytes = [int64]$bb.MaxCapacity * 1MB }
+}
+if ($null -ne $percent) { $maxBytes = [int64]($drive.TotalSize * $percent / 100) }
+if ($bytes -gt $maxBytes) { Deny "the item ($bytes bytes) is larger than the Recycle Bin limit ($maxBytes bytes)" }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MediaHubRecycleBin {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct SHFILEOPSTRUCT {
+    public IntPtr hwnd;
+    public uint wFunc;
+    public string pFrom;
+    public string pTo;
+    public ushort fFlags;
+    [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+    public IntPtr hNameMappings;
+    public string lpszProgressTitle;
+  }
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+  private static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+  public static int Recycle(string path) {
+    SHFILEOPSTRUCT op = new SHFILEOPSTRUCT();
+    op.wFunc = 3; // FO_DELETE
+    op.pFrom = path + "\0\0";
+    // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR
+    op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400 | 0x0200;
+    int rc = SHFileOperation(ref op);
+    if (rc == 0 && op.fAnyOperationsAborted) rc = 0x4C7; // ERROR_CANCELLED
+    return rc;
+  }
+}
+'@
+if ($env:MEDIAHUB_TRASH_DRYRUN -eq '1') { exit 0 }
+$rc = [MediaHubRecycleBin]::Recycle($target)
+if ($rc -ne 0) { [Console]::Error.WriteLine("SHFileOperation failed with code $rc"); exit 4 }
+exit 0
+`;
+
+/** JXA script for macOS: NSFileManager trashItemAtURL, which fails (and keeps the file) where no Trash exists. */
+const MAC_TRASH_JXA = `ObjC.import('Foundation');
+function run(argv) {
+  const url = $.NSURL.fileURLWithPath(argv[0]);
+  const ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null);
+  if (!ok) throw new Error('trashItemAtURL failed');
+  return 'ok';
+}`;
+
+function trashErrorText(err: any): string {
+  // PowerShell may wrap stderr in CLIXML; keep only the plain lines the script wrote.
+  const lines = String(err?.stderr ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#<') && !l.startsWith('<'));
+  const line = lines.find((l) => l.includes('NOT_RECYCLABLE:')) ?? lines[0] ?? '';
+  return (line.replace(/^.*NOT_RECYCLABLE:\s*/, '') || err?.code || err?.message || 'unknown error').toString().slice(0, 300);
+}
+
+/**
+ * Cross-platform Recycle Bin / Trash move. Never deletes permanently: where the OS cannot recycle the item
+ * (no Trash on that volume, item too large for the Recycle Bin, no trash tool) nothing happens and the
+ * result carries the reason, so callers report a failure instead of claiming the item was recycled.
+ */
+export async function trashPath(targetPath: string): Promise<TrashResult> {
+  if (!fs.existsSync(targetPath)) return { ok: false, reason: 'not found' };
+  const gone = (): TrashResult => (fs.existsSync(targetPath) ? { ok: false, reason: 'still on disk after the move' } : { ok: true });
   try {
     // Allow isolated test suites to redirect recoverable trash moves without polluting OS Recycle Bin / Trash
     const testTrashDir = (process.env.MEDIAHUB_TRASH_DIR || '').trim();
@@ -295,42 +416,58 @@ export async function moveToTrash(targetPath: string): Promise<boolean> {
         fs.cpSync(targetPath, dest, { recursive: true });
         fs.rmSync(targetPath, { recursive: true, force: true });
       }
-      return !fs.existsSync(targetPath);
+      return gone();
     }
     if (IS_MAC) {
-      await execFileAsync('/usr/bin/trash', [targetPath], { timeout: 15000 });
-      return !fs.existsSync(targetPath);
+      // /usr/bin/trash ships with macOS 15 and later; on macOS 14 (the minimum) fall back to NSFileManager (COR-18).
+      if (fs.existsSync('/usr/bin/trash')) {
+        try {
+          await execFileAsync('/usr/bin/trash', [targetPath], { timeout: 15000 });
+        } catch {
+          // fall through to the NSFileManager path while the item is still there
+        }
+        if (!fs.existsSync(targetPath)) return { ok: true };
+      }
+      await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_TRASH_JXA, targetPath], { timeout: 30000 });
+      return gone();
     }
     if (IS_WINDOWS) {
-      const isDir = fs.statSync(targetPath).isDirectory();
-      const psScript = isDir
-        ? `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:MEDIAHUB_TRASH_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')`
-        : `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:MEDIAHUB_TRASH_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')`;
+      if (/^[\\/]{2}/.test(targetPath)) return { ok: false, reason: 'network paths have no Recycle Bin' };
       await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_RECYCLE_SCRIPT, 'utf16le').toString('base64')],
         {
-          timeout: 15000,
+          timeout: 60000,
           windowsHide: true,
-          env: { ...process.env, MEDIAHUB_TRASH_TARGET: targetPath },
+          env: {
+            ...process.env,
+            MEDIAHUB_TRASH_TARGET: targetPath,
+            MEDIAHUB_TRASH_BYTES: String(pathSizeBytes(targetPath)),
+            MEDIAHUB_TRASH_DRYRUN: '',
+          },
         }
       );
-      return !fs.existsSync(targetPath);
+      return gone();
     }
     const gio = resolveBinary('gio');
     if (gio) {
       await execFileAsync(gio, ['trash', targetPath], { timeout: 15000 });
-      return !fs.existsSync(targetPath);
+      return gone();
     }
     const trashPut = resolveBinary('trash-put');
     if (trashPut) {
       await execFileAsync(trashPut, [targetPath], { timeout: 15000 });
-      return !fs.existsSync(targetPath);
+      return gone();
     }
-    return false;
-  } catch {
-    return false;
+    return { ok: false, reason: 'no trash tool found (install gio or trash-cli)' };
+  } catch (err: any) {
+    return { ok: false, reason: trashErrorText(err) };
   }
+}
+
+/** trashPath without the reason: true only when the item really left its place for the Trash / Recycle Bin. */
+export async function moveToTrash(targetPath: string): Promise<boolean> {
+  return (await trashPath(targetPath)).ok;
 }
 
 /**
