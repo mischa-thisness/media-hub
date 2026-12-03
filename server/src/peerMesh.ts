@@ -389,12 +389,10 @@ export function streamLocalFileWithRange(req: Request, res: Response, targetPath
   res.setHeader('Content-Type', contentType);
   res.setHeader('Accept-Ranges', 'bytes');
 
-  if (range) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!m) {
-      res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
-      return;
-    }
+  // RFC 7233: a Range header we do not support (multiple ranges, another unit, or garbage) is ignored and the
+  // whole file is served with 200; a last-byte-pos past the end is clamped to the last byte.
+  const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
+  if (m && (m[1] !== '' || m[2] !== '')) {
     let start: number;
     let end: number;
     if (m[1] === '' && m[2] !== '') {
@@ -407,9 +405,9 @@ export function streamLocalFileWithRange(req: Request, res: Response, targetPath
       end = stat.size - 1;
     } else {
       start = parseInt(m[1], 10);
-      end = m[2] ? parseInt(m[2], 10) : stat.size - 1;
+      end = m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
     }
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= stat.size || end >= stat.size || start > end) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= stat.size || start > end) {
       res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
       return;
     }

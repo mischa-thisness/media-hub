@@ -72,12 +72,6 @@ describe('COR-23/PERF-14 peer pull: backpressure, idle timeout and Range resume'
   after(async () => {
     for (const s of openSockets) s.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    try {
-      (await import('../db.js')).getDb()?.close();
-    } catch {}
-    try {
-      fs.rmSync(TEST_ROOT, { recursive: true, force: true });
-    } catch {}
   });
 
   function makeJob(): import('../peerMesh.js').PullTransferJob {
@@ -143,4 +137,78 @@ describe('COR-23/PERF-14 peer pull: backpressure, idle timeout and Range resume'
     );
     assert.equal(requests.length, 1);
   });
+});
+
+describe('COR-35 byte ranges: clamp an over-long end, ignore unsupported Range headers', () => {
+  let peerMesh: typeof import('../peerMesh.js');
+  let server: http.Server;
+  let port = 0;
+  const FILE = path.join(TEST_ROOT, 'range.mkv');
+  const BODY = Buffer.from('0123456789abcdefghij'); // 20 bytes
+
+  before(async () => {
+    peerMesh = await import('../peerMesh.js');
+    const express = (await import('express')).default;
+    fs.writeFileSync(FILE, BODY);
+    const app = express();
+    app.get('/f', (req, res) => peerMesh.streamLocalFileWithRange(req, res, FILE));
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    port = (server.address() as any).port;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  function get(range?: string): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+    return new Promise((resolve, reject) => {
+      const req = http.get(
+        { host: '127.0.0.1', port, path: '/f', headers: range ? { Range: range } : {} },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        }
+      );
+      req.on('error', reject);
+    });
+  }
+
+  it('clamps last-byte-pos >= size to the last byte', async () => {
+    const r = await get('bytes=10-999');
+    assert.equal(r.status, 206);
+    assert.equal(r.headers['content-range'], 'bytes 10-19/20');
+    assert.equal(r.body.toString(), 'abcdefghij');
+  });
+
+  it('serves exact and suffix ranges as before', async () => {
+    const a = await get('bytes=0-4');
+    assert.equal(a.status, 206);
+    assert.equal(a.body.toString(), '01234');
+    const b = await get('bytes=-3');
+    assert.equal(b.status, 206);
+    assert.equal(b.body.toString(), 'hij');
+  });
+
+  it('still answers 416 when the start lies past the end', async () => {
+    const r = await get('bytes=20-');
+    assert.equal(r.status, 416);
+    assert.equal(r.headers['content-range'], 'bytes */20');
+  });
+
+  it('serves the whole file with 200 for a multi-range request', async () => {
+    const r = await get('bytes=0-1,5-6');
+    assert.equal(r.status, 200);
+    assert.equal(r.body.length, 20);
+  });
+});
+
+after(async () => {
+  try {
+    (await import('../db.js')).getDb()?.close();
+  } catch {}
+  try {
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  } catch {}
 });
