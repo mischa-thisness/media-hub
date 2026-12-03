@@ -201,13 +201,10 @@ class NativePlayerActivity : ComponentActivity() {
     }
 
     val app = application as MediaHubApp
-    val token = app.meshManager.currentConfig().peerToken.trim()
 
-    val okHttpFactory = OkHttpDataSource.Factory(app.meshManager.streamClient).apply {
-      if (token.isNotBlank()) {
-        setDefaultRequestProperties(mapOf("Authorization" to "Bearer $token"))
-      }
-    }
+    // The player client attaches the device token only to requests for a configured hub (see
+    // HubMeshManager.playerClient), so a non-hub media or subtitle URL never receives it.
+    val okHttpFactory = OkHttpDataSource.Factory(app.meshManager.playerClient)
 
     // EXTENSION_RENDERER_MODE_ON uses Pixel hardware video decoders (HEVC/AV1/H.264/VP9)
     // and falls back seamlessly to Jellyfin's bundled FFmpeg decoder for AC3/EAC3/DTS/TrueHD/FLAC!

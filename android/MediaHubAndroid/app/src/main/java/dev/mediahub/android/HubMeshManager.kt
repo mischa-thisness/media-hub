@@ -8,6 +8,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -99,6 +102,29 @@ class HubMeshManager(private val configStore: HubConfigStore) {
     .callTimeout(0, TimeUnit.SECONDS)
     .followRedirects(true)
     .build()
+
+  /**
+   * Client for ExoPlayer media and subtitle requests. The device token is added by a network
+   * interceptor, per hop (redirects included), and only when the request goes to the scheme, host
+   * and port of the configured Primary or Failover hub. Any other http(s) URL is fetched without it.
+   */
+  val playerClient: OkHttpClient by lazy {
+    streamClient.newBuilder()
+      .addNetworkInterceptor(hubAuthInterceptor())
+      .build()
+  }
+
+  /** Adds `Authorization: Bearer <device token>` to hub requests and strips it from everything else. */
+  fun hubAuthInterceptor(): Interceptor = Interceptor { chain ->
+    val req = chain.request()
+    val cfg = currentConfig()
+    val token = cfg.peerToken.trim()
+    val builder = req.newBuilder().removeHeader("Authorization")
+    if (token.isNotBlank() && isHubUrl(req.url, listOf(cfg.primaryUrl, cfg.failoverUrl))) {
+      builder.header("Authorization", "Bearer $token")
+    }
+    chain.proceed(builder.build())
+  }
 
   private val _state: MutableStateFlow<MeshSnapshot>
   val state: StateFlow<MeshSnapshot>
@@ -460,6 +486,13 @@ class HubMeshManager(private val configStore: HubConfigStore) {
     private val PEER_STREAM_REGEX = Regex("""/api/hub/peer/stream/([^/?]+)/([^/?]+)(\?.*)?$""")
     private val PEER_SUB_REGEX = Regex("""/api/hub/peer/sub/([^/?]+)/([^/?]+)/([^/?]+)""")
     private val FILE_ROUTE_REGEX = Regex("""^/api/hub/file/([^/?]+)(\?.*)?$""")
+
+    /** True when [url] has the same scheme, host and port as one of the configured hub base URLs. */
+    fun isHubUrl(url: HttpUrl, hubBaseUrls: List<String>): Boolean =
+      hubBaseUrls.any { base ->
+        val hub = base.trim().takeIf { it.isNotBlank() }?.toHttpUrlOrNull() ?: return@any false
+        hub.scheme == url.scheme && hub.host.equals(url.host, ignoreCase = true) && hub.port == url.port
+      }
 
     fun parsePeerId(id: String): Pair<String, String>? {
       if (!id.startsWith("peer:")) return null
