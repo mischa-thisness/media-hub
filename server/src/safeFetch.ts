@@ -220,8 +220,11 @@ function capResponse(resp: Response, maxBytes: number, finalUrl: string): Respon
   }
   let out = resp;
   if (resp.body) {
-    const limited = Readable.fromWeb(resp.body as any).pipe(new ByteLimit(maxBytes));
+    const source = Readable.fromWeb(resp.body as any);
+    const limited = source.pipe(new ByteLimit(maxBytes));
     const passthrough = limited.pipe(new PassThrough());
+    // pipe() does not forward errors: an aborted or reset upstream body must reach the reader, not crash the process.
+    source.on('error', (e) => passthrough.destroy(e));
     limited.on('error', (e) => passthrough.destroy(e));
     out = new Response(Readable.toWeb(passthrough) as any, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
   }

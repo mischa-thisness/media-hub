@@ -12,6 +12,7 @@ import {
   mergeFederatedUpNext,
   parsePeerItemId,
 } from '../peerMesh.js';
+import { pipeToResponse } from '../streamUtil.js';
 import { downloadSubtitleForItem, searchOpenSubtitles } from '../subtitles.js';
 import { isAdultReleaseTitle } from '../torrentIndex.js';
 import {
@@ -504,7 +505,7 @@ tvRouter.get('/hls/:id/asset/:sessionKey/:file', (req, res) => {
 
   res.setHeader('Content-Type', fileName.endsWith('.mp4') ? 'video/mp4' : 'video/iso.segment');
   res.setHeader('Cache-Control', 'private, max-age=300');
-  fs.createReadStream(fullPath).pipe(res);
+  pipeToResponse(fs.createReadStream(fullPath), res);
 });
 
 // 10. HLS Subtitle Track Playlist & WebVTT Payload

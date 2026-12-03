@@ -510,6 +510,13 @@ export async function ensureHlsRemuxSession(opts: {
     session.exited = true;
     session.exitCode = code;
   });
+  // ENOENT/EACCES on the ffmpeg binary arrives as 'error' (no 'exit'); without a listener it would crash the daemon.
+  proc.on('error', (err) => {
+    session.exited = true;
+    session.exitCode = session.exitCode ?? -1;
+    if (session.errorLog.length < 4000) session.errorLog += `spawn failed: ${err?.message || err}
+`;
+  });
 
   session.readyPromise = new Promise<void>((resolve, reject) => {
     const deadline = Date.now() + 14_000;

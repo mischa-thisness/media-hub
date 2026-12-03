@@ -68,7 +68,7 @@ import {
   type RemovalMode,
 } from './removalApprovals.js';
 import { classifyGameFile, scanAllLibraries } from './scanner.js';
-import { createIdleAbort, progressTap } from './streamUtil.js';
+import { createIdleAbort, pipeToResponse, progressTap } from './streamUtil.js';
 import { getTorrentClientsStatus, getUnifiedDownloads, queueTorrent } from './torrentClient.js';
 import { exportTorrentIndexDelta, isAdultReleaseTitle, mergePeerTorrentIndexRows } from './torrentIndex.js';
 import { getLocalLanIpv4s, getTvLanPort } from './tvPairing.js';
@@ -414,14 +414,10 @@ export function streamLocalFileWithRange(req: Request, res: Response, targetPath
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
     res.setHeader('Content-Length', String(end - start + 1));
-    const stream = fs.createReadStream(targetPath, { start, end });
-    res.on('close', () => stream.destroy());
-    stream.pipe(res);
+    pipeToResponse(fs.createReadStream(targetPath, { start, end }), res);
   } else {
     res.setHeader('Content-Length', String(stat.size));
-    const stream = fs.createReadStream(targetPath);
-    res.on('close', () => stream.destroy());
-    stream.pipe(res);
+    pipeToResponse(fs.createReadStream(targetPath), res);
   }
 }
 
@@ -3520,12 +3516,7 @@ export async function proxyPeerFileStream(req: Request, res: Response, peerName:
     }
     setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'file');
     if (upstream.body) {
-      const nodeStream = Readable.fromWeb(upstream.body as any);
-      res.on('close', () => nodeStream.destroy());
-      nodeStream.on('error', () => {
-        if (!res.writableEnded) res.end();
-      });
-      nodeStream.pipe(res);
+      pipeToResponse(Readable.fromWeb(upstream.body as any), res, 502);
     } else {
       res.end();
     }
@@ -3556,7 +3547,7 @@ export async function proxyPeerSubStream(
     res.status(upstream.status);
     setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'sub');
     if (upstream.body) {
-      Readable.fromWeb(upstream.body as any).pipe(res);
+      pipeToResponse(Readable.fromWeb(upstream.body as any), res, 502);
     } else {
       res.end();
     }
@@ -3643,7 +3634,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
         if (v) res.setHeader(h, v);
       }
       setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'thumb');
-      if (upstream.body) Readable.fromWeb(upstream.body as any).pipe(res);
+      if (upstream.body) pipeToResponse(Readable.fromWeb(upstream.body as any), res, 502);
       else res.end();
     } catch {
       if (!res.headersSent) res.status(404).end();
@@ -3769,7 +3760,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
     if (!subPath || !fs.existsSync(subPath)) return res.status(404).end();
     const ext = path.extname(subPath).toLowerCase();
     res.setHeader('Content-Type', STREAM_MIME_BY_EXT[ext] ?? 'text/plain; charset=utf-8');
-    fs.createReadStream(subPath).pipe(res);
+    pipeToResponse(fs.createReadStream(subPath), res);
   });
 
   router.get('/remote/thumb/:name', requirePeerAuth, (req, res) => {

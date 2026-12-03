@@ -30,6 +30,7 @@ import {
 } from '../peerMesh.js';
 import { registerExternalIpcPath } from '../player.js';
 import { getScannerStatus, scanAllLibraries } from '../scanner.js';
+import { pipeToResponse } from '../streamUtil.js';
 import { THUMBS_DIR } from '../vault.js';
 import { readZipEntryText } from '../zip.js';
 
@@ -388,7 +389,7 @@ mediaAssetRouter.get('/sub/:id/:idx', async (req, res) => {
   if (!subPath || !fs.existsSync(subPath)) return res.status(404).end();
   const ext = path.extname(subPath).toLowerCase();
   res.setHeader('Content-Type', STREAM_MIME_BY_EXT[ext] ?? 'text/plain; charset=utf-8');
-  fs.createReadStream(subPath).pipe(res);
+  pipeToResponse(fs.createReadStream(subPath), res);
 });
 
 mediaAssetRouter.get('/thumb/:name', (req, res) => {

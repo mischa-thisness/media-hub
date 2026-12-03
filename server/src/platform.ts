@@ -586,6 +586,7 @@ export async function startTransmissionBackground(): Promise<boolean> {
     ]);
     if (daemonBin) {
       const child = spawn(daemonBin, [], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.on('error', () => {});
       child.unref();
       return true;
     }
@@ -597,6 +598,7 @@ export async function startTransmissionBackground(): Promise<boolean> {
     ]);
     if (qtBin) {
       const child = spawn(qtBin, ['--minimized'], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.on('error', () => {});
       child.unref();
       return true;
     }
@@ -613,6 +615,7 @@ export async function startTransmissionBackground(): Promise<boolean> {
   const daemon = resolveBinary('transmission-daemon');
   if (daemon) {
     const child = spawn(daemon, [], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {}); // a failed launch must not crash the daemon; the RPC probe reports it
     child.unref();
     return true;
   }

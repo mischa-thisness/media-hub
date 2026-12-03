@@ -413,6 +413,14 @@ export async function startPlayback(opts: {
     windowsHide: false,
   });
   child.unref();
+  // A missing or unlaunchable executable surfaces as an async 'error' event; with no listener it crashes the daemon.
+  child.on('error', (err) => {
+    console.error(`[MediaHub] Could not start ${player.name}:`, err?.message || err);
+    if (currentSession?.child === child) {
+      clearManagedSession();
+      emitHubEvent('playback', { action: 'stopped', itemId: targetItem?.id ?? null, title });
+    }
+  });
 
   const session: ActivePlayerSession = {
     ipcPath: useIpc ? ipcPath : '',

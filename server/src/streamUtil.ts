@@ -1,4 +1,5 @@
-import { Transform, type Writable } from 'stream';
+import type { ServerResponse } from 'http';
+import { Transform, type Readable, type Writable } from 'stream';
 
 /**
  * Abort signal that fires only when a transfer stalls: every call to `touch()` restarts the countdown.
@@ -73,4 +74,27 @@ export function waitForDrain(ws: Writable): Promise<void> {
     ws.once('drain', onDrain);
     ws.once('error', onError);
   });
+}
+
+/**
+ * Pipes a file or upstream body into an HTTP response without letting a source error crash the process:
+ * Readable.pipe() does not forward source errors, and an 'error' event with no listener is fatal.
+ * Before any byte is sent the client gets `failStatus`; after that the response is cut off, which players
+ * treat as a dropped connection. The source is destroyed when the client goes away.
+ */
+export function pipeToResponse(src: Readable, res: ServerResponse, failStatus = 500): void {
+  res.on('close', () => {
+    if (!src.destroyed) src.destroy();
+  });
+  src.on('error', () => {
+    if (res.writableEnded || res.destroyed) return;
+    if (!res.headersSent) {
+      for (const h of ['Content-Length', 'Content-Range', 'Content-Type', 'Content-Disposition']) res.removeHeader(h);
+      res.statusCode = failStatus;
+      res.end();
+    } else {
+      res.destroy();
+    }
+  });
+  src.pipe(res);
 }

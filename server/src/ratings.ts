@@ -1,7 +1,8 @@
 import readline from 'readline';
-import { Readable } from 'stream';
+import { pipeline, Readable } from 'stream';
 import zlib from 'zlib';
 import { getDb } from './db.js';
+import { createIdleAbort, progressTap } from './streamUtil.js';
 import { fetchJson, getMetacriticApiKey } from './vault.js';
 
 export interface ExternalRatings {
@@ -32,19 +33,31 @@ export async function ensureImdbRatingsDataset(): Promise<void> {
   }
 
   imdbSyncRunning = true;
+  // Abort only when the download stalls: a total timeout cut slow links off mid-body (COR-7).
+  const idle = createIdleAbort(60_000);
   try {
     console.log('[MediaHub] Syncing official IMDb ratings dataset (title.ratings.tsv.gz)...');
     const resp = await fetch('https://datasets.imdbws.com/title.ratings.tsv.gz', {
       headers: { 'User-Agent': 'MediaHub/4.1' },
-      signal: AbortSignal.timeout(90_000),
+      signal: idle.signal,
     });
     if (!resp.ok || !resp.body) {
       throw new Error(`IMDb dataset HTTP ${resp.status}`);
     }
 
-    const rl = readline.createInterface({
-      input: Readable.fromWeb(resp.body as any).pipe(zlib.createGunzip()),
-      crlfDelay: Infinity,
+    // pipeline() forwards a reset, aborted or corrupt download as an error instead of an unhandled
+    // 'error' event, which used to take the whole daemon down at boot.
+    let streamErr: Error | null = null;
+    const gunzip = zlib.createGunzip();
+    const rl = readline.createInterface({ input: gunzip, crlfDelay: Infinity });
+    rl.on('error', (err) => {
+      streamErr = streamErr ?? err;
+    });
+    pipeline(Readable.fromWeb(resp.body as any), progressTap(() => idle.touch()), gunzip, (err) => {
+      if (err) {
+        streamErr = streamErr ?? err;
+        rl.close();
+      }
     });
 
     const insert = db.prepare(`INSERT OR REPLACE INTO imdb_ratings (imdb_id, rating, votes) VALUES (?, ?, ?)`);
@@ -69,6 +82,8 @@ export async function ensureImdbRatingsDataset(): Promise<void> {
         db.exec('BEGIN');
       }
     }
+    const failure = streamErr as Error | null;
+    if (failure) throw failure;
     db.exec('COMMIT');
     db.prepare(`INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('imdb_ratings_synced_at', ?)`).run(String(Date.now()));
     console.log(`[MediaHub] IMDb ratings dataset loaded: ${n.toLocaleString()} titles indexed.`);
@@ -76,6 +91,7 @@ export async function ensureImdbRatingsDataset(): Promise<void> {
     try { db.exec('ROLLBACK'); } catch {}
     console.error('[MediaHub] IMDb dataset sync warning:', err?.message || err);
   } finally {
+    idle.clear();
     imdbSyncRunning = false;
   }
 }

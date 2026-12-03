@@ -5,6 +5,7 @@ import { IS_WINDOWS, MEDIA_ROOT } from './platform.js';
 import { GENERIC_USER_AGENT } from './privacy.js';
 import { safeUpstreamText } from './routes/torznab.js';
 import { hostMatchesDomain, safeFetch } from './safeFetch.js';
+import { waitForDrain } from './streamUtil.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 
 // SEC-23: a generic User-Agent; torrent and catalog sites are not told which software or project is asking.
@@ -1019,6 +1020,12 @@ export async function downloadOpenMediaFile(opts: {
   }
 
   const ws = fs.createWriteStream(tmpPath);
+  // Listen for write errors (disk full, permission) from the first byte: an 'error' event with no
+  // listener crashes the daemon, and a bare once('drain') would wait forever once the stream has failed.
+  let writeErr: Error | null = null;
+  ws.on('error', (err) => {
+    writeErr = writeErr ?? err;
+  });
   const reader = resp.body.getReader();
   let total = 0;
   let headerSample = Buffer.alloc(0);
@@ -1036,13 +1043,13 @@ export async function downloadOpenMediaFile(opts: {
       if (total > maxBytes) {
         throw new Error(`Direct download exceeded size cap (${Math.round(maxBytes / (1024 * 1024))} MB)`);
       }
-      if (!ws.write(chunk)) {
-        await new Promise<void>((resolve) => ws.once('drain', resolve));
-      }
+      if (writeErr) throw writeErr;
+      if (!ws.write(chunk)) await waitForDrain(ws);
     }
     await new Promise<void>((resolve, reject) => {
+      if (writeErr) return reject(writeErr);
+      ws.once('error', reject);
       ws.end(() => resolve());
-      ws.on('error', reject);
     });
 
     if (total < 128) {
@@ -1057,6 +1064,7 @@ export async function downloadOpenMediaFile(opts: {
 
     fs.renameSync(tmpPath, outPath);
   } catch (err) {
+    reader.cancel().catch(() => {});
     ws.destroy();
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

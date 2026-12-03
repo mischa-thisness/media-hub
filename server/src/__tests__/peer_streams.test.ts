@@ -204,6 +204,96 @@ describe('COR-35 byte ranges: clamp an over-long end, ignore unsupported Range h
   });
 });
 
+describe('COR-7 stream errors never crash the daemon', () => {
+  let su: typeof import('../streamUtil.js');
+  let server: http.Server;
+  let port = 0;
+
+  before(async () => {
+    su = await import('../streamUtil.js');
+    const { Readable } = await import('node:stream');
+    server = http.createServer((req, res) => {
+      if (req.url === '/missing') {
+        res.setHeader('Content-Length', '999');
+        su.pipeToResponse(fs.createReadStream(path.join(TEST_ROOT, 'does-not-exist.bin')), res);
+        return;
+      }
+      if (req.url === '/midway') {
+        let sent = false;
+        const src = new Readable({
+          read() {
+            if (!sent) {
+              sent = true;
+              this.push(Buffer.alloc(1024, 1));
+            } else {
+              setTimeout(() => this.destroy(new Error('peer went to sleep')), 20);
+            }
+          },
+        });
+        res.writeHead(200, { 'Content-Length': '1000000' });
+        su.pipeToResponse(src, res, 502);
+        return;
+      }
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    port = (server.address() as any).port;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  function fetchRaw(p: string): Promise<{ status: number; aborted: boolean; length: number }> {
+    return new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: p }, (res) => {
+        let length = 0;
+        res.on('data', (c) => (length += c.length));
+        res.on('end', () => resolve({ status: res.statusCode || 0, aborted: false, length }));
+        res.on('error', () => resolve({ status: res.statusCode || 0, aborted: true, length }));
+        res.on('aborted', () => resolve({ status: res.statusCode || 0, aborted: true, length }));
+      });
+      req.on('error', () => resolve({ status: 0, aborted: true, length: 0 }));
+    });
+  }
+
+  it('answers 500 when the file cannot be opened instead of throwing', async () => {
+    const r = await fetchRaw('/missing');
+    assert.equal(r.status, 500);
+    assert.equal(r.length, 0);
+  });
+
+  it('cuts the response off when the source fails mid-body', async () => {
+    const r = await fetchRaw('/midway');
+    assert.equal(r.status, 200);
+    assert.equal(r.aborted, true);
+  });
+
+  it('waitForDrain rejects when the stream errors instead of hanging', async () => {
+    const { Writable } = await import('node:stream');
+    const ws = new Writable({
+      highWaterMark: 1,
+      write(_c, _e, cb) {
+        setTimeout(() => cb(Object.assign(new Error('disk full'), { code: 'ENOSPC' })), 5);
+      },
+    });
+    assert.equal(ws.write(Buffer.alloc(16)), false);
+    await assert.rejects(su.waitForDrain(ws), /disk full/);
+  });
+
+  it('createIdleAbort fires only after a quiet period and touch() postpones it', async () => {
+    const idle = su.createIdleAbort(80);
+    for (let i = 0; i < 4; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      idle.touch();
+    }
+    assert.equal(idle.signal.aborted, false);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(idle.signal.aborted, true);
+    idle.clear();
+  });
+});
+
 after(async () => {
   try {
     (await import('../db.js')).getDb()?.close();
