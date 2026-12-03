@@ -96,21 +96,39 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         }
     }
 
-    private func isDaemonHealthy() -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/health") else { return false }
-        final class Flag { var value = false }
-        let healthy = Flag()
+    private enum DaemonProbe {
+        case healthy
+        /// Something accepted the connection but did not answer in time: a daemon busy with synchronous work.
+        case slow
+        /// Refused or failed outright: nothing is serving the hub port.
+        case down
+    }
+
+    private func probeDaemon(timeout: TimeInterval = 1.0) -> DaemonProbe {
+        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/health") else { return .down }
+        final class Box { var value: DaemonProbe = .slow }
+        let result = Box()
         let sem = DispatchSemaphore(value: 0)
         var req = URLRequest(url: url)
-        req.timeoutInterval = 1.0
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                healthy.value = true
+        req.timeoutInterval = timeout
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            if let http = resp as? HTTPURLResponse {
+                // A 5xx while starting up still means a daemon is there; only 200 counts as healthy.
+                result.value = http.statusCode == 200 ? .healthy : .slow
+            } else if let urlErr = err as? URLError, urlErr.code == .timedOut {
+                result.value = .slow
+            } else {
+                result.value = .down
             }
             sem.signal()
         }.resume()
-        // Read the flag only after the handler signalled; a timed-out wait reports "not healthy".
-        return sem.wait(timeout: .now() + 1.2) == .success && healthy.value
+        // Read the result only after the handler signalled; a timed-out wait counts as "slow".
+        guard sem.wait(timeout: .now() + timeout + 0.2) == .success else { return .slow }
+        return result.value
+    }
+
+    private func isDaemonHealthy() -> Bool {
+        return probeDaemon() == .healthy
     }
 
     private func waitForDaemon(seconds: TimeInterval) -> Bool {
@@ -122,21 +140,62 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return isDaemonHealthy()
     }
 
+    private enum AgentState {
+        case notLoaded
+        case running
+        case notRunning
+    }
+
+    /// State of the com.mediahub.daemon LaunchAgent from `launchctl print` (non-zero exit: not loaded).
+    private func launchAgentState(_ target: String) -> AgentState {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["print", target]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return .notLoaded }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return .notLoaded }
+        return out.contains("state = running") ? .running : .notRunning
+    }
+
     /// Makes sure something answers on :3100 before the window loads, like DaemonManager.EnsureDaemonReady on
-    /// Windows: (1) a daemon is already up, (2) restart the com.mediahub.daemon LaunchAgent if it is installed,
-    /// (3) otherwise start `node server/dist/index.js` from this checkout and stop it again when the app quits.
+    /// Windows: (1) a daemon is already up, (2) start the com.mediahub.daemon LaunchAgent if it is installed but
+    /// not running, (3) otherwise start `node server/dist/index.js` from this checkout and stop it when the app quits.
+    /// A daemon that is running but slow to answer (its event loop busy with a copy or a big query) is never
+    /// restarted: `kickstart -k` used to kill it mid-copy or mid-transaction (COR-29).
     private func ensureDaemonsReady() {
-        if isDaemonHealthy() { return }
+        var probe = probeDaemon()
+        if probe == .healthy { return }
+        // Retry a slow daemon with longer timeouts (backoff) instead of treating it as dead.
+        for timeout in [2.0, 3.0, 4.0] where probe == .slow {
+            probe = probeDaemon(timeout: timeout)
+        }
+        if probe != .down { return }
 
         let agentPlist = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.mediahub.daemon.plist")
         if FileManager.default.fileExists(atPath: agentPlist) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            p.arguments = ["kickstart", "-k", "gui/\(getuid())/com.mediahub.daemon"]
-            if (try? p.run()) != nil {
-                p.waitUntilExit()
-                // A non-zero exit means the agent is not loaded (e.g. booted out); go straight to the fallback.
-                if p.terminationStatus == 0, waitForDaemon(seconds: 6.0) { return }
+            let target = "gui/\(getuid())/com.mediahub.daemon"
+            switch launchAgentState(target) {
+            case .running:
+                // launchd says the daemon runs; it may still be binding the port. Wait, never kill it, and do not
+                // start a second node next to it.
+                _ = waitForDaemon(seconds: 6.0)
+                return
+            case .notRunning:
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                // No -k: kickstart without it never kills a running instance.
+                p.arguments = ["kickstart", target]
+                if (try? p.run()) != nil {
+                    p.waitUntilExit()
+                    if p.terminationStatus == 0, waitForDaemon(seconds: 6.0) { return }
+                }
+            case .notLoaded:
+                // Booted out or never bootstrapped: go straight to the fallback.
+                break
             }
         }
 
