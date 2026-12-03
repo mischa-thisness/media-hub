@@ -2,14 +2,16 @@ import { execFile } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { SQLInputValue } from 'node:sqlite';
 import { promisify } from 'util';
-import { buildCanonicalKey, getDb, getSetting, rehydrateArchivedItemIfPresent } from './db.js';
+import { buildCanonicalKey, getDb, getSetting, rehydrateArchivedItemIfPresent, retireMissingMediaItem } from './db.js';
 import {
   DOWNLOADS_TOR,
   GAME_DOWNLOADS_ROOT,
   GAMES_ROOT,
   IS_WINDOWS,
   MEDIA_ROOT,
+  MEDIA_ROOT_IS_CUSTOM,
   resolveFfmpeg,
   resolveFfprobe,
 } from './platform.js';
@@ -100,12 +102,21 @@ export function classifyGameFile(ext: string, staged: boolean, isWindows: boolea
   return null;
 }
 
-function walkFiles(dir: string, out: string[] = [], rootDir = dir): string[] {
-  if (!fs.existsSync(dir)) return out;
+/**
+ * Collect every indexable file under `dir`. A directory that is missing or cannot be read (an unmounted
+ * drive, a NAS that is offline, EBUSY/EPERM on Windows) is added to `unreadable` when that set is given, so
+ * the scan can tell "this folder is empty" apart from "this folder could not be listed" (COR-6).
+ */
+function walkFiles(dir: string, out: string[] = [], rootDir = dir, unreadable?: Set<string>): string[] {
+  if (!fs.existsSync(dir)) {
+    unreadable?.add(dir);
+    return out;
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
+    unreadable?.add(dir);
     return out;
   }
   for (const entry of entries) {
@@ -117,7 +128,7 @@ function walkFiles(dir: string, out: string[] = [], rootDir = dir): string[] {
       if (entry.name.toLowerCase().endsWith('.app')) {
         out.push(full);
       } else {
-        walkFiles(full, out, rootDir);
+        walkFiles(full, out, rootDir, unreadable);
       }
     } else if (entry.isFile()) {
       if (entry.name.toLowerCase().endsWith('.part')) continue;
@@ -405,6 +416,12 @@ async function fetchTmdbEpisodeInfo(tmdbShowId: number, season: number, episode:
   }
 }
 
+/**
+ * A library root that exists but is completely empty while the DB still lists at least this many active files
+ * under it is treated as unavailable (an unmounted mount point) and not pruned.
+ */
+const EMPTY_ROOT_GUARD_MIN_ROWS = 3;
+
 /** An unmatched movie, show or episode is asked again at most this often (PERF-1). */
 export const TMDB_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -514,6 +531,23 @@ async function runScan(): Promise<ScanResult> {
       enriched = MAX(media_items.enriched, excluded.enriched)
   `);
 
+  // A row archived by removal or by the prune below keeps its id, which is derived from the file path. When the
+  // file comes back at the same path, hand that row its path back first so the insert below updates it (and its
+  // watch progress stays attached) instead of failing on the duplicate id.
+  const reclaimArchivedStmt = db.prepare(
+    `UPDATE media_items SET file_path = ?, archived_at = 0
+     WHERE id = ? AND file_path != ? AND (file_path LIKE 'archived://%' OR COALESCE(archived_at, 0) > 0)
+       AND NOT EXISTS (SELECT 1 FROM media_items WHERE file_path = ?)`
+  );
+  const upsertItem = (...args: SQLInputValue[]) => {
+    const id = args[0];
+    const filePath = args[16];
+    if (typeof id === 'string' && typeof filePath === 'string' && !filePath.startsWith('virtual://')) {
+      reclaimArchivedStmt.run(filePath, id, filePath, filePath);
+    }
+    return upsertStmt.run(...args);
+  };
+
   const existingByPath = new Map<
     string,
     {
@@ -550,6 +584,33 @@ async function runScan(): Promise<ScanResult> {
       ? { durationSec: row.duration_sec, videoCodec: row.video_codec, videoRes: row.video_res, audioCodec: row.audio_codec, tags: {} }
       : runProbe(filePath);
 
+  /**
+   * Library folders (or sub-folders) that could not be listed in this scan. Rows under them are kept as they
+   * are: a missing or unreadable root means "drive offline", not "files deleted" (COR-6 / ENG-V3).
+   */
+  const unavailableDirs = new Set<string>();
+  const isUnderUnavailableDir = (fp: string) => {
+    for (const dir of unavailableDirs) {
+      if (fp === dir || fp.startsWith(dir + path.sep)) return true;
+    }
+    return false;
+  };
+  /** walkFiles for one library root, with the unavailable-root bookkeeping and the empty-mount-point guard. */
+  const walkRoot = (root: string): string[] => {
+    const files = walkFiles(root, [], root, unavailableDirs);
+    if (files.length === 0 && !unavailableDirs.has(root)) {
+      // An existing but completely empty root while the DB still lists several active files under it looks
+      // like an unmounted mount point (the bare directory is still there), not like a deliberate wipe.
+      let indexed = 0;
+      for (const [fp, row] of existingByPath) {
+        if (row.archived_at > 0 || !fp.startsWith(root + path.sep)) continue;
+        if (++indexed >= EMPTY_ROOT_GUARD_MIN_ROWS) break;
+      }
+      if (indexed >= EMPTY_ROOT_GUARD_MIN_ROWS) unavailableDirs.add(root);
+    }
+    return files;
+  };
+
   try {
     // --- 1. MOVIES & TV (~/Media/Movies & ~/Media/TV; ~/Downloads/tor is opt-in only!) ---
     const includeDownloadsVideos = getSetting('import_downloads_videos', 'false') === 'true';
@@ -562,7 +623,7 @@ async function runScan(): Promise<ScanResult> {
     const tvShowsMap = new Map<string, { id: string; title: string; year: string; folderPath: string; tmdbId: number | null }>();
 
     for (const src of videoSources) {
-      for (const filePath of walkFiles(src.dir)) {
+      for (const filePath of walkRoot(src.dir)) {
         const ext = path.extname(filePath).toLowerCase();
         if (!VIDEO_EXTS.has(ext)) continue;
         // Skip tiny sample clips (< 25 MB)
@@ -590,7 +651,7 @@ async function runScan(): Promise<ScanResult> {
               const showAnswer = await askTmdb(() => enrichTmdb('tv', parsed.cleanTitle.replace(/\s+-\s+/g, ': '), parsed.year));
               const meta = showAnswer.meta;
               tmdbId = meta?.tmdbId ?? null;
-              upsertStmt.run(
+              upsertItem(
                 showId,
                 'tv_show',
                 null,
@@ -645,7 +706,7 @@ async function runScan(): Promise<ScanResult> {
               : TMDB_NO_KEY;
             const epMeta = epAnswer.meta;
             const epTitle = epMeta?.title || `Episode ${parsed.episode ?? 1}`;
-            upsertStmt.run(
+            upsertItem(
               epId,
               'tv_episode',
               showEntry.id,
@@ -719,7 +780,7 @@ async function runScan(): Promise<ScanResult> {
                 poster = `/api/hub/thumb/${movieId}.jpg`;
               }
             }
-            upsertStmt.run(
+            upsertItem(
               movieId,
               'movie',
               null,
@@ -769,7 +830,7 @@ async function runScan(): Promise<ScanResult> {
     // --- 2. MUSIC (Media/Music -> grouped by Album folder) ---
     const musicDir = path.join(MEDIA_ROOT, 'Music');
     const albumsSeen = new Set<string>();
-    for (const filePath of walkFiles(musicDir)) {
+    for (const filePath of walkRoot(musicDir)) {
       const ext = path.extname(filePath).toLowerCase();
       if (!AUDIO_EXTS.has(ext)) continue;
       const st = safeStat(filePath);
@@ -796,7 +857,7 @@ async function runScan(): Promise<ScanResult> {
           if (await extractAudioCover(filePath, thumbFile)) {
             coverUrl = `/api/hub/thumb/${albumId}.jpg`;
           }
-          upsertStmt.run(
+          upsertItem(
             albumId,
             'music_album',
             null,
@@ -827,7 +888,7 @@ async function runScan(): Promise<ScanResult> {
           );
         }
         const trackId = hashId('trk', filePath);
-        upsertStmt.run(
+        upsertItem(
           trackId,
           'music_track',
           albumId,
@@ -862,9 +923,9 @@ async function runScan(): Promise<ScanResult> {
 
     // --- 3. AUDIOBOOKS (Media/Audiobooks) ---
     const abDir = path.join(MEDIA_ROOT, 'Audiobooks');
-    if (fs.existsSync(abDir)) {
+    {
       const abGroups = new Map<string, string[]>();
-      for (const filePath of walkFiles(abDir)) {
+      for (const filePath of walkRoot(abDir)) {
         const ext = path.extname(filePath).toLowerCase();
         if (!AUDIOBOOK_EXTS.has(ext)) continue;
         const rel = path.relative(abDir, filePath);
@@ -891,7 +952,7 @@ async function runScan(): Promise<ScanResult> {
             coverUrl = `/api/hub/thumb/${id}.jpg`;
           }
           const totalSize = files.reduce((acc, f) => acc + (safeStat(f)?.size ?? 0), 0);
-          upsertStmt.run(
+          upsertItem(
             id,
             'audiobook',
             null,
@@ -936,7 +997,7 @@ async function runScan(): Promise<ScanResult> {
     }
 
     // --- 4. EBOOKS (Media/Books) ---
-    for (const filePath of walkFiles(path.join(MEDIA_ROOT, 'Books'))) {
+    for (const filePath of walkRoot(path.join(MEDIA_ROOT, 'Books'))) {
       const ext = path.extname(filePath).toLowerCase();
       if (!EBOOK_EXTS.has(ext)) continue;
       const st = safeStat(filePath);
@@ -954,7 +1015,7 @@ async function runScan(): Promise<ScanResult> {
           if (info.author) author = info.author;
           if (info.poster) poster = info.poster;
         }
-        upsertStmt.run(
+        upsertItem(
           id,
           'ebook',
           null,
@@ -998,8 +1059,8 @@ async function runScan(): Promise<ScanResult> {
 
     // --- 5. GAMES & RETRO ROMS (Media/Games) + game download staging (Media/Game Downloads) ---
     const gameFiles: Array<{ filePath: string; staged: boolean }> = [
-      ...walkFiles(GAMES_ROOT).map((filePath) => ({ filePath, staged: false })),
-      ...walkFiles(GAME_DOWNLOADS_ROOT).map((filePath) => ({ filePath, staged: true })),
+      ...walkRoot(GAMES_ROOT).map((filePath) => ({ filePath, staged: false })),
+      ...walkRoot(GAME_DOWNLOADS_ROOT).map((filePath) => ({ filePath, staged: true })),
     ];
     for (const { filePath, staged } of gameFiles) {
       const ext = path.extname(filePath).toLowerCase();
@@ -1013,7 +1074,7 @@ async function runScan(): Promise<ScanResult> {
       if (!existing || existing.mtime_ms !== Math.floor(st.mtimeMs)) {
         const id = hashId('gm', filePath);
         const title = path.basename(filePath, ext);
-        upsertStmt.run(
+        upsertItem(
           id,
           'game',
           null,
@@ -1046,12 +1107,24 @@ async function runScan(): Promise<ScanResult> {
       }
     }
 
-    // Prune DB entries whose files no longer exist on disk (NEVER prune archived watched library records!)
+    // Prune DB entries whose files no longer exist on disk (NEVER prune archived watched library records!).
+    // Rows under a root that could not be listed are left alone, and a missing file that has watch progress
+    // or history becomes an archived stub (or moves its progress to the same title found elsewhere) instead
+    // of losing that state (COR-6 / ENG-V3). Containers (virtual://) are handled by the orphan query below.
+    let keptOffline = 0;
     for (const [fp, row] of existingByPath) {
-      if (row.archived_at > 0 || fp.startsWith('archived://')) continue;
-      if (!seenPaths.has(fp)) {
-        db.prepare(`DELETE FROM media_items WHERE file_path = ?`).run(fp);
+      if (row.archived_at > 0 || fp.startsWith('archived://') || fp.startsWith('virtual://')) continue;
+      if (seenPaths.has(fp)) continue;
+      if (isUnderUnavailableDir(fp)) {
+        keptOffline++;
+        continue;
       }
+      retireMissingMediaItem(row.id);
+    }
+    if (keptOffline > 0) {
+      console.warn(
+        `[scanner] ${keptOffline} item(s) are in library folders that are missing, unreadable or unexpectedly empty; kept them unchanged.`
+      );
     }
     // Remove orphaned non-archived parent containers & orphaned playback state
     db.prepare(
@@ -1122,15 +1195,35 @@ export function startLibraryWatcher() {
     GAMES_ROOT,
     GAME_DOWNLOADS_ROOT,
   ];
+  const create = mayCreateLibraryFolders();
   for (const d of dirs) {
-    fs.mkdirSync(d, { recursive: true });
     try {
+      if (create) fs.mkdirSync(d, { recursive: true });
+      if (!fs.existsSync(d)) {
+        console.warn(`[scanner] Not watching a library folder that does not exist (drive offline or not created yet): ${path.basename(d)}`);
+        continue;
+      }
       fs.watch(d, { recursive: true }, (_event, filename) => {
         if (isIgnoredWatchEvent(d, filename == null ? null : String(filename))) return;
         scheduleWatchScan();
       });
-    } catch {
-      // ignore watch error on individual folder
+    } catch (e: any) {
+      // One folder that cannot be created or watched (read-only mount point, EPERM) must not stop the daemon.
+      console.warn(`[scanner] Could not watch library folder ${path.basename(d)}: ${e?.code || e?.message || e}`);
     }
+  }
+}
+
+/**
+ * Whether the watcher may create missing library folders. The default ~/Media layout is created as before.
+ * A custom MEDIAHUB_MEDIA_DIR is only filled in when it exists and already has content, so stub folders are
+ * never written onto a bare mount point while the drive or share is offline (COR-6 / ENG-V3).
+ */
+export function mayCreateLibraryFolders(root: string = MEDIA_ROOT, isCustom: boolean = MEDIA_ROOT_IS_CUSTOM): boolean {
+  if (!isCustom) return true;
+  try {
+    return fs.readdirSync(root).some((name) => !name.startsWith('.'));
+  } catch {
+    return false;
   }
 }

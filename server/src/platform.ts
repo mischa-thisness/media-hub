@@ -29,6 +29,8 @@ export const MEDIAHUB_DIR = process.env.MEDIAHUB_DATA_DIR
 export const MEDIA_ROOT = process.env.MEDIAHUB_MEDIA_DIR
   ? path.resolve(process.env.MEDIAHUB_MEDIA_DIR)
   : path.join(HOME, 'Media');
+/** True when MEDIAHUB_MEDIA_DIR points the library somewhere else (often an external drive, NAS or mount point). */
+export const MEDIA_ROOT_IS_CUSTOM = Boolean(process.env.MEDIAHUB_MEDIA_DIR);
 export const DOWNLOADS_ROOT = process.env.MEDIAHUB_DOWNLOADS_DIR
   ? path.resolve(process.env.MEDIAHUB_DOWNLOADS_DIR)
   : path.join(HOME, 'Downloads');

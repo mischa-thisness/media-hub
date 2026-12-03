@@ -100,4 +100,75 @@ describe('library scanner (PERF-1 / COR-30)', () => {
     assert.equal(ignored(movies, path.join('incom', 'file.mkv'), tor), false, 'incom is only special inside Downloads/tor');
     assert.equal(ignored(tor, null, tor), false);
   });
+
+  it('keeps rows and watch progress while a library root is missing, unreadable or a bare mount point (COR-6)', async () => {
+    const db = dbMod.getDb();
+    const booksDir = path.join(MEDIA_DIR, 'Books');
+    const offlineDir = path.join(MEDIA_DIR, 'Books.offline');
+    fs.mkdirSync(booksDir, { recursive: true });
+    const names = ['Alpha Guide.pdf', 'Beta Notes.pdf', 'Gamma Atlas.pdf', 'Delta Primer.pdf'];
+    const books = names.map((n) => path.join(booksDir, n));
+    for (const b of books) fs.writeFileSync(b, '%PDF-1.4\n');
+    await scannerMod.scanAllLibraries();
+    const idOf = (fp: string) =>
+      (db.prepare(`SELECT id FROM media_items WHERE file_path = ?`).get(fp) as { id: string } | undefined)?.id;
+    const watchedId = idOf(books[0])!;
+    assert.ok(watchedId, 'book indexed');
+    dbMod.upsertPlaybackProgress(watchedId, 120, 1000, undefined, 'test');
+    const progressOf = (id: string) =>
+      db.prepare(`SELECT position_sec FROM playback_state WHERE item_id = ?`).get(id) as { position_sec: number } | undefined;
+    const countBooks = () =>
+      (db.prepare(`SELECT COUNT(*) AS n FROM media_items WHERE category = 'ebook' AND COALESCE(archived_at, 0) = 0`).get() as { n: number }).n;
+    const before = countBooks();
+    assert.ok(before >= 4);
+
+    // Root missing (drive unplugged): nothing is pruned.
+    fs.renameSync(booksDir, offlineDir);
+    await scannerMod.scanAllLibraries();
+    assert.equal(countBooks(), before, 'rows under a missing root are kept');
+    assert.equal(progressOf(watchedId)?.position_sec, 120, 'and so is their resume position');
+
+    // Root present but completely empty while many items are indexed (bare mount point): nothing is pruned.
+    fs.mkdirSync(booksDir);
+    await scannerMod.scanAllLibraries();
+    assert.equal(countBooks(), before, 'an unexpectedly empty root is treated as offline');
+    assert.equal(progressOf(watchedId)?.position_sec, 120);
+
+    // Drive back: everything is still there.
+    fs.rmdirSync(booksDir);
+    fs.renameSync(offlineDir, booksDir);
+    await scannerMod.scanAllLibraries();
+    assert.equal(countBooks(), before);
+
+    // A file deleted from a readable root: no progress -> row dropped; progress -> archived stub keeps it.
+    fs.rmSync(books[1]);
+    fs.rmSync(books[0]);
+    await scannerMod.scanAllLibraries();
+    assert.equal(idOf(books[1]), undefined, 'a missing file without progress is pruned');
+    const stub = db.prepare(`SELECT file_path, archived_at FROM media_items WHERE id = ?`).get(watchedId) as
+      | { file_path: string; archived_at: number }
+      | undefined;
+    assert.ok(stub && stub.file_path.startsWith('archived://') && stub.archived_at > 0, 'a missing file with progress is archived');
+    assert.equal(progressOf(watchedId)?.position_sec, 120, 'its progress is kept');
+    const completed = db.prepare(`SELECT completed FROM playback_state WHERE item_id = ?`).get(watchedId) as { completed: number };
+    assert.equal(completed.completed, 0, 'pruning never marks the item watched');
+
+    // The same file comes back at the same path: the row is revived with its progress, and the scan does not fail.
+    fs.writeFileSync(books[0], '%PDF-1.4\n');
+    await scannerMod.scanAllLibraries();
+    assert.equal(idOf(books[0]), watchedId);
+    assert.equal(progressOf(watchedId)?.position_sec, 120);
+    const revived = db.prepare(`SELECT archived_at FROM media_items WHERE id = ?`).get(watchedId) as { archived_at: number };
+    assert.equal(Number(revived.archived_at || 0), 0);
+  });
+
+  it('does not create library folders on an empty or missing custom media root (COR-6 / ENG-V3)', () => {
+    const custom = path.join(TEST_ROOT, 'mount-point');
+    assert.equal(scannerMod.mayCreateLibraryFolders(custom, true), false, 'missing custom root');
+    fs.mkdirSync(custom);
+    assert.equal(scannerMod.mayCreateLibraryFolders(custom, true), false, 'bare, empty mount point');
+    fs.mkdirSync(path.join(custom, 'Movies'));
+    assert.equal(scannerMod.mayCreateLibraryFolders(custom, true), true, 'custom root with content');
+    assert.equal(scannerMod.mayCreateLibraryFolders(path.join(TEST_ROOT, 'nope'), false), true, 'default layout is created as before');
+  });
 });

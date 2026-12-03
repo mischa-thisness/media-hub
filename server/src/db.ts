@@ -2016,6 +2016,52 @@ export function purgeMediaItemRecord(itemId: string): boolean {
   return Number(res?.changes ?? 0) > 0;
 }
 
+/**
+ * The scanner no longer finds this item's file in a library folder that was readable (COR-6 / ENG-V3).
+ * An item without any watch progress or history is deleted as before. One that has progress keeps it: when
+ * the same title is playable elsewhere in the library (a moved or renamed file) its progress and history move
+ * to that row, otherwise the row becomes an archived stub that rehydrateArchivedItemIfPresent revives when the
+ * file comes back. Watched state is never changed here.
+ */
+export function retireMissingMediaItem(itemId: string): 'deleted' | 'merged' | 'archived' | 'none' {
+  const row = db.prepare(`SELECT id, category FROM media_items WHERE id = ?`).get(itemId) as
+    | { id: string; category: string }
+    | undefined;
+  if (!row) return 'none';
+  const state = db
+    .prepare(`SELECT position_sec, completed, play_count FROM playback_state WHERE item_id = ?`)
+    .get(itemId) as { position_sec: number; completed: number; play_count: number } | undefined;
+  const hasHistory = Boolean(db.prepare(`SELECT 1 FROM playback_history WHERE item_id = ? LIMIT 1`).get(itemId));
+  const hasProgress =
+    hasHistory || Boolean(state && (Number(state.position_sec) > 0 || Number(state.completed) > 0 || Number(state.play_count) > 0));
+  if (!hasProgress || row.category === 'adult' || row.category === 'tv_show' || row.category === 'music_album') {
+    db.prepare(`DELETE FROM media_items WHERE id = ?`).run(itemId);
+    return 'deleted';
+  }
+  const item = getMediaById(itemId);
+  const canonicalKey = item ? getCanonicalKeyForLocalItem(item) : '';
+  if (canonicalKey) ensureCanonicalKeys();
+  const live = canonicalKey
+    ? (db
+        .prepare(
+          `SELECT id FROM media_items
+           WHERE canonical_key = ? AND category = ? AND id != ?
+             AND COALESCE(archived_at, 0) = 0 AND file_path NOT LIKE 'archived://%'
+           ORDER BY added_at DESC LIMIT 1`
+        )
+        .get(canonicalKey, row.category, itemId) as { id: string } | undefined)
+    : undefined;
+  if (live) {
+    withTransaction(() => {
+      db.prepare(`UPDATE OR IGNORE playback_state SET item_id = ? WHERE item_id = ?`).run(live.id, itemId);
+      db.prepare(`UPDATE playback_history SET item_id = ? WHERE item_id = ?`).run(live.id, itemId);
+      db.prepare(`DELETE FROM media_items WHERE id = ?`).run(itemId);
+    });
+    return 'merged';
+  }
+  return archiveMediaItem(itemId, false, 'scan') ? 'archived' : 'none';
+}
+
 /** Newest-first archived snapshots; limit <= 0 returns all of them (COR-41: peer sync sends every one). */
 export function listArchivedMediaSnapshots(limit = 500): ArchivedItemSnapshot[] {
   const rows = db
