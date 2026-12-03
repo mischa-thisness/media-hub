@@ -3,6 +3,7 @@ import { getCustomSourceById, listCustomSources, type CustomSource } from './cus
 import { getDb, normalizeTitleKey } from './db.js';
 import { emitHubEvent } from './events.js';
 import { GENERIC_USER_AGENT } from './privacy.js';
+import { safeFetch } from './safeFetch.js';
 import { redactSecretUrl } from './secretUrl.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 import { enrichMagnetWithTrackers, fetchJson, formatBytes, getVault } from './vault.js';
@@ -602,13 +603,15 @@ function parseGenericRssItems(xml: string, sourceId: string, catHint?: IndexedCa
 
 // ============================================================
 // USER-CONFIGURED CUSTOM SOURCE ADAPTERS (Zero Hardcoded Domains!)
+// A source's baseUrl is only checked literally when it is saved, so every fetch goes through safeFetch
+// (resolved-address check, redirects re-validated, byte cap) unless a test passes its own fetchFn (SEC-14).
 // ============================================================
 
 export async function syncMovieJsonSource(
   src: CustomSource,
   opts: { pages?: number; deep?: boolean; fetchFn?: typeof fetch } = {}
 ): Promise<{ source: string; upserted: number; pagesFetched: number }> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const pages = Math.max(1, Math.min(40, opts.pages ?? (opts.deep ? 24 : 8)));
   const sorts = opts.deep ? ['seeds', 'rating'] : ['seeds'];
   const batch: IndexedTorrentInput[] = [];
@@ -669,7 +672,7 @@ export async function syncTvJsonSource(
   src: CustomSource,
   opts: { pages?: number; deep?: boolean; fetchFn?: typeof fetch } = {}
 ): Promise<{ source: string; upserted: number; pagesFetched: number }> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const pages = Math.max(1, Math.min(24, opts.pages ?? (opts.deep ? 16 : 6)));
   const batch: IndexedTorrentInput[] = [];
   let pagesFetched = 0;
@@ -714,7 +717,7 @@ export async function queryDhtCsvSource(
   q: string,
   opts: { size?: number; categoryHint?: IndexedCategory; fetchFn?: typeof fetch } = {}
 ): Promise<IndexedTorrentInput[]> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const size = Math.max(5, Math.min(100, opts.size ?? 40));
   const base = src.baseUrl.replace(/\/+$/, '');
   const data = await fetchJsonSimple(`${base}/service/search?q=${encodeURIComponent(q)}&size=${size}`, fetchFn, 10000).catch(
@@ -745,7 +748,7 @@ export async function queryDhtSearchSource(
   q: string,
   opts: { categoryHint?: IndexedCategory; fetchFn?: typeof fetch } = {}
 ): Promise<IndexedTorrentInput[]> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const base = src.baseUrl.replace(/\/+$/, '');
   const data = await fetchJsonSimple(
     `${base}/api/v1/search?q=${encodeURIComponent(q)}&sort=seeders`,
@@ -778,7 +781,7 @@ export async function queryTorznabSource(
   q: string,
   opts: { categoryHint?: IndexedCategory; fetchFn?: typeof fetch } = {}
 ): Promise<IndexedTorrentInput[]> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const sep = src.baseUrl.includes('?') ? '&' : '?';
   const qs = new URLSearchParams({ t: 'search', q });
   if (src.apiKey) qs.set('apikey', src.apiKey);
@@ -792,7 +795,7 @@ export async function queryRssMagnetSource(
   q: string,
   opts: { categoryHint?: IndexedCategory; fetchFn?: typeof fetch } = {}
 ): Promise<IndexedTorrentInput[]> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const url = src.baseUrl.includes('{q}')
     ? src.baseUrl.replace(/\{q\}/gi, encodeURIComponent(q))
     : src.baseUrl;
@@ -809,7 +812,7 @@ export async function queryMovieJsonSource(
   q: string,
   opts: { fetchFn?: typeof fetch } = {}
 ): Promise<IndexedTorrentInput[]> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const base = src.baseUrl.replace(/\/+$/, '');
   const data = await fetchJsonSimple(
     `${base}/api/v2/list_movies.json?limit=25&sort_by=seeds&query_term=${encodeURIComponent(q)}`,
@@ -871,7 +874,7 @@ export async function syncDhtCsvSource(
   src: CustomSource,
   opts: { deep?: boolean; fetchFn?: typeof fetch } = {}
 ): Promise<{ source: string; upserted: number; queriesRun: number }> {
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn ?? safeFetch;
   const seedQueries: Array<{ q: string; cat?: IndexedCategory }> = [
     { q: '2160p HDR', cat: 'movie' },
     { q: '2160p REMUX', cat: 'movie' },

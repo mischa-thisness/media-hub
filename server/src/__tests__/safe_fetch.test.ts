@@ -122,6 +122,40 @@ describe('SEC-14 safeFetch: resolved-address SSRF guard, per-hop redirects, byte
     }
   });
 
+  it('queries user-configured custom sources through safeFetch, so a redirect to loopback is refused', async () => {
+    const idx = await import('../torrentIndex.js');
+    const seen: string[] = [];
+    sf.setSafeFetchTransportForTests(async (url) => {
+      seen.push(url);
+      if (url.startsWith('https://indexer.example/')) {
+        return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:1400/status' } });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    try {
+      const src = { id: 'custom-x', name: 'X', baseUrl: 'https://indexer.example/api', adapter: 'torznab', category: 'all' } as any;
+      // The adapters swallow fetch errors and return no rows; what matters is that loopback was never fetched.
+      assert.deepEqual(await idx.queryTorznabSource(src, 'arrival'), []);
+      assert.deepEqual(await idx.queryRssMagnetSource({ ...src, adapter: 'rss-magnet' }, 'arrival'), []);
+      assert.ok(seen.length >= 2);
+      assert.ok(seen.every((u) => u.startsWith('https://indexer.example/')), seen.join(', '));
+    } finally {
+      sf.setSafeFetchTransportForTests(null);
+    }
+  });
+
+  it('relays only media-like Content-Types from peers onto the hub origin', async () => {
+    const { safePeerContentType } = await import('../peerMesh.js');
+    assert.equal(safePeerContentType('video/x-matroska'), 'video/x-matroska');
+    assert.equal(safePeerContentType('image/jpeg'), 'image/jpeg');
+    assert.equal(safePeerContentType('text/vtt; charset=utf-8'), 'text/vtt; charset=utf-8');
+    assert.equal(safePeerContentType('application/pdf'), 'application/pdf');
+    assert.equal(safePeerContentType('text/html; charset=utf-8'), 'application/octet-stream');
+    assert.equal(safePeerContentType('image/svg+xml'), 'application/octet-stream');
+    assert.equal(safePeerContentType('application/xhtml+xml'), 'application/octet-stream');
+    assert.equal(safePeerContentType(null), 'application/octet-stream');
+  });
+
   it('matches list hosts by exact domain, checks stored sources on sync, and ignores peer-supplied source URLs', async () => {
     assert.equal(sf.hostMatchesDomain('mdblist.com', 'mdblist.com'), true);
     assert.equal(sf.hostMatchesDomain('www.mdblist.com', 'mdblist.com'), true);

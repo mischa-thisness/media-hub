@@ -99,6 +99,23 @@ export const STREAM_MIME_BY_EXT: Record<string, string> = {
   '.ssa': 'text/plain; charset=utf-8',
 };
 
+/**
+ * Content-Type for a byte stream relayed from a peer onto this hub's own origin. Only media, image (not SVG),
+ * subtitle, PDF and EPUB types pass; anything else (text/html, SVG, XML, script) becomes application/octet-stream,
+ * so a peer cannot get a page rendered on the hub origin, where it could read the local session secret the SPA
+ * keeps in localStorage or have the desktop shell attach it to its requests (SEC-10).
+ */
+export function safePeerContentType(raw: string | null | undefined): string {
+  const value = String(raw || '').trim();
+  const mime = value.split(';')[0].trim().toLowerCase();
+  if (!mime) return 'application/octet-stream';
+  if (/^(video|audio)\/[\w.+-]+$/.test(mime)) return value;
+  if (/^image\/[\w.+-]+$/.test(mime) && !mime.includes('svg')) return value;
+  const known = new Set(Object.values(STREAM_MIME_BY_EXT).map((v) => v.split(';')[0].trim().toLowerCase()));
+  if (known.has(mime) || mime === 'application/octet-stream') return value;
+  return 'application/octet-stream';
+}
+
 export interface PeerRemoteItem {
   id: string;
   category: string;
@@ -3152,10 +3169,11 @@ export async function proxyPeerFileStream(req: Request, res: Response, peerName:
     );
 
     res.status(upstream.status);
-    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    for (const h of ['content-length', 'content-range', 'accept-ranges']) {
       const v = upstream.headers.get(h);
       if (v) res.setHeader(h, v);
     }
+    res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
     if (upstream.body) {
       const nodeStream = Readable.fromWeb(upstream.body as any);
       res.on('close', () => nodeStream.destroy());
@@ -3191,8 +3209,7 @@ export async function proxyPeerSubStream(
       10000
     );
     res.status(upstream.status);
-    const ct = upstream.headers.get('content-type');
-    if (ct) res.setHeader('Content-Type', ct);
+    res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
     if (upstream.body) {
       Readable.fromWeb(upstream.body as any).pipe(res);
     } else {
@@ -3276,10 +3293,11 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
         8000
       );
       res.status(upstream.status);
-      for (const h of ['content-type', 'content-length', 'cache-control']) {
+      for (const h of ['content-length', 'cache-control']) {
         const v = upstream.headers.get(h);
         if (v) res.setHeader(h, v);
       }
+      res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
       if (upstream.body) Readable.fromWeb(upstream.body as any).pipe(res);
       else res.end();
     } catch {
