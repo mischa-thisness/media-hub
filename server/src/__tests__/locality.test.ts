@@ -237,6 +237,47 @@ describe('MediaHub socket-based locality & dedicated peer listener (SEC-1)', () 
     assert.equal(resolveListenerPlan({}, { peerListenPort: false }).peer, null);
   });
 
+  it('plans the Apple TV LAN bridge only on explicit opt-in and keeps it to private addresses', () => {
+    const { resolveListenerPlan } = localityMod;
+
+    // Off by default: nothing binds a LAN-facing port unless the owner asks for it.
+    assert.equal(resolveListenerPlan({}).tv, null);
+    assert.equal(resolveListenerPlan({ MEDIAHUB_TV_LAN: '0' }).tv, null);
+    assert.equal(resolveListenerPlan({}, { tvLan: false }).tv, null);
+
+    // Opt-in: every interface on :3101 by default (requests are still checked per socket), or a chosen host.
+    assert.deepEqual(resolveListenerPlan({ MEDIAHUB_TV_LAN: '1' }).tv, { host: '0.0.0.0', port: 3101 });
+    assert.deepEqual(resolveListenerPlan({}, { tvLan: true, tvLanHost: '192.168.1.20', tvLanPort: 3201 }).tv, {
+      host: '192.168.1.20',
+      port: 3201,
+    });
+    assert.deepEqual(resolveListenerPlan({ MEDIAHUB_TV_LAN: 'yes', MEDIAHUB_TV_HOST: '100.64.0.20' }).tv, { host: '100.64.0.20', port: 3101 });
+    assert.deepEqual(resolveListenerPlan({ MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_HOST: 'fd00::20' }).tv, { host: 'fd00::20', port: 3101 });
+    // Environment wins over secrets.json, including switching it off.
+    assert.equal(resolveListenerPlan({ MEDIAHUB_TV_LAN: '0' }, { tvLan: true }).tv, null);
+    assert.equal(resolveListenerPlan({ MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_PORT: '3301' }, { tvLanPort: 3201 }).tv?.port, 3301);
+
+    // Public or named hosts, clashing or invalid ports are refused with a warning, not bound.
+    for (const env of [
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_HOST: '203.0.113.5' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_HOST: 'hub.example.com' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_HOST: '172.32.0.1' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_PORT: '3100' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_PORT: '3110' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_PORT: '80' },
+      { MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_PORT: 'banana' },
+    ]) {
+      const plan = resolveListenerPlan(env);
+      assert.equal(plan.tv, null, JSON.stringify(env));
+      assert.equal(plan.warnings.some((w) => /Apple TV LAN bridge disabled/.test(w)), true, JSON.stringify(env));
+      assert.equal(plan.fatal, null);
+    }
+    assert.deepEqual(resolveListenerPlan({ MEDIAHUB_TV_LAN: '1', MEDIAHUB_TV_HOST: '203.0.113.5', MEDIAHUB_ALLOW_REMOTE: '1' }).tv, {
+      host: '203.0.113.5',
+      port: 3101,
+    });
+  });
+
   it('serves genuine loopback requests on the main listener without a token', async () => {
     const health = await rawReq({ port: mainPort, reqPath: '/api/hub/health' });
     assert.equal(health.status, 200);

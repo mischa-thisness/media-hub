@@ -560,19 +560,28 @@ async function startDaemon(): Promise<void> {
     console.log(`[MediaHub v${MEDIAHUB_VERSION}] Sovereign local server ready on http://${HOST}:${PORT} (${plat.os} · ${plat.playerName})`);
 
     // Secondary authenticated Private-LAN listener (:3101) + UDP/Bonjour discovery (:3102) for Apple TV (MediaHubTV).
-    // Same pattern as the main listener (not app.listen with a callback): the discovery beacon starts only
-    // once the port is really bound, and a busy port just skips the TV bridge.
-    if (process.env.MEDIAHUB_TV_LAN !== '0' && process.env.NODE_ENV !== 'test') {
-      const tvPort = getTvLanPort();
+    // Part of the listener plan (SEC-1): off unless MEDIAHUB_TV_LAN=1 or "tvLan": true. Same pattern as the
+    // main listener (not app.listen with a callback): the discovery beacon starts only once the port is
+    // really bound, and a busy port just skips the TV bridge.
+    const tvPlan = listenPlan.tv;
+    if (tvPlan && process.env.NODE_ENV !== 'test') {
       const tvServer = http.createServer(app);
       tvServer.on('error', (err: NodeJS.ErrnoException) => {
-        console.warn(`[MediaHub v${MEDIAHUB_VERSION}] TV LAN listener on :${tvPort} skipped:`, err?.message || err);
+        console.warn(`[MediaHub v${MEDIAHUB_VERSION}] TV LAN listener on ${tvPlan.host}:${tvPlan.port} skipped:`, err?.message || err);
       });
       tvServer.once('listening', () => {
-        startTvDiscoveryBeacon(tvPort);
-        console.log(`[MediaHub v${MEDIAHUB_VERSION}] Apple TV authenticated LAN bridge ready on :${tvPort} (UDP discovery :${Number(process.env.MEDIAHUB_TV_DISCOVERY_PORT ?? 3102)})`);
+        startTvDiscoveryBeacon(tvPlan.port);
+        console.log(
+          `[MediaHub v${MEDIAHUB_VERSION}] Apple TV authenticated LAN bridge ready on ${tvPlan.host}:${tvPlan.port} ` +
+            `(private-LAN sockets only; UDP discovery :${Number(process.env.MEDIAHUB_TV_DISCOVERY_PORT ?? 3102)})`
+        );
       });
-      tvServer.listen(tvPort, '0.0.0.0');
+      tvServer.listen(tvPlan.port, tvPlan.host);
+    } else if (!tvPlan) {
+      console.log(
+        `[MediaHub v${MEDIAHUB_VERSION}] Apple TV LAN bridge is off. Set MEDIAHUB_TV_LAN=1 (or "tvLan": true in secrets.json) ` +
+          `to serve paired Apple TVs on the home LAN (:${getTvLanPort()}).`
+      );
     }
     startBackgroundJobs();
   });

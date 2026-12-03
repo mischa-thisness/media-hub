@@ -113,12 +113,18 @@ export interface PeerListenerFileSettings {
   peerListenHost?: unknown;
   peerListenPort?: unknown;
   peerClientApi?: unknown;
+  /** Apple TV LAN bridge opt-in (`"tvLan": true`) and optional bind host / port. */
+  tvLan?: unknown;
+  tvLanHost?: unknown;
+  tvLanPort?: unknown;
 }
 
 export interface ListenerPlan {
   main: { host: string; port: number };
   /** null when the peer listener is disabled or its configuration was refused. */
   peer: { host: string; port: number; clientApi: boolean } | null;
+  /** Apple TV LAN bridge; null unless explicitly enabled (MEDIAHUB_TV_LAN=1 / "tvLan": true) and valid. */
+  tv: { host: string; port: number } | null;
   allowRemote: boolean;
   /** Set when the daemon must refuse to start. */
   fatal: string | null;
@@ -126,6 +132,25 @@ export interface ListenerPlan {
 }
 
 export const DEFAULT_MAIN_PORT = 3100;
+export const DEFAULT_TV_PORT = 3101;
+
+/** Wildcard bind (every interface): what a LAN-facing bridge needs, so only allowed for the TV bridge on opt-in. */
+function isWildcardBindHost(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === '0.0.0.0' || clean === '::';
+}
+
+/** RFC 1918, link-local, Tailscale CGNAT or IPv6 ULA / link-local literal. */
+function isPrivateLanBindHost(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (m.slice(1).some((part) => Number(part) > 255)) return false;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || isTailscaleAddress(clean);
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(clean) || clean.startsWith('fe80:');
+}
 /** Peer listener defaults to main port + 10 (3110) on loopback, for a `tailscale serve` front end. */
 export const PEER_PORT_OFFSET = 10;
 
@@ -196,5 +221,27 @@ export function resolveListenerPlan(
     if (portOk) peer = { host: peerHost, port: peerPort, clientApi };
   }
 
-  return { main: { host: mainHost, port: mainPort }, peer, allowRemote, fatal, warnings };
+  // Apple TV LAN bridge (SEC-1). It has to face the home LAN, so it is off unless explicitly enabled;
+  // every request on it must still come from a private-LAN / Tailscale socket and carry a TV token,
+  // apart from the PIN claim, health probe and Top Shelf bootstrap routes (see the access gate).
+  let tv: ListenerPlan['tv'] = null;
+  if (isTruthyFlag(env.MEDIAHUB_TV_LAN ?? file.tvLan)) {
+    const tvHost = String(env.MEDIAHUB_TV_HOST ?? file.tvLanHost ?? '').trim() || '0.0.0.0';
+    const rawTvPort = env.MEDIAHUB_TV_PORT ?? file.tvLanPort;
+    const tvPort = rawTvPort === undefined || String(rawTvPort).trim() === '' ? DEFAULT_TV_PORT : Number(rawTvPort);
+    if (!Number.isInteger(tvPort) || tvPort < 1024 || tvPort > 65535) {
+      warnings.push(`Apple TV LAN bridge disabled: MEDIAHUB_TV_PORT / tvLanPort "${String(rawTvPort)}" is not a port between 1024 and 65535.`);
+    } else if (tvPort === mainPort || (peer && tvPort === peer.port)) {
+      warnings.push('Apple TV LAN bridge disabled: it must not share the main or peer listener port.');
+    } else if (!isWildcardBindHost(tvHost) && !isLoopbackBindHost(tvHost) && !isPrivateLanBindHost(tvHost) && !allowRemote) {
+      warnings.push(
+        `Apple TV LAN bridge disabled: MEDIAHUB_TV_HOST=${tvHost} is not a private-LAN, Tailscale or loopback address ` +
+          '(or 0.0.0.0 for every interface). Set MEDIAHUB_ALLOW_REMOTE=1 to override.'
+      );
+    } else {
+      tv = { host: tvHost, port: tvPort };
+    }
+  }
+
+  return { main: { host: mainHost, port: mainPort }, peer, tv, allowRemote, fatal, warnings };
 }

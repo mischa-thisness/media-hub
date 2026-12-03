@@ -948,6 +948,13 @@ export const OpsCenter: React.FC<Props> = ({
                     </>
                   ) : null}
                 </div>
+                {tvStatus && !tvStatus.tvLanEnabled && (
+                  <div className="text-[11px] text-amber-200/90 mt-1">
+                    The LAN bridge is off. Start the hub with <code className="text-zinc-200">MEDIAHUB_TV_LAN=1</code> (or set{' '}
+                    <code className="text-zinc-200">"tvLan": true</code> in secrets.json) and restart it so Apple TVs on your home
+                    network can pair and stream.
+                  </div>
+                )}
               </div>
               <button
                 type="button"

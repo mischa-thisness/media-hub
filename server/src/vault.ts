@@ -182,17 +182,28 @@ export function getPeerToken(): string {
 }
 
 /**
- * Non-secret peer listener settings from secrets.json (peerListenHost, peerListenPort, peerClientApi).
- * Environment variables (MEDIAHUB_PEER_HOST / MEDIAHUB_PEER_PORT / MEDIAHUB_PEER_CLIENT_API) take
- * precedence; see resolveListenerPlan() in locality.ts. Reads the file directly so it can be called
- * before the vault is initialised.
+ * Non-secret listener settings from secrets.json: the peer listener (peerListenHost, peerListenPort,
+ * peerClientApi) and the Apple TV LAN bridge (tvLan, tvLanHost, tvLanPort). Environment variables
+ * (MEDIAHUB_PEER_HOST / MEDIAHUB_PEER_PORT / MEDIAHUB_PEER_CLIENT_API, MEDIAHUB_TV_LAN / MEDIAHUB_TV_HOST /
+ * MEDIAHUB_TV_PORT) take precedence; see resolveListenerPlan() in locality.ts. Reads the file directly so
+ * it can be called before the vault is initialised.
  */
-export function getPeerListenerSettings(): { peerListenHost?: unknown; peerListenPort?: unknown; peerClientApi?: unknown } {
+export function getPeerListenerSettings(): {
+  peerListenHost?: unknown;
+  peerListenPort?: unknown;
+  peerClientApi?: unknown;
+  tvLan?: unknown;
+  tvLanHost?: unknown;
+  tvLanPort?: unknown;
+} {
   const secrets = readJson<Record<string, unknown>>(path.join(MEDIAHUB_DIR, 'secrets.json')) ?? {};
   return {
     peerListenHost: secrets.peerListenHost,
     peerListenPort: secrets.peerListenPort,
     peerClientApi: secrets.peerClientApi,
+    tvLan: secrets.tvLan,
+    tvLanHost: secrets.tvLanHost,
+    tvLanPort: secrets.tvLanPort,
   };
 }
 
