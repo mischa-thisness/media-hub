@@ -646,6 +646,61 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.equal(remote.status, 403);
   });
 
+  it('SEC-1: Apple TV pairing administration needs a local operator or client:admin, never a Host header', async () => {
+    const clientScope = tokensMod.requiredClientScope;
+    assert.equal(clientScope('POST', '/api/hub/tv/pair/start'), 'client:admin');
+    assert.equal(clientScope('DELETE', '/api/hub/tv/devices/tv_0123456789ab'), 'client:admin');
+    assert.equal(clientScope('GET', '/api/hub/tv/status'), 'client:admin');
+    assert.equal(clientScope('GET', '/api/hub/tv/hubs'), 'client:read');
+    assert.equal(clientScope('GET', '/api/hub/tv/hls/mov_1/master.m3u8'), 'client:read');
+    assert.equal(clientScope('DELETE', '/api/hub/tv/hls/0123456789abcdef'), 'client:playback');
+    assert.equal(clientScope('POST', '/api/hub/tv/stream/mov_1/subtitles/auto'), 'client:playback');
+    assert.equal(clientScope('DELETE', '/api/hub/tv/hls/a/b'), 'client:admin');
+
+    // The genuinely local desktop UI may start pairing.
+    const local = await rawReq({ port: mainPort, method: 'POST', reqPath: '/api/hub/tv/pair/start' });
+    assert.equal(local.status, 200);
+    const pin = JSON.parse(local.body).pin;
+    assert.match(pin, /^\d{6}$/);
+
+    // Peer listener with the native-client API on: the legacy shared token and a client device token,
+    // each with a spoofed "Host: localhost", get neither a PIN nor the device list, and cannot revoke TVs.
+    for (const [label, tok] of [
+      ['legacy shared token', LEGACY_TOKEN],
+      ['client device token', deviceToken],
+    ] as const) {
+      const hdr = { Host: 'localhost', ...bearer(tok) };
+      const start = await rawReq({ port: peerClientPort, method: 'POST', reqPath: '/api/hub/tv/pair/start', headers: hdr });
+      assert.equal(start.status, 403, `${label}: pair/start`);
+      assert.equal(start.body.includes(pin), false, label);
+      const status = await rawReq({ port: peerClientPort, reqPath: '/api/hub/tv/status', headers: hdr });
+      assert.equal(status.status, 403, `${label}: status`);
+      assert.equal(status.body.includes(pin), false, label);
+      const revoke = await rawReq({ port: peerClientPort, method: 'DELETE', reqPath: '/api/hub/tv/devices/tv_0123456789ab', headers: hdr });
+      assert.equal(revoke.status, 403, `${label}: revoke`);
+      // ...while the TV-facing routes stay usable with the same credential.
+      const hubs = await rawReq({ port: peerClientPort, reqPath: '/api/hub/tv/hubs', headers: hdr });
+      assert.equal(hubs.status, 200, `${label}: hubs`);
+    }
+
+    // Main listener behind a loopback reverse proxy: loopback socket + Host: localhost is still remote.
+    const proxied = await rawReq({
+      port: mainPort,
+      method: 'POST',
+      reqPath: '/api/hub/tv/pair/start',
+      headers: { Host: 'localhost', 'X-Forwarded-For': '100.64.0.9', ...bearer(LEGACY_TOKEN) },
+    });
+    assert.equal(proxied.status, 403);
+    assert.equal(proxied.body.includes(pin), false);
+
+    // An operator token that explicitly carries client:admin may pair remotely.
+    const ops = tokensMod.issueAccessToken({ name: 'ops-console', kind: 'device', scopes: ['client:read', 'client:admin'] });
+    const opsStart = await rawReq({ port: peerClientPort, method: 'POST', reqPath: '/api/hub/tv/pair/start', headers: bearer(ops.token) });
+    assert.equal(opsStart.status, 200);
+    assert.match(JSON.parse(opsStart.body).pin, /^\d{6}$/);
+    tokensMod.revokeAccessToken(ops.record.id);
+  });
+
   it('revokes and rotates one token without affecting the others, and retires the legacy token', async () => {
     const before = await rawReq({ port: peerClientPort, reqPath: '/api/hub/library?tab=video', headers: bearer(deviceToken) });
     assert.equal(before.status, 200);

@@ -324,8 +324,11 @@ const CLIENT_PLAYBACK_WRITES = new Set([
   '/api/hub/ratings',
 ]);
 
-/** GET routes that are not part of the read-only client surface. */
-const CLIENT_ADMIN_READ_PREFIXES = ['/torznab', '/api/hub/peer/removals', '/api/hub/peer/audit'];
+/**
+ * GET routes that are not part of the read-only client surface. /api/hub/tv/status carries the active
+ * Apple TV pairing PIN and the paired-device list, so it is operator-only like pairing itself.
+ */
+const CLIENT_ADMIN_READ_PREFIXES = ['/torznab', '/api/hub/peer/removals', '/api/hub/peer/audit', '/api/hub/tv/status'];
 
 /**
  * Scope needed for a request to the native-client API (everything that is neither an agent route
@@ -338,7 +341,12 @@ export function requiredClientScope(method: string | undefined, reqPath: string)
     if (CLIENT_ADMIN_READ_PREFIXES.some((pre) => p === pre || p.startsWith(`${pre}/`))) return 'client:admin';
     return 'client:read';
   }
+  // The Apple TV closes its own HLS remux session when the player is dismissed.
+  if (String(method).toUpperCase() === 'DELETE' && /^\/api\/hub\/tv\/hls\/[^/]+$/.test(p)) return 'client:playback';
   if (String(method).toUpperCase() !== 'POST') return 'client:admin';
+  // In-player OpenSubtitles fetch for the item being watched. Pairing (/api/hub/tv/pair/start) and
+  // revoking TVs (DELETE /api/hub/tv/devices/:id) fall through to client:admin.
+  if (/^\/api\/hub\/tv\/stream\/[^/]+\/subtitles\/auto$/.test(p)) return 'client:playback';
   if (CLIENT_PLAYBACK_WRITES.has(p)) return 'client:playback';
   // Additive list edits only; renaming or deleting a collection needs the admin scope.
   if (p === '/api/hub/collections' || /^\/api\/hub\/collections\/[^/]+\/items$/.test(p)) return 'client:playback';

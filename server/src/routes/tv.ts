@@ -2,8 +2,10 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import { promisify } from 'util';
 import { Router, type Request } from 'express';
+import { identityHasScope, resolveRequestIdentity } from '../accessTokens.js';
 import { getMediaById, getShowWatchStats, listMediaByCategories, listUpNextItems } from '../db.js';
 import { emitHubEvent } from '../events.js';
+import { isLocalRequest } from '../locality.js';
 import {
   getFederatedItemAndChildren,
   mergeFederatedLibraryByCategories,
@@ -43,12 +45,14 @@ const trailerCache = new Map<string, { streamUrl: string | null; expiresAt: numb
 
 export const tvRouter = Router();
 
-function isLocalControlRequest(req: Request): boolean {
-  const host = String(req.headers.host || '').trim().toLowerCase();
-  const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host);
-  const ip = String(req.socket?.remoteAddress || '');
-  const localIp = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-  return localHost && localIp;
+/**
+ * Pairing administration (issuing a PIN, revoking a TV) is for the hub's operator: a genuinely local
+ * request as decided by locality.ts (loopback socket, no forwarding headers, not the peer listener), or a
+ * token that carries `client:admin`. A Host header naming localhost never counts by itself (SEC-1).
+ */
+function isPairingOperator(req: Request): boolean {
+  if (isLocalRequest(req)) return true;
+  return identityHasScope(resolveRequestIdentity(req), 'client:admin');
 }
 
 function tokenQuerySuffix(req: Request): string {
@@ -123,8 +127,7 @@ tvRouter.get('/hubs', (_req, res) => {
 
 // 2b. Live Dynamic Apple TV Top Shelf Feed (strictly private LAN + paired-TV-gated, SFW-only read-only posters/titles)
 tvRouter.get('/topshelf', (req, res) => {
-  const local = isLocalControlRequest(req);
-  if (!local) {
+  if (!isLocalRequest(req)) {
     if (!isPrivateLanOrTailnetIp(req.socket?.remoteAddress)) {
       return res.status(403).json({ ok: false, error: 'Top Shelf feed is restricted to private home LAN.' });
     }
@@ -215,7 +218,7 @@ tvRouter.get('/trailer/:key', async (req, res) => {
 
 // 3. Start 6-Digit Pairing PIN (Local Desktop/Web UI ONLY)
 tvRouter.post('/pair/start', (req, res) => {
-  if (!isLocalControlRequest(req)) {
+  if (!isPairingOperator(req)) {
     return res.status(403).json({ ok: false, error: 'Pairing PINs can only be generated from local MediaHub Desktop.' });
   }
   const result = startTvPairing();
@@ -244,7 +247,7 @@ tvRouter.post('/pair/claim', (req, res) => {
 
 // 5. Revoke a paired TV device (Local Desktop/Web UI ONLY)
 tvRouter.delete('/devices/:id', (req, res) => {
-  if (!isLocalControlRequest(req)) {
+  if (!isPairingOperator(req)) {
     return res.status(403).json({ ok: false, error: 'Revoking TV devices requires local MediaHub Desktop access.' });
   }
   const removed = revokeTvDevice(String(req.params.id || '').trim());

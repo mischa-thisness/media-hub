@@ -104,15 +104,13 @@ function hasTvCredential(req: express.Request): boolean {
   return ok;
 }
 
-function isTvRoutePath(reqPath: string): boolean {
-  return reqPath.toLowerCase().startsWith('/api/hub/tv/');
-}
-
-/** Scope a token needs for this exact method + route; null means "no token may do this". */
+/**
+ * Scope a token needs for this exact method + route; null means "no token may do this".
+ * The Apple TV's own routes are mapped in requiredClientScope like every other client route, so a TV
+ * credential never reaches pairing administration (pair/start, devices/:id, status) without client:admin.
+ */
 function requiredScopeFor(req: express.Request, peerRemoteRoute: boolean): AccessScope | null {
   if (peerRemoteRoute) return requiredPeerRemoteScope(req.method, req.path);
-  // The Apple TV's own API (HLS sessions, subtitles, trailers) for a caller the TV bridge accepts.
-  if (isTvRoutePath(req.path) && hasTvCredential(req)) return 'client:playback';
   return requiredClientScope(req.method, req.path);
 }
 
