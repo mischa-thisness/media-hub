@@ -154,12 +154,18 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    webViewRef?.onResume()
+    webViewRef?.resumeTimers()
     startHealthPoller()
   }
 
   override fun onPause() {
     pollJob?.cancel()
     pollJob = null
+    // Stop the SPA's polls and timers (downloads poll, hero rotation) while the app is not in front,
+    // so they do not keep the radio busy over the mesh. pauseTimers() is process-wide; this is the only WebView.
+    webViewRef?.onPause()
+    webViewRef?.pauseTimers()
     super.onPause()
   }
 
