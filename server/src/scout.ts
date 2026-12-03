@@ -1,5 +1,5 @@
 import { getShowWatchStats, listChildren, listMediaByCategories, listWatchlist } from './db.js';
-import { fetchJson, formatBytes, getVault } from './vault.js';
+import { fetchJson, formatBytes, getVault, hasTmdbCredentials } from './vault.js';
 
 const TMDB_POSTER = 'https://image.tmdb.org/t/p/w500';
 const TMDB_BACKDROP = 'https://image.tmdb.org/t/p/w1280';
@@ -35,7 +35,8 @@ export interface CalendarEntry {
 let cachedScout: { exp: number; data: { alerts: ScoutAlert[]; calendar: CalendarEntry[]; scannedAt: number } } | null = null;
 
 function tmdbUrl(route: string, params: Record<string, string | number | undefined> = {}) {
-  const qs = new URLSearchParams({ api_key: getVault().tmdbApiKey, language: 'en-US' });
+  // Credentials are added by fetchJson (tmdbAuth), in a header when a read access token is set (SEC-21).
+  const qs = new URLSearchParams({ language: 'en-US' });
   for (const [k, v] of Object.entries(params)) {
     if (v !== '' && v != null) qs.set(k, String(v));
   }
@@ -263,8 +264,7 @@ export async function runOnOpenScout(force = false): Promise<{ alerts: ScoutAler
 }
 
 export async function fetchEditorialCollections() {
-  const key = getVault().tmdbApiKey;
-  if (!key) return [];
+  if (!hasTmdbCredentials()) return [];
   const defs = [
     {
       id: 'oled-hdr-showcase',

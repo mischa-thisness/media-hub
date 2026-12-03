@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import json
@@ -132,6 +133,37 @@ def _get_configured_remote_token() -> str:
     return ""
 
 
+def _get_configured_remote_token_sha256() -> str:
+    """`agentRemoteTokenSha256` in secrets.json: SHA-256 (hex) of the agent token, so the file need not hold it."""
+    sec_path = resolve_secrets_path()
+    if sec_path.exists():
+        try:
+            raw = json.loads(sec_path.read_text(encoding="utf-8"))
+            digest = str(raw.get("agentRemoteTokenSha256") or "").strip().lower()
+            if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
+                return digest
+        except Exception:
+            pass
+    return ""
+
+
+def _remote_token_configured() -> bool:
+    return bool(_get_configured_remote_token() or _get_configured_remote_token_sha256())
+
+
+def _remote_token_matches(provided: str) -> bool:
+    """Constant-time check of a presented bearer token against the plain token or its configured SHA-256."""
+    if not provided:
+        return False
+    tok = _get_configured_remote_token()
+    if tok:
+        return hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8"))
+    digest = _get_configured_remote_token_sha256()
+    if digest:
+        return hmac.compare_digest(hashlib.sha256(provided.encode("utf-8")).hexdigest(), digest)
+    return False
+
+
 def _read_sanitized_config() -> Dict[str, Any]:
     secrets_raw: Dict[str, Any] = {}
     sec_path = resolve_secrets_path()
@@ -142,8 +174,9 @@ def _read_sanitized_config() -> Dict[str, Any]:
             secrets_raw = {}
 
     tmdb_set = bool(os.environ.get("TMDB_API_KEY") or secrets_raw.get("tmdbApiKey"))
+    tmdb_token_set = bool(os.environ.get("TMDB_READ_ACCESS_TOKEN") or secrets_raw.get("tmdbReadAccessToken"))
     prowlarr_set = bool(os.environ.get("PROWLARR_API_KEY") or secrets_raw.get("prowlarrApiKey"))
-    remote_tok_set = bool(_get_configured_remote_token())
+    remote_tok_set = _remote_token_configured()
 
     conn = _open_db_ro()
     try:
@@ -168,12 +201,13 @@ def _read_sanitized_config() -> Dict[str, Any]:
         "import_downloads_videos": _get_kv(conn, "import_downloads_videos", "false") == "true" if conn is not None else False,
         "mediahub_url": os.environ.get("MEDIAHUB_URL", "http://127.0.0.1:3100").rstrip("/"),
         "integrations": {
-            "tmdb_configured": tmdb_set,
+            "tmdb_configured": tmdb_set or tmdb_token_set,
             "prowlarr_configured": prowlarr_set,
             "transmission_rpc_url": os.environ.get("TRANSMISSION_RPC_URL", "http://127.0.0.1:9091/transmission/rpc"),
         },
         "secrets": {
             "tmdbApiKey": "***REDACTED***" if tmdb_set else "(not set)",
+            "tmdbReadAccessToken": "***REDACTED***" if tmdb_token_set else "(not set)",
             "prowlarrApiKey": "***REDACTED***" if prowlarr_set else "(not set)",
             "agentRemoteToken": "***REDACTED***" if remote_tok_set else "(not set)",
         },
@@ -1118,7 +1152,7 @@ def is_loopback_bind_host(host: str) -> bool:
 
 def http_bind_error(host: str) -> Optional[str]:
     """Refuse a non-loopback --host unless a bearer token (MEDIAHUB_MCP_TOKEN / agentRemoteToken) is configured."""
-    if is_loopback_bind_host(host) or _get_configured_remote_token():
+    if is_loopback_bind_host(host) or _remote_token_configured():
         return None
     return (
         f"Refusing to bind the --http bridge to {host}: without MEDIAHUB_MCP_TOKEN (or agentRemoteToken in "
@@ -1155,11 +1189,11 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
                 return False
             self.token_authenticated = False
-            tok = _get_configured_remote_token()
+            tok_configured = _remote_token_configured()
             auth = (self.headers.get("Authorization") or "").strip()
-            if tok and auth:
+            if tok_configured and auth:
                 provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-                if not provided or not hmac.compare_digest(provided, tok):
+                if not provided or not _remote_token_matches(provided):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return False
                 self.token_authenticated = True
@@ -1169,7 +1203,7 @@ def make_http_server(host: str, port: int, proxy_enabled: bool = True) -> http.s
                 # this port (a DNS-rebinding page sends its own host name).
                 client_ip = str(self.client_address[0] or "")
                 if not _is_loopback_ip(client_ip) or _has_forwarding_headers(self.headers):
-                    if not tok:
+                    if not tok_configured:
                         self._send_json(403, {"ok": False, "error": "loopback_only"})
                     else:
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
@@ -1371,6 +1405,21 @@ def run_self_test() -> int:
         os.environ.pop("MEDIAHUB_MCP_ENABLED", None)
 
         try:
+            # 0. agentRemoteTokenSha256: secrets.json may hold only the digest of the agent token (SEC-21).
+            sec_file = tmp_path / "secrets.json"
+            original_secrets = sec_file.read_text(encoding="utf-8")
+            digest_token = "selftest_digest_token_0123456789"
+            sec_file.write_text(
+                json.dumps({"agentRemoteTokenSha256": hashlib.sha256(digest_token.encode("utf-8")).hexdigest()}),
+                encoding="utf-8",
+            )
+            assert _get_configured_remote_token() == ""
+            assert _remote_token_configured()
+            assert _remote_token_matches(digest_token)
+            assert not _remote_token_matches("selftest_wrong_token")
+            assert http_bind_error("0.0.0.0") is None
+            sec_file.write_text(original_secrets, encoding="utf-8")
+
             # 1. Offline Python Stdio MCP Protocol & Guardrails Verification
             r_init = handle_offline_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-01-26"}})
             assert r_init and r_init["result"]["protocolVersion"] == "2026-01-26"

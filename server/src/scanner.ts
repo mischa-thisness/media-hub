@@ -14,7 +14,7 @@ import {
   resolveFfprobe,
 } from './platform.js';
 import { isAdultReleaseTitle } from './torrentIndex.js';
-import { fetchJson, getVault, THUMBS_DIR } from './vault.js';
+import { fetchJson, hasTmdbCredentials, THUMBS_DIR } from './vault.js';
 import { readZipEntryBuffer, readZipEntryText } from './zip.js';
 
 const execFileAsync = promisify(execFile);
@@ -330,8 +330,7 @@ interface TmdbAnswer<T> {
 const TMDB_NO_KEY = { meta: null, answered: false, failed: false } as const;
 
 async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
-  const key = getVault().tmdbApiKey;
-  if (!key) return TMDB_NO_KEY;
+  if (!hasTmdbCredentials()) return TMDB_NO_KEY;
   try {
     // Also try splitting CamelCase like VisionQuest -> Vision Quest if direct query returns 0 hits
     const queries = [title];
@@ -340,12 +339,12 @@ async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
 
     for (const q of queries) {
       const yrParam = year ? (kind === 'movie' ? `&year=${year}` : `&first_air_date_year=${year}`) : '';
-      const url = `https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}${yrParam}`;
+      const url = `https://api.themoviedb.org/3/search/${kind}?query=${encodeURIComponent(q)}${yrParam}`;
       const res = await fetchJson(url, {}, 8000);
       let pick = (res.results ?? [])[0];
       if (!pick && year) {
         const resNoYr = await fetchJson(
-          `https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}`,
+          `https://api.themoviedb.org/3/search/${kind}?query=${encodeURIComponent(q)}`,
           {},
           8000
         );
@@ -354,7 +353,7 @@ async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
       if (!pick?.id) continue;
 
       const detail = await fetchJson(
-        `https://api.themoviedb.org/3/${kind}/${pick.id}?api_key=${key}&append_to_response=credits`,
+        `https://api.themoviedb.org/3/${kind}/${pick.id}?append_to_response=credits`,
         {},
         8000
       );
@@ -384,11 +383,10 @@ async function enrichTmdb(kind: 'movie' | 'tv', title: string, year: string) {
 }
 
 async function fetchTmdbEpisodeInfo(tmdbShowId: number, season: number, episode: number) {
-  const key = getVault().tmdbApiKey;
-  if (!key || !tmdbShowId) return TMDB_NO_KEY;
+  if (!hasTmdbCredentials() || !tmdbShowId) return TMDB_NO_KEY;
   try {
     const ep = await fetchJson(
-      `https://api.themoviedb.org/3/tv/${tmdbShowId}/season/${season}/episode/${episode}?api_key=${key}`,
+      `https://api.themoviedb.org/3/tv/${tmdbShowId}/season/${season}/episode/${episode}`,
       {},
       8000
     );
@@ -455,7 +453,7 @@ async function runScan(): Promise<ScanResult> {
   const now = Date.now();
   const stats = { probed: 0, tmdbLookups: 0 };
   // TMDB is only asked when a key is set, and not again in this scan once a request has failed (offline).
-  const tmdb = { keySet: !!getVault().tmdbApiKey, offline: false };
+  const tmdb = { keySet: hasTmdbCredentials(), offline: false };
   const canAskTmdb = () => tmdb.keySet && !tmdb.offline;
   const tmdbRetryDue = (attemptedAt: number) => canAskTmdb() && now - (Number(attemptedAt) || 0) >= TMDB_RETRY_MS;
   async function askTmdb<T>(lookup: () => Promise<TmdbAnswer<T>>): Promise<TmdbAnswer<T>> {

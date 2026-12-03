@@ -5,7 +5,7 @@ import path from 'path';
 import { promisify } from 'util';
 import { getDb, getSetting, listMediaByCategories, listPlaybackHistory, listUserRatings, listWatchlist } from './db.js';
 import { detectNativePlayer, IS_WINDOWS, resolveAgy } from './platform.js';
-import { fetchJson, getVault } from './vault.js';
+import { fetchJson, hasTmdbCredentials } from './vault.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -238,12 +238,11 @@ function getTasteContextSummary(): string {
 }
 
 async function resolveTmdbCardQuick(title: string, mediaType: 'movie' | 'tv', year?: string) {
-  const key = getVault().tmdbApiKey;
-  if (!key) return null;
+  if (!hasTmdbCredentials()) return null;
   try {
     const yr = year ? (mediaType === 'movie' ? `&year=${encodeURIComponent(year)}` : `&first_air_date_year=${encodeURIComponent(year)}`) : '';
     const d = await fetchJson(
-      `https://api.themoviedb.org/3/search/${mediaType}?api_key=${key}&query=${encodeURIComponent(title)}${yr}`,
+      `https://api.themoviedb.org/3/search/${mediaType}?query=${encodeURIComponent(title)}${yr}`,
       {},
       6000
     );

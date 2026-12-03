@@ -80,7 +80,8 @@ function upscaleAppleImg(url: string | undefined): string | null {
 }
 
 function tmdbUrl(route: string, params: Record<string, string | number> = {}): string {
-  const qs = new URLSearchParams({ api_key: getVault().tmdbApiKey, language: 'en-US' });
+  // Credentials are added by fetchJson (tmdbAuth), in a header when a read access token is set (SEC-21).
+  const qs = new URLSearchParams({ language: 'en-US' });
   for (const [k, v] of Object.entries(params)) {
     if (v !== '' && v != null) qs.set(k, String(v));
   }

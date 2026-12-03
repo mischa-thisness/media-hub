@@ -14,7 +14,7 @@ import {
   upsertIndexedTorrents,
   type IndexedCategory,
 } from './torrentIndex.js';
-import { enrichMagnetWithTrackers, formatBytes, getMetacriticApiKey, getVault } from './vault.js';
+import { enrichMagnetWithTrackers, formatBytes, getMetacriticApiKey, getVault, hasTmdbCredentials, tmdbAuth } from './vault.js';
 
 export type PlaylistMediaType = 'movie' | 'tv' | 'book' | 'audiobook' | 'music' | 'game' | 'mixed';
 export type PlaylistSourceType =
@@ -113,6 +113,12 @@ interface BuiltinPlaylistDef {
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TMDB_POSTER = 'https://image.tmdb.org/t/p/w500';
+
+/** fetchFn for a key-free TMDB URL; tmdbAuth adds the credentials, in a header when a read access token is set (SEC-21). */
+function fetchTmdb(fetchFn: typeof fetch, url: string, init: RequestInit = {}): Promise<Response> {
+  const authed = tmdbAuth(url, init);
+  return fetchFn(authed.url, authed.init);
+}
 const TMDB_BACKDROP = 'https://image.tmdb.org/t/p/w1280';
 
 export const BUILTIN_PLAYLISTS: BuiltinPlaylistDef[] = [
@@ -843,13 +849,13 @@ async function enrichMediaEntry(entry: ParsedPlaylistEntry, fetchFn: typeof fetc
     }
   }
 
-  const tmdbKey = getVault().tmdbApiKey;
-  if ((out.mediaType === 'movie' || out.mediaType === 'tv') && tmdbKey) {
+  if ((out.mediaType === 'movie' || out.mediaType === 'tv') && hasTmdbCredentials()) {
+    const tmdbFetch = (url: string, init: RequestInit) => fetchTmdb(fetchFn, url, init);
     try {
       // Find by IMDb ID if missing tmdbId or poster
       if (out.imdbId && (!out.tmdbId || !out.posterUrl)) {
-        const res = await fetchFn(
-          `https://api.themoviedb.org/3/find/${encodeURIComponent(out.imdbId)}?api_key=${encodeURIComponent(tmdbKey)}&external_source=imdb_id`,
+        const res = await tmdbFetch(
+          `https://api.themoviedb.org/3/find/${encodeURIComponent(out.imdbId)}?external_source=imdb_id`,
           { signal: AbortSignal.timeout(6000) }
         );
         if (res.ok) {
@@ -865,8 +871,8 @@ async function enrichMediaEntry(entry: ParsedPlaylistEntry, fetchFn: typeof fetc
           }
         }
       } else if (out.tmdbId && !out.posterUrl) {
-        const res = await fetchFn(
-          `https://api.themoviedb.org/3/${out.mediaType}/${out.tmdbId}?api_key=${encodeURIComponent(tmdbKey)}&append_to_response=external_ids`,
+        const res = await tmdbFetch(
+          `https://api.themoviedb.org/3/${out.mediaType}/${out.tmdbId}?append_to_response=external_ids`,
           { signal: AbortSignal.timeout(6000) }
         );
         if (res.ok) {
@@ -886,11 +892,11 @@ async function enrichMediaEntry(entry: ParsedPlaylistEntry, fetchFn: typeof fetc
           }
         }
       } else if (!out.tmdbId) {
-        const qs = new URLSearchParams({ api_key: tmdbKey, query: out.title, language: 'en-US' });
+        const qs = new URLSearchParams({ query: out.title, language: 'en-US' });
         if (out.year && /^\d{4}$/.test(out.year)) {
           qs.set(out.mediaType === 'tv' ? 'first_air_date_year' : 'year', out.year);
         }
-        const res = await fetchFn(`https://api.themoviedb.org/3/search/${out.mediaType}?${qs.toString()}`, {
+        const res = await tmdbFetch(`https://api.themoviedb.org/3/search/${out.mediaType}?${qs.toString()}`, {
           signal: AbortSignal.timeout(6000),
         });
         if (res.ok) {
@@ -1177,22 +1183,21 @@ export async function syncCuratedPlaylist(
   } else if (sourceType === 'tmdb') {
     const listIdMatch = sourceUrl.match(/\/list\/(\d+)/);
     const listId = listIdMatch ? listIdMatch[1] : sourceUrl.trim();
-    const tmdbKey = getVault().tmdbApiKey;
-    if (!tmdbKey) throw new Error('TMDB API key is required for TMDB list sync');
-    const resp = await fetchFn(
-      `https://api.themoviedb.org/3/list/${encodeURIComponent(listId)}?api_key=${encodeURIComponent(tmdbKey)}&language=en-US`,
+    if (!hasTmdbCredentials()) throw new Error('TMDB API key is required for TMDB list sync');
+    const resp = await fetchTmdb(
+      fetchFn,
+      `https://api.themoviedb.org/3/list/${encodeURIComponent(listId)}?language=en-US`,
       { signal: AbortSignal.timeout(12000) }
     );
     if (!resp.ok) throw new Error(`TMDB list HTTP ${resp.status}`);
     const parsed = parseTmdbListJson(await resp.json());
     entries = parsed.items;
   } else if (sourceType === 'imdb_local') {
-    const tmdbKey = getVault().tmdbApiKey;
     // Combine TMDB top_rated (pages 1..2) with local SQLite imdb_ratings for true IMDb 8.0+ cinema!
-    if (tmdbKey) {
+    if (hasTmdbCredentials()) {
       const pages = await Promise.all(
         [1, 2].map((p) =>
-          fetchFn(`https://api.themoviedb.org/3/movie/top_rated?api_key=${encodeURIComponent(tmdbKey)}&language=en-US&page=${p}`, {
+          fetchTmdb(fetchFn, `https://api.themoviedb.org/3/movie/top_rated?language=en-US&page=${p}`, {
             signal: AbortSignal.timeout(10000),
           })
             .then((r) => (r.ok ? r.json() : { results: [] }))
@@ -1204,8 +1209,9 @@ export async function syncCuratedPlaylist(
       const detailed = await runPool(rawMovies.slice(0, 32), 6, async (m: any): Promise<ParsedPlaylistEntry> => {
         let imdbId = '';
         try {
-          const er = await fetchFn(
-            `https://api.themoviedb.org/3/movie/${m.id}/external_ids?api_key=${encodeURIComponent(tmdbKey)}`,
+          const er = await fetchTmdb(
+            fetchFn,
+            `https://api.themoviedb.org/3/movie/${m.id}/external_ids`,
             { signal: AbortSignal.timeout(5000) }
           );
           if (er.ok) {
@@ -1359,10 +1365,10 @@ export async function importExternalPlaylist(opts: {
       sourceType = 'tmdb';
       badge = 'TMDB List';
       const listId = parsedUrl.pathname.match(/\/list\/(\d+)/)![1];
-      const tmdbKey = getVault().tmdbApiKey;
-      if (!tmdbKey) throw new Error('TMDB API key is required to import TMDB lists');
-      const resp = await fetchFn(
-        `https://api.themoviedb.org/3/list/${encodeURIComponent(listId)}?api_key=${encodeURIComponent(tmdbKey)}&language=en-US`,
+      if (!hasTmdbCredentials()) throw new Error('TMDB API key is required to import TMDB lists');
+      const resp = await fetchTmdb(
+        fetchFn,
+        `https://api.themoviedb.org/3/list/${encodeURIComponent(listId)}?language=en-US`,
         { signal: AbortSignal.timeout(12000) }
       );
       if (!resp.ok) throw new Error(`TMDB list returned HTTP ${resp.status}`);

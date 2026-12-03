@@ -44,9 +44,17 @@ export interface PeerNodeConfig {
 }
 
 export interface VaultSecrets {
+  /** TMDB v3 API key (legacy). Only sent as ?api_key= when no read access token is configured. */
   tmdbApiKey: string;
+  /** TMDB API Read Access Token (v4 bearer). Preferred: sent in the Authorization header, never in a URL (SEC-21). */
+  tmdbReadAccessToken: string;
   prowlarrKey: string;
   agentRemoteToken: string;
+  /**
+   * SHA-256 (lowercase hex) of the agent bearer token, as an alternative to storing `agentRemoteToken` itself:
+   * the token is only ever compared inbound, so secrets.json need not hold it (SEC-21).
+   */
+  agentRemoteTokenSha256: string;
   peerToken: string;
   nodeName: string;
   nodeLabel: string;
@@ -110,9 +118,11 @@ export function getVault(): VaultSecrets {
   const secrets =
     readJson<{
       tmdbApiKey?: string;
+      tmdbReadAccessToken?: string;
       prowlarrApiKey?: string;
       agentRemoteToken?: string;
       agent_remote_token?: string;
+      agentRemoteTokenSha256?: string;
       peerToken?: string;
       nodeName?: string;
       nodeLabel?: string;
@@ -144,13 +154,17 @@ export function getVault(): VaultSecrets {
 
   const defaultHost = os.hostname().replace(/\.local$/i, '');
   cachedVault = {
-    tmdbApiKey: process.env.TMDB_API_KEY || secrets.tmdbApiKey || '',
+    tmdbApiKey: String(process.env.TMDB_API_KEY || secrets.tmdbApiKey || '').trim(),
+    tmdbReadAccessToken: String(process.env.TMDB_READ_ACCESS_TOKEN || secrets.tmdbReadAccessToken || '').trim(),
     prowlarrKey: process.env.PROWLARR_API_KEY || secrets.prowlarrApiKey || readProwlarrApiKey(),
     agentRemoteToken:
       process.env.MEDIAHUB_MCP_TOKEN ||
       secrets.agentRemoteToken ||
       secrets.agent_remote_token ||
       '',
+    agentRemoteTokenSha256: /^[0-9a-f]{64}$/i.test(String(secrets.agentRemoteTokenSha256 || '').trim())
+      ? String(secrets.agentRemoteTokenSha256).trim().toLowerCase()
+      : '',
     peerToken: (process.env.MEDIAHUB_PEER_TOKEN || secrets.peerToken || '').trim(),
     nodeName: (process.env.MEDIAHUB_NODE_NAME || secrets.nodeName || defaultHost).trim(),
     nodeLabel: (process.env.MEDIAHUB_NODE_LABEL || secrets.nodeLabel || defaultHost).trim(),
@@ -225,6 +239,16 @@ export function getAgentRemoteToken(): string {
   const envTok = (process.env.MEDIAHUB_MCP_TOKEN || '').trim();
   if (envTok) return envTok;
   return (getVault().agentRemoteToken || '').trim();
+}
+
+/** `agentRemoteTokenSha256` from secrets.json, or '' (only used when no plain agent token is configured). */
+export function getAgentRemoteTokenSha256(): string {
+  return getVault().agentRemoteTokenSha256 || '';
+}
+
+/** True when remote agent access has a credential: a plain token (env / secrets.json) or its SHA-256. */
+export function isAgentRemoteTokenConfigured(): boolean {
+  return Boolean(getAgentRemoteToken() || getAgentRemoteTokenSha256());
 }
 
 let cachedTransmissionSid = '';
@@ -314,12 +338,57 @@ export function enrichMagnetWithTrackers(rawMagnet: string): string {
   return trimmed + extra;
 }
 
+const TMDB_API_PREFIX = 'https://api.themoviedb.org/';
+
+function looksLikeJwt(value: string): boolean {
+  return /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(value);
+}
+
+/**
+ * TMDB read access token for the Authorization header: `tmdbReadAccessToken` / TMDB_READ_ACCESS_TOKEN, or a
+ * v4 token (a JWT) that was pasted into `tmdbApiKey`. Empty when only a v3 key is configured.
+ */
+export function getTmdbReadAccessToken(): string {
+  const vault = getVault();
+  if (vault.tmdbReadAccessToken) return vault.tmdbReadAccessToken;
+  return looksLikeJwt(vault.tmdbApiKey) ? vault.tmdbApiKey : '';
+}
+
+/** True when TMDB lookups can run (a read access token or a v3 API key is configured). */
+export function hasTmdbCredentials(): boolean {
+  const vault = getVault();
+  return Boolean(vault.tmdbReadAccessToken || vault.tmdbApiKey);
+}
+
+/**
+ * Adds TMDB credentials to a request for https://api.themoviedb.org/. Callers build URLs without any key.
+ * With a read access token the credential goes in `Authorization: Bearer` and any api_key= is removed, so it
+ * never reaches proxies, logs or error messages; only a legacy v3 key (which TMDB accepts nowhere else) is
+ * still sent as ?api_key=. Other URLs are returned unchanged (SEC-21).
+ */
+export function tmdbAuth(url: string, init: RequestInit = {}): { url: string; init: RequestInit } {
+  if (!String(url).startsWith(TMDB_API_PREFIX)) return { url, init };
+  const target = new URL(url);
+  target.searchParams.delete('api_key');
+  const token = getTmdbReadAccessToken();
+  if (token) {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    return { url: target.toString(), init: { ...init, headers } };
+  }
+  const key = getVault().tmdbApiKey;
+  if (key) target.searchParams.set('api_key', key);
+  return { url: target.toString(), init };
+}
+
 export async function fetchJson(
-  url: string,
-  init: RequestInit = {},
+  rawUrl: string,
+  rawInit: RequestInit = {},
   timeoutMs = 12000,
   retries = 1
 ): Promise<any> {
+  // TMDB requests get their credentials here, so callers never put a key in a URL (SEC-21).
+  const { url, init } = tmdbAuth(rawUrl, rawInit);
   const safeUrl = url.split('?')[0];
   const maxAttempts = Math.max(1, Math.floor(retries) + 1);
   let lastErr: Error | null = null;

@@ -286,7 +286,7 @@ python3 mcp/media_hub_mcp.py --self-test
 
 ## Configuration & Runtime Data
 
-No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `TMDB_API_KEY`, `PROWLARR_API_KEY`, `METACRITIC_API_KEY`, `TRANSMISSION_RPC_URL`, `TRANSMISSION_RPC_USERNAME`, `TRANSMISSION_RPC_PASSWORD`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`, `MEDIAHUB_PEER_HOST`, `MEDIAHUB_PEER_PORT`, `MEDIAHUB_PEER_CLIENT_API`, `MEDIAHUB_ALLOW_REMOTE`, `MEDIAHUB_TV_LAN`, `MEDIAHUB_TV_HOST`, `MEDIAHUB_TV_PORT`, `MEDIAHUB_ORGANIZER_INTERVAL_MIN`, `MEDIAHUB_PEER_PROGRESS_PUSH_MS`, `MEDIAHUB_PEER_SYNC_INTERVAL_MS`, `MEDIAHUB_PEER_SYNC_BATCH_BYTES`, `MEDIAHUB_LOCAL_SESSION`):
+No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `TMDB_API_KEY`, `TMDB_READ_ACCESS_TOKEN`, `PROWLARR_API_KEY`, `METACRITIC_API_KEY`, `TRANSMISSION_RPC_URL`, `TRANSMISSION_RPC_USERNAME`, `TRANSMISSION_RPC_PASSWORD`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`, `MEDIAHUB_PEER_HOST`, `MEDIAHUB_PEER_PORT`, `MEDIAHUB_PEER_CLIENT_API`, `MEDIAHUB_ALLOW_REMOTE`, `MEDIAHUB_TV_LAN`, `MEDIAHUB_TV_HOST`, `MEDIAHUB_TV_PORT`, `MEDIAHUB_ORGANIZER_INTERVAL_MIN`, `MEDIAHUB_PEER_PROGRESS_PUSH_MS`, `MEDIAHUB_PEER_SYNC_INTERVAL_MS`, `MEDIAHUB_PEER_SYNC_BATCH_BYTES`, `MEDIAHUB_LOCAL_SESSION`):
 
 > **Automatic organizer.** Every 3 minutes (`MEDIAHUB_ORGANIZER_INTERVAL_MIN`, 1-1440; `0` or `off` disables the timer) the organizer renames finished downloads into `Movies`/`TV`. It asks Transmission which files are still downloading or held by a torrent first; when Transmission is not reachable it skips the whole run and touches nothing, so start Transmission (or press *Organize & Rename Now* once it runs) to organize new downloads. Its leftover cleanup never touches a folder that belongs to any torrent Transmission knows (downloading, seeding or paused) or that still holds partial files; in `Downloads/tor` it trashes orphaned folders that contain only `.nfo`/`.txt`/images/checksums, and in `Movies`/`TV` only empty folders or orphaned release leftovers with an `.nfo`. If Transmission's RPC requires a login, put it in `transmissionRpcUsername` / `transmissionRpcPassword` in `secrets.json` (or the matching environment variables); MediaHub sends it as Basic auth.
 
@@ -303,6 +303,24 @@ No API keys, tokens, or personal data are stored in this repository. Runtime pat
 | **Prowlarr Config** | `~/Library/Application Support/Prowlarr/config.xml` | `C:\ProgramData\Prowlarr\config.xml` |
 | **Sonos Config** | `~/.config/sonos-beam/config.json` | `%APPDATA%\sonos-beam\config.json` |
 | **Media Library** | `~/Media/{Movies,TV,Music,Audiobooks,Books,Games}` | `%USERPROFILE%\Media\{Movies,TV,Music,Audiobooks,Books,Games}` |
+
+**`secrets.json` keys.** Every key is optional; an environment variable, where one is listed, wins over the file. Keep the file readable only by your user: it is plain JSON.
+
+| Key | Env | Purpose |
+| :--- | :--- | :--- |
+| `tmdbReadAccessToken` | `TMDB_READ_ACCESS_TOKEN` | **Preferred TMDB credential**: the *API Read Access Token* from your TMDB account settings. Sent as `Authorization: Bearer`, never in a URL. A token pasted into `tmdbApiKey` is recognised too. |
+| `tmdbApiKey` | `TMDB_API_KEY` | Legacy TMDB v3 API key. Still works, but TMDB only accepts it as `?api_key=` in the URL, where proxies and logs can see it, so it is used only when no read access token is set. |
+| `prowlarrApiKey` | `PROWLARR_API_KEY` | Prowlarr API key (read from Prowlarr's `config.xml` when unset). Sent as `X-Api-Key`. |
+| `metacriticApiKey` | `METACRITIC_API_KEY` | Enables the Metacritic lists and Metascore (off when unset). |
+| `transmissionRpcUrl`, `transmissionRpcUsername`, `transmissionRpcPassword` | `TRANSMISSION_RPC_*` | Transmission RPC address and Basic-auth login. |
+| `agentRemoteToken` | `MEDIAHUB_MCP_TOKEN` | Bearer token for remote MCP / `/api/v1` agents. |
+| `agentRemoteTokenSha256` | | Instead of `agentRemoteToken`: the SHA-256 (hex) of that token, so the file does not hold the token itself (`node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('hex'))" <token>`). Used only when no plain token is configured. |
+| `accessTokens` | | Per-peer and per-device tokens, stored as hashes; manage them with `npm run tokens` (see [SECURITY.md](SECURITY.md)). |
+| `peers` | `MEDIAHUB_PEERS` | Peer hubs: `name`, `label`, `url`, and `token` (the token *that* hub issued for this one; plain text because it is presented). |
+| `peerToken` | `MEDIAHUB_PEER_TOKEN` | Legacy shared peer token, accepted with reduced scopes until you retire it. |
+| `nodeName`, `nodeLabel` | `MEDIAHUB_NODE_NAME`, `MEDIAHUB_NODE_LABEL` | This hub's name in the Peer Mesh (default: the host name). |
+| `peerListenHost`, `peerListenPort`, `peerClientApi` | `MEDIAHUB_PEER_HOST`, `MEDIAHUB_PEER_PORT`, `MEDIAHUB_PEER_CLIENT_API` | Dedicated peer listener (see [SECURITY.md](SECURITY.md)). |
+| `tvLan`, `tvLanHost`, `tvLanPort` | `MEDIAHUB_TV_LAN`, `MEDIAHUB_TV_HOST`, `MEDIAHUB_TV_PORT` | Opt-in Apple TV LAN bridge. |
 
 ---
 

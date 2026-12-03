@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,10 +31,6 @@ describe('SEC-15 Metacritic key comes from config, never from source or stored U
 
   after(() => {
     delete process.env.METACRITIC_API_KEY;
-    try {
-      dbMod?.getDb()?.close();
-    } catch {}
-    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   });
 
   it('ships built-in source URLs without a key and scrubs a key stored by an earlier build', () => {
@@ -90,4 +87,118 @@ describe('SEC-15 Metacritic key comes from config, never from source or stored U
       vault.resetVaultCache();
     }
   });
+});
+
+describe('SEC-21 TMDB credentials stay out of URLs; the agent token can be stored as a digest', () => {
+  let vault: typeof import('../vault.js');
+  let mcp: typeof import('../mcp.js');
+  const SECRETS_FILE = path.join(process.env.MEDIAHUB_DATA_DIR!, 'secrets.json');
+  // Shaped like a v4 read access token (three base64url parts) but made up; joined at run time so secret
+  // scanners do not report a fixture as a leaked JWT.
+  const FAKE_READ_TOKEN = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ0ZXN0LXBsYWNlaG9sZGVyIn0', 'dGVzdC1wbGFjZWhvbGRlci1zaWc'].join('.');
+  const FAKE_V3_KEY = 'test-tmdb-v3-placeholder';
+
+  before(async () => {
+    vault = await import('../vault.js');
+    mcp = await import('../mcp.js');
+  });
+
+  after(() => {
+    delete process.env.TMDB_API_KEY;
+    delete process.env.TMDB_READ_ACCESS_TOKEN;
+    try {
+      fs.rmSync(SECRETS_FILE, { force: true });
+    } catch {}
+    vault?.resetVaultCache();
+  });
+
+  const withEnv = async (env: Record<string, string | undefined>, fn: () => Promise<void> | void) => {
+    const saved: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(env)) {
+      saved[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    vault.resetVaultCache();
+    try {
+      await fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      vault.resetVaultCache();
+    }
+  };
+
+  it('sends a read access token as a Bearer header and strips api_key from the URL', async () => {
+    await withEnv({ TMDB_READ_ACCESS_TOKEN: FAKE_READ_TOKEN, TMDB_API_KEY: FAKE_V3_KEY }, () => {
+      const out = vault.tmdbAuth('https://api.themoviedb.org/3/search/movie?api_key=leftover&query=Arrival');
+      assert.equal(/api_key/i.test(out.url), false);
+      assert.equal(new URL(out.url).searchParams.get('query'), 'Arrival');
+      assert.equal(new Headers(out.init.headers).get('authorization'), `Bearer ${FAKE_READ_TOKEN}`);
+    });
+    // A v4 token pasted into tmdbApiKey is recognised by its shape.
+    await withEnv({ TMDB_READ_ACCESS_TOKEN: undefined, TMDB_API_KEY: FAKE_READ_TOKEN }, () => {
+      const out = vault.tmdbAuth('https://api.themoviedb.org/3/movie/603');
+      assert.equal(out.url.includes(FAKE_READ_TOKEN), false);
+      assert.equal(new Headers(out.init.headers).get('authorization'), `Bearer ${FAKE_READ_TOKEN}`);
+    });
+  });
+
+  it('keeps a legacy v3 key working, and leaves other hosts untouched', async () => {
+    await withEnv({ TMDB_READ_ACCESS_TOKEN: undefined, TMDB_API_KEY: FAKE_V3_KEY }, () => {
+      assert.equal(vault.hasTmdbCredentials(), true);
+      const out = vault.tmdbAuth('https://api.themoviedb.org/3/movie/603?language=en-US');
+      assert.equal(new URL(out.url).searchParams.get('api_key'), FAKE_V3_KEY);
+      assert.equal(new Headers(out.init.headers).get('authorization'), null);
+      const other = vault.tmdbAuth('https://api.themoviedb.org.attacker.example/3/movie/603');
+      assert.equal(other.url, 'https://api.themoviedb.org.attacker.example/3/movie/603');
+    });
+    await withEnv({ TMDB_READ_ACCESS_TOKEN: undefined, TMDB_API_KEY: undefined }, () => {
+      assert.equal(vault.hasTmdbCredentials(), false);
+    });
+  });
+
+  it('fetchJson adds the TMDB credentials itself', async () => {
+    const realFetch = globalThis.fetch;
+    const seen: Array<{ url: string; auth: string | null }> = [];
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      seen.push({ url: String(input), auth: new Headers(init?.headers).get('authorization') });
+      return new Response('{"results":[]}', { status: 200 });
+    }) as typeof fetch;
+    try {
+      await withEnv({ TMDB_READ_ACCESS_TOKEN: FAKE_READ_TOKEN, TMDB_API_KEY: undefined }, async () => {
+        await vault.fetchJson('https://api.themoviedb.org/3/trending/movie/week?language=en-US');
+      });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url.includes(FAKE_READ_TOKEN), false);
+    assert.equal(seen[0].auth, `Bearer ${FAKE_READ_TOKEN}`);
+  });
+
+  it('accepts agentRemoteTokenSha256 in place of the plain agent token', async () => {
+    const token = 'test-agent-token-placeholder-0123456789';
+    const digest = crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+    fs.writeFileSync(SECRETS_FILE, JSON.stringify({ agentRemoteTokenSha256: digest }));
+    await withEnv({ MEDIAHUB_MCP_TOKEN: undefined }, () => {
+      assert.equal(vault.getAgentRemoteToken(), '');
+      assert.equal(vault.isAgentRemoteTokenConfigured(), true);
+      const req = (auth: string) => ({ headers: { authorization: auth } }) as any;
+      assert.equal(mcp.hasValidAgentBearerToken(req(`Bearer ${token}`)), true);
+      assert.equal(mcp.hasValidAgentBearerToken(req('Bearer test-wrong-token')), false);
+      assert.equal(mcp.hasValidAgentBearerToken(req('')), false);
+      assert.equal(mcp.getSanitizedConfig().agent_remote_auth_configured, true);
+    });
+    fs.rmSync(SECRETS_FILE, { force: true });
+  });
+});
+
+after(async () => {
+  try {
+    (await import('../db.js')).getDb()?.close();
+  } catch {}
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 });

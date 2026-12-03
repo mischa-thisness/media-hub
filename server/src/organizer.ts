@@ -13,7 +13,7 @@ import {
 import { scanAllLibraries } from './scanner.js';
 import { getActiveTorrentFiles, type ActiveTorrentFiles } from './torrentClient.js';
 import { isAdultReleaseTitle } from './torrentIndex.js';
-import { fetchJson, getVault } from './vault.js';
+import { fetchJson, hasTmdbCredentials } from './vault.js';
 
 const MOVIES_DIR = path.join(MEDIA_ROOT, 'Movies');
 const TV_DIR = path.join(MEDIA_ROOT, 'TV');
@@ -127,8 +127,7 @@ export function parseMediaHint(filePath: string): {
 }
 
 async function lookupCanonicalTmdb(kind: 'movie' | 'tv', title: string, year: string, season?: number | null, episode?: number | null) {
-  const key = getVault().tmdbApiKey;
-  if (!key) return null;
+  if (!hasTmdbCredentials()) return null;
   try {
     const queries = [title];
     const splitCamel = title.replace(/([a-z])([A-Z])/g, '$1 $2');
@@ -136,10 +135,10 @@ async function lookupCanonicalTmdb(kind: 'movie' | 'tv', title: string, year: st
 
     for (const q of queries) {
       const yrParam = year ? (kind === 'movie' ? `&year=${year}` : `&first_air_date_year=${year}`) : '';
-      let res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}${yrParam}`, {}, 7000);
+      let res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?query=${encodeURIComponent(q)}${yrParam}`, {}, 7000);
       let pick = (res.results ?? [])[0];
       if (!pick && year) {
-        res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${encodeURIComponent(q)}`, {}, 7000);
+        res = await fetchJson(`https://api.themoviedb.org/3/search/${kind}?query=${encodeURIComponent(q)}`, {}, 7000);
         pick = (res.results ?? [])[0];
       }
       if (!pick?.id) continue;
@@ -149,7 +148,7 @@ async function lookupCanonicalTmdb(kind: 'movie' | 'tv', title: string, year: st
       if (kind === 'tv' && season != null && episode != null) {
         try {
           const ep = await fetchJson(
-            `https://api.themoviedb.org/3/tv/${pick.id}/season/${season}/episode/${episode}?api_key=${key}`,
+            `https://api.themoviedb.org/3/tv/${pick.id}/season/${season}/episode/${episode}`,
             {},
             7000
           );

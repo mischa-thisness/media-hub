@@ -83,7 +83,15 @@ import { getScannerStatus, scanAllLibraries } from './scanner.js';
 import { fetchEditorialCollections, runOnOpenScout } from './scout.js';
 import { downloadSubtitleForItem, searchOpenSubtitles } from './subtitles.js';
 import { getTrackerAndIndexerTelemetry, refreshPublicTrackers } from './trackers.js';
-import { fetchJson, getAgentRemoteToken, getVault, transmissionRpc } from './vault.js';
+import {
+  fetchJson,
+  getAgentRemoteToken,
+  getAgentRemoteTokenSha256,
+  getVault,
+  hasTmdbCredentials,
+  isAgentRemoteTokenConfigured,
+  transmissionRpc,
+} from './vault.js';
 
 export const MCP_SERVER_NAME = 'media-hub';
 export const MCP_SERVER_VERSION = '4.6.0';
@@ -128,11 +136,14 @@ export function extractBearerToken(req: Request): string {
 }
 
 export function hasValidAgentBearerToken(req: Request): boolean {
-  const expected = getAgentRemoteToken();
-  if (!expected) return false;
   const provided = extractBearerToken(req);
   if (!provided) return false;
-  return timingSafeTokenEqual(provided, expected);
+  const expected = getAgentRemoteToken();
+  if (expected) return timingSafeTokenEqual(provided, expected);
+  // agentRemoteTokenSha256: secrets.json holds only the digest of the token (SEC-21).
+  const digest = getAgentRemoteTokenSha256();
+  if (!digest) return false;
+  return timingSafeTokenEqual(crypto.createHash('sha256').update(provided, 'utf8').digest('hex'), digest);
 }
 
 export function isAgentRoutePath(reqPath: string): boolean {
@@ -162,7 +173,7 @@ function guardAgentRequest(opts: { requireEnabled?: boolean; blockOrigin?: boole
 
     // Local = loopback socket, no reverse-proxy forwarding headers, local Host present (SEC-1).
     const isLoopback = isLocalRequest(req);
-    const configuredToken = getAgentRemoteToken();
+    const configuredToken = isAgentRemoteTokenConfigured();
     const providedAuth = String(req.headers.authorization || '').trim();
     const requireTokenLocal = ['1', 'true', 'yes'].includes(
       String(process.env.MEDIAHUB_MCP_REQUIRE_TOKEN || '').trim().toLowerCase()
@@ -879,7 +890,7 @@ function confirmationRejected(check: ConfirmationCheck) {
 
 export function getSanitizedConfig() {
   const vault = getVault();
-  const remoteToken = getAgentRemoteToken();
+  const remoteToken = isAgentRemoteTokenConfigured();
   const platform = getPlatformDescriptor();
   return {
     ok: true,
@@ -894,13 +905,14 @@ export function getSanitizedConfig() {
     port: Number(process.env.PORT ?? 3100),
     host: process.env.HOST ?? '127.0.0.1',
     integrations: {
-      tmdb_configured: Boolean(vault.tmdbApiKey),
+      tmdb_configured: hasTmdbCredentials(),
       prowlarr_configured: Boolean(vault.prowlarrKey),
       transmission_rpc_url: process.env.TRANSMISSION_RPC_URL || 'http://127.0.0.1:9091/transmission/rpc',
       ai_cli_available: getAiCapabilitiesStatus().available,
     },
     secrets: {
       tmdbApiKey: vault.tmdbApiKey ? '***REDACTED***' : '(not set)',
+      tmdbReadAccessToken: vault.tmdbReadAccessToken ? '***REDACTED***' : '(not set)',
       prowlarrApiKey: vault.prowlarrKey ? '***REDACTED***' : '(not set)',
       agentRemoteToken: remoteToken ? '***REDACTED***' : '(not set)',
     },
@@ -2114,7 +2126,7 @@ export function buildAgentManifest(baseUrl: string) {
     authentication: {
       default: 'loopback-only',
       remote_scheme: 'bearer',
-      remote_configured: Boolean(getAgentRemoteToken()),
+      remote_configured: isAgentRemoteTokenConfigured(),
       browser_origin_blocked: true,
     },
     guardrails: {

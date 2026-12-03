@@ -38,7 +38,7 @@ import {
   renderSubtitleWebVtt,
   stopHlsSession,
 } from '../tvStream.js';
-import { fetchJson, getVault } from '../vault.js';
+import { fetchJson, getVault, hasTmdbCredentials } from '../vault.js';
 
 const execFileAsync = promisify(execFile);
 const trailerCache = new Map<string, { streamUrl: string | null; expiresAt: number }>();
@@ -373,11 +373,9 @@ tvRouter.post('/stream/:id/subtitles/auto', async (req, res) => {
     const tmdbId = isEp ? (parent?.tmdbId ?? item.extra?.parentTmdbId ?? item.tmdbId) : item.tmdbId;
     let imdbId = String(item.extra?.imdbId || parent?.extra?.imdbId || '').trim();
 
-    if (!imdbId && tmdbId && getVault().tmdbApiKey) {
+    if (!imdbId && tmdbId && hasTmdbCredentials()) {
       const kind = isEp ? 'tv' : 'movie';
-      const extIds = await fetchJson(
-        `https://api.themoviedb.org/3/${kind}/${tmdbId}/external_ids?api_key=${encodeURIComponent(getVault().tmdbApiKey)}`
-      ).catch(() => null);
+      const extIds = await fetchJson(`https://api.themoviedb.org/3/${kind}/${tmdbId}/external_ids`).catch(() => null);
       if (extIds?.imdb_id) {
         imdbId = String(extIds.imdb_id);
       }
