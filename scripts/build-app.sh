@@ -78,7 +78,16 @@ pkill -x MediaHubApp 2>/dev/null || true
 sleep 0.4
 mv "$TMP_BIN" "$APP_BUNDLE/Contents/MacOS/MediaHubApp"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/MediaHubApp"
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Hardened runtime (SEC-19) stops other processes from attaching to the app or injecting libraries into it; the
+# app needs no runtime exceptions (WebKit's JIT runs in Apple's own WebContent process). The bundle is signed ad hoc
+# for this Mac unless MEDIAHUB_CODESIGN_IDENTITY names a "Developer ID Application" identity from your keychain;
+# notarize such a build with `xcrun notarytool submit` before handing it to anyone else.
+SIGN_IDENTITY="${MEDIAHUB_CODESIGN_IDENTITY:--}"
+SIGN_ARGS=(--force --deep --options runtime --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  SIGN_ARGS+=(--timestamp)
+fi
+codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 # Install (or refresh) the com.mediahub.daemon LaunchAgent from macos/com.mediahub.daemon.plist and restart it.

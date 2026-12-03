@@ -243,6 +243,8 @@ chmod +x scripts/build-app.sh scripts/setup-macos.sh
 - Set `MEDIAHUB_SKIP_LAUNCHAGENT=1` when running `build-app.sh` to manage the daemon yourself.
 - If nothing answers on `:3100` when MediaHub.app opens, the app restarts the LaunchAgent. If there is no LaunchAgent, or it does not come up, the app starts `node` from this checkout itself and stops it again when you quit.
 - To remove the daemon: `launchctl bootout gui/$(id -u)/com.mediahub.daemon && rm ~/Library/LaunchAgents/com.mediahub.daemon.plist`.
+- The app is signed with the hardened runtime, ad hoc by default. Set `MEDIAHUB_CODESIGN_IDENTITY` to a Developer ID Application identity to sign for distribution, then notarize it.
+- IINA / mpv control sockets live in `/tmp/mediahub-<uid>/` (mode `0700`, owned by you); the daemon only talks to sockets there that you own. The app and the daemon must come from the same build, so rebuild both after upgrading. `ARR_VERIFY_DUMP_PATH` only works in builds compiled with `-D DEBUG`.
 
 ### Windows 10 / 11 (x64 & ARM64)
 ```powershell

@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import net from 'net';
-import os from 'os';
 import path from 'path';
 import { getMediaById, listContinueWatching, listPlaybackHistory, upsertPlaybackProgress } from './db.js';
 import { emitHubEvent } from './events.js';
@@ -30,19 +29,79 @@ export interface ActivePlayerSession {
 let currentSession: ActivePlayerSession | null = null;
 let lastKnownExternalIpc: { ipcPath: string; itemId: string | null; updatedAt: number } | null = null;
 
-function isSafeIpcPath(ipcPath: string): boolean {
+const IPC_SOCKET_NAME = /^mediahub-(iina|mpv)-[a-zA-Z0-9._-]+\.sock$/;
+
+/**
+ * Unix: mpv / IINA IPC sockets live in a per-user 0700 directory, /tmp/mediahub-<uid>, never loose in /tmp
+ * (SEC-19). MediaHubApp.swift builds the same path. A short fixed path keeps socket names under the 104-byte
+ * sun_path limit, and the sticky bit on /tmp stops other accounts from replacing the directory once it is ours.
+ * Returns null (playback then runs without IPC) when the path is not a real directory owned by this user,
+ * for example when another account created it first. `base` exists for tests.
+ */
+export function ipcSocketDir(base = '/tmp'): string | null {
+  if (IS_WINDOWS || typeof process.getuid !== 'function') return null;
+  const uid = process.getuid();
+  const dir = path.join(base, `mediahub-${uid}`);
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (err: any) {
+    if (err?.code !== 'EEXIST') return null;
+  }
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== uid) return null;
+    if ((st.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+/** An existing Unix socket owned by this user: not a symlink, a plain file or another account's socket. */
+export function isOwnedSocket(socketPath: string): boolean {
+  if (typeof process.getuid !== 'function') return false;
+  try {
+    const st = fs.lstatSync(socketPath);
+    return st.isSocket() && st.uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+/** True for a player IPC endpoint this hub may talk to: a MediaHub pipe on Windows, a socket in our 0700 dir elsewhere. */
+export function isSafeIpcPath(ipcPath: string, socketDir: string | null = IS_WINDOWS ? null : ipcSocketDir()): boolean {
   const trimmed = ipcPath.trim();
   if (!trimmed) return false;
   if (IS_WINDOWS) {
     return /^\\\\\.\\pipe\\mediahub-mpv-[a-zA-Z0-9._-]+$/.test(trimmed);
   }
-  const tmpPrefix = path.resolve(os.tmpdir());
+  if (!socketDir) return false;
   const resolved = path.resolve(trimmed);
-  const base = path.basename(resolved);
-  return (
-    (resolved.startsWith('/tmp/') || resolved.startsWith(tmpPrefix + path.sep)) &&
-    /^mediahub-(iina|mpv)-[a-zA-Z0-9._-]+\.sock$/.test(base)
-  );
+  return path.dirname(resolved) === path.resolve(socketDir) && IPC_SOCKET_NAME.test(path.basename(resolved));
+}
+
+/** The newest MediaHub player socket in `socketDir` that this user owns, or null. */
+export function findNewestOwnedSocket(socketDir: string): string | null {
+  const candidates: Array<{ full: string; mtimeMs: number }> = [];
+  try {
+    for (const entry of fs.readdirSync(socketDir)) {
+      if (!IPC_SOCKET_NAME.test(entry)) continue;
+      const full = path.join(socketDir, entry);
+      if (!isOwnedSocket(full)) continue;
+      try {
+        candidates.push({ full, mtimeMs: fs.lstatSync(full).mtimeMs });
+      } catch {}
+    }
+  } catch {
+    return null;
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.full ?? null;
+}
+
+/** Whether an IPC endpoint is (still) there; on Unix it must also be a socket this user owns. */
+function ipcEndpointPresent(ipcPath: string): boolean {
+  return IS_WINDOWS || isOwnedSocket(ipcPath);
 }
 
 export function registerExternalIpcPath(itemId: string | null, ipcPath: string): void {
@@ -56,39 +115,22 @@ export function registerExternalIpcPath(itemId: string | null, ipcPath: string):
 
 function discoverActiveIpcPath(): string | null {
   if (currentSession?.ipcPath) {
-    if (IS_WINDOWS || fs.existsSync(currentSession.ipcPath)) {
+    if (ipcEndpointPresent(currentSession.ipcPath)) {
       return currentSession.ipcPath;
     }
     clearManagedSession();
   }
 
   if (lastKnownExternalIpc && Date.now() - lastKnownExternalIpc.updatedAt < 60 * 60_000) {
-    if (IS_WINDOWS || fs.existsSync(lastKnownExternalIpc.ipcPath)) {
+    if (ipcEndpointPresent(lastKnownExternalIpc.ipcPath)) {
       return lastKnownExternalIpc.ipcPath;
     }
   }
 
+  // Only our own 0700 socket directory is scanned, and only sockets this user owns count (SEC-19).
   if (!IS_WINDOWS) {
-    try {
-      const dirs = Array.from(new Set(['/tmp', os.tmpdir()]));
-      const candidates: Array<{ full: string; mtimeMs: number }> = [];
-      for (const d of dirs) {
-        if (!fs.existsSync(d)) continue;
-        for (const entry of fs.readdirSync(d)) {
-          if (/^mediahub-(iina|mpv)-.+\.sock$/.test(entry)) {
-            const full = path.join(d, entry);
-            try {
-              const st = fs.statSync(full);
-              candidates.push({ full, mtimeMs: st.mtimeMs });
-            } catch {}
-          }
-        }
-      }
-      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      if (candidates[0]) return candidates[0].full;
-    } catch {
-      // ignore discovery errors
-    }
+    const dir = ipcSocketDir();
+    if (dir) return findNewestOwnedSocket(dir);
   }
 
   return null;
@@ -332,13 +374,20 @@ export async function startPlayback(opts: {
 
   const safeId = (targetItem?.id || 'media').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'media';
   const ts = Math.floor(Date.now() / 1000);
+  // Unix sockets go in the per-user 0700 directory; without one (squatted /tmp path) the player runs without IPC.
+  const unixIpcDir = IS_WINDOWS ? null : ipcSocketDir();
   const ipcPath = IS_WINDOWS
     ? `\\\\.\\pipe\\mediahub-mpv-${safeId}-${ts}-${process.pid}`
-    : path.join('/tmp', `mediahub-mpv-${safeId}-${ts}-${process.pid}.sock`);
+    : unixIpcDir
+      ? path.join(unixIpcDir, `mediahub-mpv-${safeId}-${ts}-${process.pid}.sock`)
+      : '';
+  const useIpc = player.ipcCapable && Boolean(ipcPath);
 
   const args: string[] = [];
   if (IS_MAC && player.name === 'IINA') {
-    args.push('--no-stdin', `--mpv-input-ipc-server=${ipcPath}`, `--mpv-force-media-title=${title}`);
+    args.push('--no-stdin');
+    if (ipcPath) args.push(`--mpv-input-ipc-server=${ipcPath}`);
+    args.push(`--mpv-force-media-title=${title}`);
     if (resumeSec > 5) args.push(`--mpv-start=${resumeSec}`);
     for (const sub of targetSubtitles) args.push(`--mpv-sub-file=${sub}`);
     args.push(targetPath);
@@ -346,7 +395,8 @@ export async function startPlayback(opts: {
     if (!player.name.toLowerCase().includes('mpv.net')) {
       args.push('--no-terminal');
     }
-    args.push(`--input-ipc-server=${ipcPath}`, `--force-media-title=${title}`);
+    if (ipcPath) args.push(`--input-ipc-server=${ipcPath}`);
+    args.push(`--force-media-title=${title}`);
     if (resumeSec > 5) args.push(`--start=${resumeSec}`);
     for (const sub of targetSubtitles) args.push(`--sub-file=${sub}`);
     args.push('--', targetPath);
@@ -365,7 +415,7 @@ export async function startPlayback(opts: {
   child.unref();
 
   const session: ActivePlayerSession = {
-    ipcPath: player.ipcCapable ? ipcPath : '',
+    ipcPath: useIpc ? ipcPath : '',
     itemId: targetItem?.id ?? null,
     title,
     filePath: targetPath,
@@ -376,7 +426,7 @@ export async function startPlayback(opts: {
   };
   currentSession = session;
 
-  if (player.ipcCapable && targetItem?.id) {
+  if (useIpc && targetItem?.id) {
     const itemId = targetItem.id;
     const isPeer = Boolean(parsePeerItemId(itemId));
     const pollTimer = setInterval(async () => {

@@ -69,7 +69,13 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         setupMenuBar()
         setupMainWindow()
 
+        // The page-text dump hook writes to any path named in ARR_VERIFY_DUMP_PATH: a developer aid that only
+        // `swiftc -D DEBUG` builds keep, so the environment cannot steer a file write in the shipped app (SEC-19).
+        #if DEBUG
         let verifyDump = ProcessInfo.processInfo.environment["ARR_VERIFY_DUMP_PATH"]
+        #else
+        let verifyDump: String? = nil
+        #endif
         if let dumpPath = verifyDump, !dumpPath.isEmpty {
             window.orderBack(nil)
             scheduleVerifyDump(to: dumpPath)
@@ -478,18 +484,19 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             return
         }
 
-        let safeId = (itemId.isEmpty ? "media" : itemId).filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
-        let sockPath = "/tmp/mediahub-iina-\(safeId)-\(Int(Date().timeIntervalSince1970)).sock"
-        unlink(sockPath)
+        let safeId = String((itemId.isEmpty ? "media" : itemId).filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }.prefix(40))
+        // The socket lives in the per-user 0700 directory the daemon also uses (SEC-19); without it, no IPC.
+        let sockPath = mpvSocketDir().map { "\($0)/mediahub-iina-\(safeId)-\(Int(Date().timeIntervalSince1970)).sock" } ?? ""
+        if !sockPath.isEmpty { unlink(sockPath) }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
         proc.standardInput = FileHandle.nullDevice
-        var args = [
-            "--no-stdin",
-            "--mpv-input-ipc-server=\(sockPath)",
-            "--mpv-force-media-title=\(title)",
-        ]
+        var args = ["--no-stdin"]
+        if !sockPath.isEmpty {
+            args.append("--mpv-input-ipc-server=\(sockPath)")
+        }
+        args.append("--mpv-force-media-title=\(title)")
         if resumeSec > 5 {
             args.append("--mpv-start=\(resumeSec)")
         }
@@ -506,7 +513,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         }
 
         // If we have an itemId in MediaHub SQLite (or peer:<node>:<id>), watch mpv IPC socket every 3s for real-time two-way progress sync!
-        guard !itemId.isEmpty else { return }
+        guard !itemId.isEmpty, !sockPath.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async {
             var lastPos: Double = Double(resumeSec)
             var lastDur: Double = 0
@@ -590,6 +597,18 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             }
             unlink(sockPath)
         }
+    }
+
+    /// Per-user 0700 directory for mpv IPC sockets, /tmp/mediahub-<uid>, matching ipcSocketDir() in server/src/player.ts.
+    /// Returns nil when that path is not a real directory owned by this user (for example another account made it).
+    private func mpvSocketDir() -> String? {
+        let uid = getuid()
+        let dir = "/tmp/mediahub-\(uid)"
+        if mkdir(dir, 0o700) != 0 && errno != EEXIST { return nil }
+        var st = stat()
+        guard lstat(dir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else { return nil }
+        if (st.st_mode & 0o077) != 0 && chmod(dir, 0o700) != 0 { return nil }
+        return dir
     }
 
     private enum MpvNumberProbe {
