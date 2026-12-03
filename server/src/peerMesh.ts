@@ -389,10 +389,15 @@ export function streamLocalFileWithRange(req: Request, res: Response, targetPath
   res.setHeader('Content-Type', contentType);
   res.setHeader('Accept-Ranges', 'bytes');
 
-  // RFC 7233: a Range header we do not support (multiple ranges, another unit, or garbage) is ignored and the
-  // whole file is served with 200; a last-byte-pos past the end is clamped to the last byte.
-  const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
-  if (m && (m[1] !== '' || m[2] !== '')) {
+  // RFC 7233: a multi-range request (which we do not support) is ignored and the whole file is served with
+  // 200; a last-byte-pos past the end is clamped to the last byte. A malformed single range still gets 416.
+  const rangeSpec = range ? range.trim() : '';
+  const m = rangeSpec ? /^bytes=(\d*)-(\d*)$/.exec(rangeSpec) : null;
+  if ((rangeSpec && !m && !/^bytes=[^,]*,/i.test(rangeSpec)) || (m && m[1] === '' && m[2] === '')) {
+    res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+    return;
+  }
+  if (m) {
     let start: number;
     let end: number;
     if (m[1] === '' && m[2] !== '') {

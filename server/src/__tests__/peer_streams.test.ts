@@ -202,6 +202,11 @@ describe('COR-35 byte ranges: clamp an over-long end, ignore unsupported Range h
     assert.equal(r.status, 200);
     assert.equal(r.body.length, 20);
   });
+
+  it('keeps 416 for a malformed single range', async () => {
+    assert.equal((await get('bytes=abc-def')).status, 416);
+    assert.equal((await get('bytes=-')).status, 416);
+  });
 });
 
 describe('COR-7 stream errors never crash the daemon', () => {
