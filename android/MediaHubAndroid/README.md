@@ -19,6 +19,9 @@ Native Kotlin + Jetpack Compose + Jetpack Media3 (ExoPlayer + Jellyfin FFmpeg Au
 ```bash
 bash scripts/build-android.sh
 ```
+The script builds the **release** variant by default: signed, not debuggable, shrunk with R8 and limited to `arm64-v8a` (when running `./gradlew :app:assembleRelease` yourself, add `-Pmediahub.allAbis=true` to keep every ABI, for example for an x86_64 emulator). It signs with the key described in `~/.config/mediahub-android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`; never commit the keystore) and stops if that file is missing. `BUILD_VARIANT=debug bash scripts/build-android.sh` builds a debuggable development APK instead. Do not keep a debug build on a phone that holds a real device token: anyone with USB or adb access can read the token from a debuggable app.
+
+Upgrading from an earlier debug install: if that build was signed with the same keystore, the release APK installs over it and keeps your settings. If it was signed with the default Android debug key, `adb install` refuses the release APK; run `adb uninstall dev.mediahub.android` first, then provision the app again.
 On first launch, enter your Primary Hub Tailscale URL, Failover Hub Tailscale URL, and the device token, or place a one-time `~/.config/mediahub-android/provision.json` before running `scripts/build-android.sh` (ingested into Keystore-encrypted preferences and automatically deleted on launch).
 
 ### Device token

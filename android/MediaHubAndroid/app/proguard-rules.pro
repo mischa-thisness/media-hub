@@ -3,3 +3,8 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keepattributes *Annotation*
+# FFmpeg audio renderer: DefaultRenderersFactory loads it by reflection and it binds JNI methods.
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

@@ -43,7 +43,17 @@ android {
       }
     }
     release {
-      isMinifyEnabled = false
+      // Shipped build: not debuggable, R8-shrunk and resource-shrunk. scripts/build-android.sh builds this
+      // variant by default; BUILD_VARIANT=debug is for development only.
+      isDebuggable = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      // Pixel phones are arm64-v8a. Pass -Pmediahub.allAbis=true to keep every ABI (e.g. an x86_64 emulator).
+      if (project.findProperty("mediahub.allAbis")?.toString() != "true") {
+        ndk {
+          abiFilters += "arm64-v8a"
+        }
+      }
       if (keystorePropsFile.exists()) {
         signingConfig = signingConfigs.getByName("mediahub")
       }

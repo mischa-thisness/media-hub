@@ -29,12 +29,36 @@ if [[ ! -d "$SDK_DIR" ]]; then
   exit 1
 fi
 
+# release (default): signed, not debuggable, R8-shrunk. debug: debuggable development build only.
+BUILD_VARIANT="${BUILD_VARIANT:-release}"
+KEYSTORE_PROPS="$HOME/.config/mediahub-android/keystore.properties"
+case "$BUILD_VARIANT" in
+  release)
+    GRADLE_TASK=":app:assembleRelease"
+    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+    if [[ ! -f "$KEYSTORE_PROPS" ]]; then
+      echo "ERROR: release builds are signed with the key described in $KEYSTORE_PROPS" >&2
+      echo "       (storeFile, storePassword, keyAlias, keyPassword). Create it, or run" >&2
+      echo "       BUILD_VARIANT=debug bash scripts/build-android.sh for a debuggable development build." >&2
+      exit 1
+    fi
+    ;;
+  debug)
+    GRADLE_TASK=":app:assembleDebug"
+    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+    echo "WARNING: BUILD_VARIANT=debug builds a debuggable APK; anyone with USB/adb access can read the device token from it." >&2
+    ;;
+  *)
+    echo "ERROR: BUILD_VARIANT must be 'release' or 'debug' (got '$BUILD_VARIANT')." >&2
+    exit 1
+    ;;
+esac
+
 printf 'sdk.dir=%s\n' "$SDK_DIR" > "$ANDROID_DIR/local.properties"
 
-echo "==> Building MediaHub native Android APK (compileSdk 36, Media3 ExoPlayer + FFmpeg)..."
-(cd "$ANDROID_DIR" && ./gradlew :app:assembleDebug --no-daemon)
+echo "==> Building MediaHub native Android APK ($BUILD_VARIANT, compileSdk 36, Media3 ExoPlayer + FFmpeg)..."
+(cd "$ANDROID_DIR" && ./gradlew "$GRADLE_TASK" --no-daemon)
 
-APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 if [[ ! -f "$APK_PATH" ]]; then
   echo "ERROR: Expected APK not found at $APK_PATH" >&2
   exit 1
@@ -45,7 +69,12 @@ echo "==> Built APK: $APK_PATH"
 if [[ "${SKIP_INSTALL:-0}" != "1" ]] && [[ -x "$ADB_BIN" ]]; then
   if "$ADB_BIN" "${DEVICE_ARG[@]}" get-state >/dev/null 2>&1; then
     echo "==> Installing MediaHub onto connected Android device..."
-    "$ADB_BIN" "${DEVICE_ARG[@]}" install -r "$APK_PATH"
+    if ! "$ADB_BIN" "${DEVICE_ARG[@]}" install -r "$APK_PATH"; then
+      echo "ERROR: install failed. If the phone has a build signed with a different key (for example an" >&2
+      echo "       older debug build), remove it with 'adb uninstall dev.mediahub.android' and run this again." >&2
+      echo "       Uninstalling clears the app's saved Mesh settings; re-enter them or use provision.json." >&2
+      exit 1
+    fi
     PROVISION_FILE="$HOME/.config/mediahub-android/provision.json"
     if [[ -f "$PROVISION_FILE" ]]; then
       echo "==> Pushing one-time Mesh provisioning file (auto-encrypted & wiped on launch)..."
