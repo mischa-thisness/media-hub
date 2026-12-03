@@ -99,21 +99,49 @@ export const STREAM_MIME_BY_EXT: Record<string, string> = {
   '.ssa': 'text/plain; charset=utf-8',
 };
 
+/** What a relayed peer response is expected to be: a library file, a subtitle track or a thumbnail. */
+export type PeerRelayKind = 'file' | 'sub' | 'thumb';
+
+const SUBTITLE_MIMES = new Set(['text/vtt', 'application/x-subrip', 'text/plain']);
+
 /**
- * Content-Type for a byte stream relayed from a peer onto this hub's own origin. Only media, image (not SVG),
- * subtitle, PDF and EPUB types pass; anything else (text/html, SVG, XML, script) becomes application/octet-stream,
- * so a peer cannot get a page rendered on the hub origin, where it could read the local session secret the SPA
- * keeps in localStorage or have the desktop shell attach it to its requests (SEC-10).
+ * Content-Type for a byte stream relayed from a peer onto this hub's own origin, checked against the kind of
+ * response the route expects. Files pass only media, image (not SVG), subtitle, PDF and EPUB types; subtitles
+ * only subtitle types; thumbnails only raster images. Anything else (text/html, SVG, XML, script, or a type that
+ * does not fit the route) becomes application/octet-stream, so a peer cannot get a page rendered on the hub
+ * origin, where it could read the local session secret the SPA keeps in localStorage or have the desktop shell
+ * attach it to its requests (SEC-10, SEC-8).
  */
-export function safePeerContentType(raw: string | null | undefined): string {
+export function safePeerContentType(raw: string | null | undefined, kind: PeerRelayKind = 'file'): string {
   const value = String(raw || '').trim();
   const mime = value.split(';')[0].trim().toLowerCase();
   if (!mime) return 'application/octet-stream';
+  const rasterImage = /^image\/[\w.+-]+$/.test(mime) && !mime.includes('svg');
+  if (kind === 'thumb') return rasterImage ? value : 'application/octet-stream';
+  if (kind === 'sub') return SUBTITLE_MIMES.has(mime) ? value : 'application/octet-stream';
   if (/^(video|audio)\/[\w.+-]+$/.test(mime)) return value;
-  if (/^image\/[\w.+-]+$/.test(mime) && !mime.includes('svg')) return value;
+  if (rasterImage) return value;
   const known = new Set(Object.values(STREAM_MIME_BY_EXT).map((v) => v.split(';')[0].trim().toLowerCase()));
   if (known.has(mime) || mime === 'application/octet-stream') return value;
   return 'application/octet-stream';
+}
+
+/**
+ * Headers for bytes relayed from a peer: the checked Content-Type, nosniff, and a CSP sandbox so that even a
+ * response opened as a top-level page gets an opaque origin. PDFs are left without the sandbox because Chromium
+ * (Chrome, Edge, WebView2) refuses to show a PDF under a CSP sandbox; the forced type already keeps them PDFs.
+ */
+export function setPeerRelayHeaders(
+  res: { setHeader(name: string, value: string): unknown },
+  upstreamContentType: string | null | undefined,
+  kind: PeerRelayKind
+): void {
+  const contentType = safePeerContentType(upstreamContentType, kind);
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (contentType.split(';')[0].trim().toLowerCase() !== 'application/pdf') {
+    res.setHeader('Content-Security-Policy', 'sandbox');
+  }
 }
 
 export interface PeerRemoteItem {
@@ -3173,7 +3201,7 @@ export async function proxyPeerFileStream(req: Request, res: Response, peerName:
       const v = upstream.headers.get(h);
       if (v) res.setHeader(h, v);
     }
-    res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
+    setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'file');
     if (upstream.body) {
       const nodeStream = Readable.fromWeb(upstream.body as any);
       res.on('close', () => nodeStream.destroy());
@@ -3209,7 +3237,7 @@ export async function proxyPeerSubStream(
       10000
     );
     res.status(upstream.status);
-    res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
+    setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'sub');
     if (upstream.body) {
       Readable.fromWeb(upstream.body as any).pipe(res);
     } else {
@@ -3297,7 +3325,7 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
         const v = upstream.headers.get(h);
         if (v) res.setHeader(h, v);
       }
-      res.setHeader('Content-Type', safePeerContentType(upstream.headers.get('content-type')));
+      setPeerRelayHeaders(res, upstream.headers.get('content-type'), 'thumb');
       if (upstream.body) Readable.fromWeb(upstream.body as any).pipe(res);
       else res.end();
     } catch {

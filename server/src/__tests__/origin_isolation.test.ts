@@ -96,3 +96,48 @@ describe('Retro player origin isolation (SEC-5)', () => {
     assert.equal(/params\.get\('rom'\)/.test(page), false);
   });
 });
+
+describe('Peer-relayed bytes cannot become a page on the hub origin (SEC-8)', () => {
+  it('checks the relayed Content-Type against what the route expects', async () => {
+    const { safePeerContentType } = await import('../peerMesh.js');
+    assert.equal(safePeerContentType('image/webp', 'thumb'), 'image/webp');
+    assert.equal(safePeerContentType('video/mp4', 'thumb'), 'application/octet-stream');
+    assert.equal(safePeerContentType('application/pdf', 'thumb'), 'application/octet-stream');
+    assert.equal(safePeerContentType('image/svg+xml', 'thumb'), 'application/octet-stream');
+    assert.equal(safePeerContentType('text/vtt; charset=utf-8', 'sub'), 'text/vtt; charset=utf-8');
+    assert.equal(safePeerContentType('application/x-subrip; charset=utf-8', 'sub'), 'application/x-subrip; charset=utf-8');
+    assert.equal(safePeerContentType('text/html', 'sub'), 'application/octet-stream');
+    assert.equal(safePeerContentType('application/pdf', 'sub'), 'application/octet-stream');
+    assert.equal(safePeerContentType('application/pdf', 'file'), 'application/pdf');
+    assert.equal(safePeerContentType('text/html', 'file'), 'application/octet-stream');
+    assert.equal(safePeerContentType('image/png, text/html', 'thumb'), 'application/octet-stream');
+  });
+
+  it('sends nosniff and a CSP sandbox on relayed responses (not on PDFs, which Chromium will not show sandboxed)', async () => {
+    const { setPeerRelayHeaders } = await import('../peerMesh.js');
+    const relay = (ct: string | null, kind: 'file' | 'sub' | 'thumb') => {
+      const headers: Record<string, string> = {};
+      setPeerRelayHeaders({ setHeader: (k: string, v: string) => (headers[k] = v) }, ct, kind);
+      return headers;
+    };
+    const html = relay('text/html; charset=utf-8', 'file');
+    assert.equal(html['Content-Type'], 'application/octet-stream');
+    assert.equal(html['X-Content-Type-Options'], 'nosniff');
+    assert.equal(html['Content-Security-Policy'], 'sandbox');
+    assert.equal(relay('video/mp4', 'file')['Content-Security-Policy'], 'sandbox');
+    assert.equal(relay('image/jpeg', 'thumb')['Content-Security-Policy'], 'sandbox');
+    const pdf = relay('application/pdf', 'file');
+    assert.equal(pdf['Content-Type'], 'application/pdf');
+    assert.equal(pdf['X-Content-Type-Options'], 'nosniff');
+    assert.equal(pdf['Content-Security-Policy'], undefined);
+  });
+
+  it('every peer proxy route uses the relay headers instead of copying the upstream type', () => {
+    const src = read('server/src/peerMesh.ts');
+    for (const kind of ['file', 'sub', 'thumb']) {
+      assert.ok(src.includes(`setPeerRelayHeaders(res, upstream.headers.get('content-type'), '${kind}')`), kind);
+    }
+    assert.equal(/setHeader\('Content-Type', upstream\.headers/.test(src), false);
+    assert.equal(/setHeader\('Content-Type', safePeerContentType\(upstream/.test(src), false);
+  });
+});
