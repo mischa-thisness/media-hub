@@ -500,6 +500,54 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     assert.equal(rehydrated.completed, true);
   });
 
+  it('keeps the seeding torrent attached when the file cannot be moved to the trash (COR-33)', async () => {
+    const db = dbMod.getDb();
+    const movDir = path.join(MEDIA_DIR, 'Movies', 'Locked Film (2026)');
+    fs.mkdirSync(movDir, { recursive: true });
+    const movPath = path.join(movDir, 'Locked Film (2026).mkv');
+    const seedPath = path.join(DOWNLOADS_DIR, 'tor', 'Locked.Film.2026.mkv');
+    fs.writeFileSync(movPath, 'LOCKED-VIDEO-BYTES');
+    fs.linkSync(movPath, seedPath);
+    mockTorrents.push({
+      id: 43,
+      name: 'Locked.Film.2026',
+      status: 6,
+      percentDone: 1,
+      downloadDir: path.join(DOWNLOADS_DIR, 'tor'),
+      files: [{ name: 'Locked.Film.2026.mkv', length: 18 }],
+    });
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, duration_sec, added_at, enriched)
+       VALUES ('mov_locked_1', 'movie', 'Locked Film', 'locked film', '2026', 778899, ?, 18, 5400, 1000, 1)`
+    ).run(movPath);
+
+    // Every trash move fails: the test trash folder sits below a regular file.
+    const blocker = path.join(TEST_ROOT, 'trash-blocker');
+    fs.writeFileSync(blocker, 'x');
+    const savedTrash = process.env.MEDIAHUB_TRASH_DIR;
+    process.env.MEDIAHUB_TRASH_DIR = path.join(blocker, 'trash');
+    transActions = [];
+    try {
+      const remRes = await rawReq({
+        port: mainPort,
+        method: 'POST',
+        reqPath: '/api/hub/library/remove-files',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId: 'mov_locked_1', keepWatched: true, scope: 'local' }),
+      });
+      const body = JSON.parse(remRes.body);
+      assert.equal(body.ok, false, remRes.body);
+      assert.equal(fs.existsSync(movPath), true, 'file stays on disk');
+      assert.equal(fs.existsSync(seedPath), true, 'seed copy stays on disk');
+      assert.equal(transActions.some((a) => a.startsWith('torrent-remove')), false, 'torrent is not detached');
+      const row = dbMod.getMediaById('mov_locked_1');
+      assert.equal(row?.filesRemoved, false, 'row is not archived');
+    } finally {
+      process.env.MEDIAHUB_TRASH_DIR = savedTrash;
+      mockTorrents = mockTorrents.filter((t) => t.id !== 43);
+    }
+  });
+
   it('propagates file removal bidirectionally across Peer Mesh (Win <-> Mac), keeps watched locally, and blocks adult over mesh', async () => {
     mockPeerRemoveCalls = [];
     mockPeerCatalogItems = [

@@ -26,7 +26,7 @@ import {
   moveToTrash,
   trashPath,
 } from './platform.js';
-import { detachMatchingTransmissionTorrents } from './torrentClient.js';
+import { detachTransmissionTorrents, findMatchingTransmissionTorrents, type MatchedTransmissionTorrent } from './torrentClient.js';
 import { formatBytes, getVault } from './vault.js';
 
 const TRASH_NAME = IS_WINDOWS ? 'Recycle Bin' : IS_MAC ? 'macOS Trash' : 'Trash';
@@ -353,39 +353,33 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
     }
   }
 
-  // 1. Detach matching active Transmission seeds & collect their Downloads/tor clone/hardlink copies
+  // 1. Find the Transmission torrents that seed exactly these files (read-only; files must still be on disk).
+  //    They are detached only after their files were trashed (COR-33), so a failed trash leaves them managed.
+  let seedTorrents: MatchedTransmissionTorrent[] = [];
   if (primaryRealFiles.length > 0) {
     try {
-      const detached = await detachMatchingTransmissionTorrents(primaryRealFiles);
-      for (const t of detached.removedTorrents) {
-        result.trashedTorrents.push(t.name);
-      }
-      for (const sp of detached.seedPathsToTrash) {
-        if (isPathInside(sp, DOWNLOADS_ROOT) && !isProtectedDir(sp, protectedDirs)) {
-          allFilePathsToTrash.push(sp);
-        }
-      }
+      seedTorrents = await findMatchingTransmissionTorrents(primaryRealFiles);
     } catch {
       // Transmission offline or unreachable — proceed safely with file removal
     }
   }
 
-  // 2. Move collected files (and any seed folders) safely to OS Trash / Recycle Bin
+  // 2. Move collected files safely to OS Trash / Recycle Bin
   const seenTrash = new Set<string>();
   const successfullyTrashedPrimary = new Set<string>();
   const failedPrimary = new Set<string>();
   const normKey = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
 
-  for (const rawTarget of allFilePathsToTrash) {
+  const trashOne = async (rawTarget: string) => {
     const resolved = path.resolve(rawTarget);
     const nk = normKey(resolved);
-    if (seenTrash.has(nk)) continue;
+    if (seenTrash.has(nk)) return;
     seenTrash.add(nk);
 
-    if (isProtectedDir(resolved, protectedDirs)) continue;
+    if (isProtectedDir(resolved, protectedDirs)) return;
     if (!fs.existsSync(resolved)) {
       successfullyTrashedPrimary.add(nk);
-      continue;
+      return;
     }
 
     let targetBytes = 0;
@@ -406,6 +400,29 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
       result.errors.push(
         `Could not move "${path.basename(resolved)}" to ${TRASH_NAME}${trashed.reason ? ` (${trashed.reason})` : ''}; it was not deleted`
       );
+    }
+  };
+
+  for (const rawTarget of allFilePathsToTrash) {
+    await trashOne(rawTarget);
+  }
+
+  // 2b. Detach only the torrents whose files all left the library, then trash their Downloads/tor seed copies
+  const detachable = seedTorrents.filter(
+    (t) => t.matchedFiles.length > 0 && t.matchedFiles.every((f) => successfullyTrashedPrimary.has(normKey(f)))
+  );
+  if (detachable.length > 0) {
+    let detached: MatchedTransmissionTorrent[] = [];
+    try {
+      detached = await detachTransmissionTorrents(detachable);
+    } catch {
+      detached = [];
+    }
+    for (const t of detached) {
+      result.trashedTorrents.push(t.name);
+      if (t.seedPath && isPathInside(t.seedPath, DOWNLOADS_ROOT) && !isProtectedDir(t.seedPath, protectedDirs)) {
+        await trashOne(t.seedPath);
+      }
     }
   }
 

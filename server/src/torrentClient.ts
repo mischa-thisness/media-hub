@@ -490,35 +490,38 @@ export async function syncTrackersToTorrentClients(lines: string[]): Promise<voi
   await transmissionRpc('session-set', { 'default-trackers': joinedBlank }).catch(() => {});
 }
 
+/** A Transmission torrent whose real media files all belong to a set of library files about to be removed. */
+export interface MatchedTransmissionTorrent {
+  id: number;
+  name: string;
+  /** The given removal files (as passed in) this torrent's media files matched; it depends on all of them. */
+  matchedFiles: string[];
+  /** Top-level file or folder of the torrent inside Downloads/tor (its seed copy), if any. */
+  seedPath: string | null;
+}
+
 /**
- * When removing finished library files, find any Transmission torrents whose primary
- * media files ALL belong to the removed set (by exact path, NTFS/APFS inode/hardlink,
- * or identical file size + basename for APFS zero-copy clones), stop & remove them
- * from Transmission (without bypassing Recycle Bin), and return their download paths
- * so the caller can move them safely to OS Trash / Recycle Bin.
+ * Read-only: find the Transmission torrents whose primary media files ALL belong to `removedFiles` (by exact
+ * path, NTFS/APFS inode/hardlink, or identical size for APFS zero-copy clones). Must run while the files are
+ * still on disk. Nothing is changed in Transmission; see detachTransmissionTorrents.
  */
-export async function detachMatchingTransmissionTorrents(removedFiles: string[]): Promise<{
-  removedTorrents: Array<{ id: number; name: string }>;
-  seedPathsToTrash: string[];
-}> {
-  if (removedFiles.length === 0) {
-    return { removedTorrents: [], seedPathsToTrash: [] };
-  }
+export async function findMatchingTransmissionTorrents(removedFiles: string[]): Promise<MatchedTransmissionTorrent[]> {
+  if (removedFiles.length === 0) return [];
 
   const normPath = (p: string) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
-  const targetPaths = new Set<string>();
-  const targetInodes = new Set<string>();
-  const targetSizes = new Set<number>();
+  const targetPaths = new Map<string, string>();
+  const targetInodes = new Map<string, string>();
+  const targetSizes = new Map<number, string[]>();
 
   for (const fp of removedFiles) {
     if (!fp) continue;
     const resolved = path.resolve(fp);
-    targetPaths.add(normPath(resolved));
+    targetPaths.set(normPath(resolved), fp);
     try {
       const st = fs.statSync(resolved);
       if (st.isFile()) {
-        if (st.ino) targetInodes.add(`${st.dev}:${st.ino}`);
-        if (st.size >= 25 * 1024 * 1024) targetSizes.add(st.size);
+        if (st.ino) targetInodes.set(`${st.dev}:${st.ino}`, fp);
+        if (st.size >= 25 * 1024 * 1024) targetSizes.set(st.size, [...(targetSizes.get(st.size) ?? []), fp]);
       }
     } catch {
       // ignore missing file
@@ -532,11 +535,10 @@ export async function detachMatchingTransmissionTorrents(removedFiles: string[])
     });
     torrents = Array.isArray(res?.arguments?.torrents) ? res.arguments.torrents : [];
   } catch {
-    return { removedTorrents: [], seedPathsToTrash: [] };
+    return [];
   }
 
-  const removedTorrents: Array<{ id: number; name: string }> = [];
-  const seedPathsToTrash: string[] = [];
+  const matches: MatchedTransmissionTorrent[] = [];
 
   for (const t of torrents) {
     const dir = String(t.downloadDir || '');
@@ -560,21 +562,27 @@ export async function detachMatchingTransmissionTorrents(removedFiles: string[])
     if (mediaEntries.length === 0) continue;
 
     let matchedCount = 0;
+    const matchedFiles = new Set<string>();
     for (const mf of mediaEntries) {
       const full = path.resolve(path.join(dir, String(mf.name || '')));
-      if (targetPaths.has(normPath(full))) {
+      const byPath = targetPaths.get(normPath(full));
+      if (byPath) {
         matchedCount++;
+        matchedFiles.add(byPath);
         continue;
       }
       try {
         const st = fs.statSync(full);
-        if (st.ino && targetInodes.has(`${st.dev}:${st.ino}`)) {
+        const byInode = st.ino ? targetInodes.get(`${st.dev}:${st.ino}`) : undefined;
+        if (byInode) {
           matchedCount++;
+          matchedFiles.add(byInode);
           continue;
         }
         // APFS copy-on-write clones have distinct inodes but identical exact byte length (>25MB)
         if (st.isFile() && st.size >= 25 * 1024 * 1024 && targetSizes.has(st.size)) {
           matchedCount++;
+          for (const f of targetSizes.get(st.size) ?? []) matchedFiles.add(f);
           continue;
         }
       } catch {
@@ -586,23 +594,45 @@ export async function detachMatchingTransmissionTorrents(removedFiles: string[])
     if (matchedCount === mediaEntries.length) {
       const tid = Number(t.id);
       if (!Number.isFinite(tid)) continue;
-      try {
-        await transmissionRpc('torrent-remove', { ids: [tid], 'delete-local-data': false });
-        removedTorrents.push({ id: tid, name: String(t.name || `Torrent ${tid}`) });
-
-        // Queue top-level torrent file or folder inside DOWNLOADS_TOR for recoverable OS Trash
-        const firstRel = String(files[0].name || '').replace(/\\/g, '/').split('/')[0];
-        if (firstRel) {
-          const topTarget = path.resolve(path.join(dir, firstRel));
-          if (fs.existsSync(topTarget) && isPathInside(topTarget, DOWNLOADS_TOR)) {
-            seedPathsToTrash.push(topTarget);
-          }
-        }
-      } catch {
-        // ignore RPC failure
+      // The top-level torrent file or folder inside DOWNLOADS_TOR goes to the recoverable OS Trash after detaching
+      let seedPath: string | null = null;
+      const firstRel = String(files[0].name || '').replace(/\\/g, '/').split('/')[0];
+      if (firstRel) {
+        const topTarget = path.resolve(path.join(dir, firstRel));
+        if (fs.existsSync(topTarget) && isPathInside(topTarget, DOWNLOADS_TOR)) seedPath = topTarget;
       }
+      matches.push({ id: tid, name: String(t.name || `Torrent ${tid}`), matchedFiles: Array.from(matchedFiles), seedPath });
     }
   }
 
-  return { removedTorrents, seedPathsToTrash };
+  return matches;
+}
+
+/** Remove these torrents from Transmission (never their data); returns the ones that were removed. */
+export async function detachTransmissionTorrents(matches: MatchedTransmissionTorrent[]): Promise<MatchedTransmissionTorrent[]> {
+  const removed: MatchedTransmissionTorrent[] = [];
+  for (const m of matches) {
+    try {
+      await transmissionRpc('torrent-remove', { ids: [m.id], 'delete-local-data': false });
+      removed.push(m);
+    } catch {
+      // ignore RPC failure: the torrent stays managed and its seed copy is not trashed
+    }
+  }
+  return removed;
+}
+
+/**
+ * Find and detach in one step (see findMatchingTransmissionTorrents). Callers that trash files should find
+ * first, trash, and detach only the torrents whose files were all trashed (COR-33), as mediaRemoval does.
+ */
+export async function detachMatchingTransmissionTorrents(removedFiles: string[]): Promise<{
+  removedTorrents: Array<{ id: number; name: string }>;
+  seedPathsToTrash: string[];
+}> {
+  const removed = await detachTransmissionTorrents(await findMatchingTransmissionTorrents(removedFiles));
+  return {
+    removedTorrents: removed.map((m) => ({ id: m.id, name: m.name })),
+    seedPathsToTrash: removed.flatMap((m) => (m.seedPath ? [m.seedPath] : [])),
+  };
 }
