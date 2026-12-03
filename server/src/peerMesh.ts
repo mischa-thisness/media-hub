@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { Router, type Request, type Response } from 'express';
 import type { StatementSync } from 'node:sqlite';
 import {
@@ -67,6 +68,7 @@ import {
   type RemovalMode,
 } from './removalApprovals.js';
 import { classifyGameFile, scanAllLibraries } from './scanner.js';
+import { createIdleAbort, progressTap } from './streamUtil.js';
 import { getTorrentClientsStatus, getUnifiedDownloads, queueTorrent } from './torrentClient.js';
 import { exportTorrentIndexDelta, isAdultReleaseTitle, mergePeerTorrentIndexRows } from './torrentIndex.js';
 import { getLocalLanIpv4s, getTvLanPort } from './tvPairing.js';
@@ -2623,6 +2625,106 @@ function sanitizeRelSubpath(rel: string, fallbackName: string): string {
   return clean || 'media.bin';
 }
 
+/** A pull is aborted only when the peer sends nothing for this long, never for simply taking a while. */
+export const PULL_IDLE_TIMEOUT_MS = 60_000;
+const PULL_MAX_ATTEMPTS = 5;
+const PULL_FATAL_FS_CODES = new Set(['ENOSPC', 'EDQUOT', 'EACCES', 'EPERM', 'EROFS']);
+
+class PullFatalError extends Error {}
+
+function updatePullPct(job: PullTransferJob): void {
+  if (job.totalBytes > 0) job.pct = Math.min(99, Math.round((job.bytesDone / job.totalBytes) * 100));
+}
+
+/**
+ * Streams a peer's file into `tmpPath` with write backpressure (stream.pipeline) and an inactivity timeout
+ * instead of a cap on the whole transfer. A dropped or stalled connection resumes from the bytes already
+ * on disk with a Range request; a peer that ignores Range (HTTP 200) restarts the file from zero. Disk
+ * errors (disk full, permission) and HTTP 4xx answers are not retried.
+ */
+export async function downloadPeerFileResumable(
+  peer: PeerNodeConfig,
+  remoteId: string,
+  tmpPath: string,
+  job: PullTransferJob,
+  opts: { idleTimeoutMs?: number; maxAttempts?: number; retryDelayMs?: number } = {}
+): Promise<void> {
+  const idleMs = opts.idleTimeoutMs ?? PULL_IDLE_TIMEOUT_MS;
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? PULL_MAX_ATTEMPTS);
+  const baseDelay = opts.retryDelayMs ?? 2000;
+  const reqPath = `/api/hub/peer/remote/file/${encodeURIComponent(remoteId)}`;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, Math.min(30_000, baseDelay * 2 ** (attempt - 1))));
+    // Resume from what actually reached the disk, not from what passed through the progress counter.
+    let resumeFrom = 0;
+    try {
+      resumeFrom = fs.statSync(tmpPath).size;
+    } catch {}
+    job.bytesDone = resumeFrom;
+    updatePullPct(job);
+
+    const idle = createIdleAbort(idleMs);
+    try {
+      const headers: Record<string, string> = {};
+      if (resumeFrom > 0) headers['Range'] = `bytes=${resumeFrom}-`;
+      const resp = await peerFetch(peer, reqPath, { method: 'GET', headers, signal: idle.signal });
+
+      if (resumeFrom > 0 && resp.status === 416 && job.totalBytes > 0 && resumeFrom >= job.totalBytes) {
+        await resp.body?.cancel().catch(() => {});
+        return; // everything already arrived before the connection dropped
+      }
+      if (!resp.ok || !resp.body) {
+        await resp.body?.cancel().catch(() => {});
+        const msg = `Peer stream returned HTTP ${resp.status}`;
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+          throw new PullFatalError(msg);
+        }
+        throw new Error(msg);
+      }
+
+      let append = false;
+      if (resumeFrom > 0 && resp.status === 206) {
+        const m = /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(resp.headers.get('content-range') || '');
+        if (!m || Number(m[1]) !== resumeFrom) {
+          await resp.body.cancel().catch(() => {});
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+          throw new Error('Peer answered the resume request with an unexpected range');
+        }
+        if (m[2] !== '*') job.totalBytes = Number(m[2]);
+        append = true;
+      } else {
+        job.bytesDone = 0;
+        const lenHdr = Number(resp.headers.get('content-length') || 0);
+        if (lenHdr > 0) job.totalBytes = lenHdr;
+      }
+
+      await pipeline(
+        Readable.fromWeb(resp.body as any),
+        progressTap((chunk) => {
+          idle.touch();
+          job.bytesDone += chunk.length;
+          updatePullPct(job);
+        }),
+        fs.createWriteStream(tmpPath, { flags: append ? 'a' : 'w' })
+      );
+      if (job.totalBytes > 0 && job.bytesDone < job.totalBytes) {
+        throw new Error(`Peer stream ended early (${job.bytesDone} of ${job.totalBytes} bytes)`);
+      }
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      if (err instanceof PullFatalError || PULL_FATAL_FS_CODES.has(String(err?.code || ''))) throw err;
+    } finally {
+      idle.clear();
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Pull transfer failed');
+}
+
 async function startPullTransfer(peerName: string, remoteId: string): Promise<PullTransferJob> {
   const peer = getPeerConfig(peerName);
   if (!peer) throw new Error(`Unknown peer "${peerName}"`);
@@ -2678,40 +2780,7 @@ async function startPullTransfer(peerName: string, remoteId: string): Promise<Pu
     const tmpPath = `${destPath}.mediahub-pull.part`;
     try {
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
-      const resp = await peerFetch(
-        peer,
-        `/api/hub/peer/remote/file/${encodeURIComponent(remoteId)}`,
-        { method: 'GET' },
-        60 * 60_000
-      );
-      if (!resp.ok || !resp.body) {
-        throw new Error(`Peer stream returned HTTP ${resp.status}`);
-      }
-      const lenHdr = Number(resp.headers.get('content-length') || 0);
-      if (lenHdr > 0) job.totalBytes = lenHdr;
-
-      const out = fs.createWriteStream(tmpPath);
-      const reader = resp.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            out.write(Buffer.from(value));
-            job.bytesDone += value.byteLength;
-            if (job.totalBytes > 0) {
-              job.pct = Math.min(99, Math.round((job.bytesDone / job.totalBytes) * 100));
-            }
-          }
-        }
-      } finally {
-        await new Promise<void>((resolve, reject) => {
-          out.on('finish', resolve);
-          out.on('error', reject);
-          out.end();
-        });
-      }
-
+      await downloadPeerFileResumable(peer, remoteId, tmpPath, job);
       fs.renameSync(tmpPath, destPath);
 
       // Also pull external sidecar subtitles so local playback has identical subtitles!
