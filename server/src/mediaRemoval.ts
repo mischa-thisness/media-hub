@@ -546,3 +546,56 @@ export async function removeLocalMediaFiles(req: LocalRemovalRequest): Promise<L
 
   return result;
 }
+
+export interface ForgetArchivedResult {
+  /** Archived rows deleted (containers count once). */
+  forgotten: number;
+  /** Matches left alone because they (or one of their tracks / episodes) still have files on disk. */
+  keptPlayable: number;
+  /** A key-only request for a category whose key can collide (COR-10): nothing was matched. */
+  ambiguous: boolean;
+  titles: string[];
+}
+
+function isFullyArchived(item: any): boolean {
+  if (!item || !item.filesRemoved) return false;
+  if (item.category === 'tv_show' || item.category === 'music_album') {
+    return listChildren(item.id).every((c) => !c || Boolean(c.filesRemoved));
+  }
+  return true;
+}
+
+/**
+ * "Forget" an archived item (COR-21): a metadata-only purge. It deletes library rows that have no files left
+ * and never trashes anything, never creates a removal tombstone and never touches a row that is playable
+ * (one whose files came back, or a container with a playable child). Matching is by exact id, or by canonical
+ * key only for movies and TV, whose key identifies one title (COR-10).
+ */
+export function forgetLocalArchivedItems(req: { itemId?: string; canonicalKey?: string; category?: string }): ForgetArchivedResult {
+  const out: ForgetArchivedResult = { forgotten: 0, keptPlayable: 0, ambiguous: false, titles: [] };
+  let matches: any[];
+  if (req.itemId) {
+    matches = findLocalItemsMatchingRequest({ itemId: req.itemId });
+  } else {
+    const key = String(req.canonicalKey || '').trim();
+    const category = String(req.category || '').trim();
+    if (!key || !category) return out;
+    if (!canRemoveAcrossMeshByKey(category)) {
+      out.ambiguous = true;
+      return out;
+    }
+    matches = findLocalItemsMatchingRequest({ canonicalKey: key, category }).filter((m) => m.category === category);
+  }
+  for (const m of matches) {
+    if (!m || m.category === 'adult') continue;
+    if (!isFullyArchived(m)) {
+      out.keptPlayable++;
+      continue;
+    }
+    if (purgeMediaItemRecord(m.id)) {
+      out.forgotten++;
+      out.titles.push(String(m.title || ''));
+    }
+  }
+  return out;
+}

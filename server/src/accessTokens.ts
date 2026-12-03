@@ -376,7 +376,7 @@ export function requiredPeerRemoteScope(method: string | undefined, reqPath: str
   if (isReadMethod(method)) return 'peer:read';
   if (String(method).toUpperCase() !== 'POST') return null;
   const sub = p.slice(PEER_REMOTE_PREFIX.length);
-  if (sub === '/remove-files') return 'peer:remove';
+  if (sub === '/remove-files' || sub === '/forget-archived') return 'peer:remove';
   if (sub === '/download') return 'peer:download';
   if (PEER_SYNC_WRITES.has(sub)) return 'peer:sync';
   return null;

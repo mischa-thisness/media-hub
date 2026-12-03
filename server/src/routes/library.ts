@@ -15,6 +15,7 @@ import {
 import { emitHubEvent } from '../events.js';
 import {
   fetchRemoteEbookChapters,
+  forgetArchivedAcrossMesh,
   getFederatedItemAndChildren,
   getFederatedShowEpisodes,
   mergeFederatedLibraryByCategories,
@@ -225,7 +226,7 @@ libraryRouter.post('/remove-files', async (req, res) => {
   }
 });
 
-// Forget an already-archived (file-less) item from Library catalog completely (also across mesh)
+// Forget an already-archived (file-less) item from Library catalog completely (also its archived rows on peers)
 libraryRouter.delete('/item/:id', async (req, res) => {
   const idStr = String(req.params.id || '').trim();
   if (!idStr) return res.status(400).json({ ok: false, error: 'Missing item id' });
@@ -236,13 +237,10 @@ libraryRouter.delete('/item/:id', async (req, res) => {
   }
   try {
     if (parsePeerItemId(idStr)) {
-      const r = await removeFilesAcrossMesh({
-        itemId: idStr,
-        keepWatched: false,
-        scope: 'mesh',
-        source: 'manual',
-      });
-      return res.json({ ...r, ok: true });
+      // COR-21: metadata only. Never a file removal or a tombstone, so no peer copy can be trashed by a forget.
+      const r = await forgetArchivedAcrossMesh(idStr);
+      if (!r.ok) return res.status(r.statusCode || 400).json(r);
+      return res.json(r);
     }
     const purged = purgeMediaItemRecord(idStr);
     emitHubEvent('library', { action: 'forget_archived', itemId: idStr, title: fed.item.title });

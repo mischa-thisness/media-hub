@@ -218,6 +218,7 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.equal(peerScope('POST', '/api/hub/peer/remote/torrent-index'), 'peer:sync');
     assert.equal(peerScope('POST', '/api/hub/peer/remote/playlists'), 'peer:sync');
     assert.equal(peerScope('POST', '/api/hub/peer/remote/remove-files'), 'peer:remove');
+    assert.equal(peerScope('POST', '/api/hub/peer/remote/forget-archived'), 'peer:remove');
     assert.equal(peerScope('POST', '/api/hub/peer/remote/Remove-Files/'), 'peer:remove');
     assert.equal(peerScope('POST', '/api/hub/peer/remote/remove%2Dfiles'), 'peer:remove');
     assert.equal(peerScope('POST', '/api/hub/peer/remote/download'), 'peer:download');
@@ -685,6 +686,52 @@ describe('MediaHub per-device access tokens, scopes, signed requests & removal a
     assert.equal(fs.existsSync(albumFiles.alb_cor10_a), false);
     assert.equal(fs.existsSync(albumFiles.alb_cor10_b), true);
     assert.equal(dbMod.getMediaById('alb_cor10_b_t1')?.filesRemoved, false);
+  });
+
+  it('COR-21: /remote/forget-archived only deletes archived rows, never files, and queues nothing', async () => {
+    const now = Date.now();
+    const db = dbMod.getDb();
+    const realFile = insertMovie('mov_cor21_real', 'Forget Real', 880021, now - 60_000);
+    db.prepare(
+      `INSERT INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, added_at, archived_at)
+       VALUES ('mov_cor21_arch', 'movie', 'Forget Real', 'forget real', '2026', 880021, 'archived://tmdb:movie:880021', ?, ?)`
+    ).run(now - 120_000, now - 30_000);
+    // archived stubs have no stored key yet; ensureCanonicalKeys fills it like the scanner does
+    dbMod.ensureCanonicalKeys();
+    const pendingBefore = (await pendingRequests()).length;
+
+    // By key: the archived stub goes, the playable copy (and its file) stays
+    const byKey = await signedPost(peerToken, '/api/hub/peer/remote/forget-archived', {
+      canonicalKey: 'tmdb:movie:880021',
+      category: 'movie',
+    });
+    assert.equal(byKey.status, 200);
+    const out = JSON.parse(byKey.body);
+    assert.equal(out.forgotten, 1);
+    assert.equal(out.keptPlayable, 1);
+    assert.equal(dbMod.getMediaById('mov_cor21_arch'), null);
+    assert.ok(dbMod.getMediaById('mov_cor21_real'));
+    assert.equal(fs.existsSync(realFile), true);
+
+    // By exact id on a playable row: refused (kept), file untouched
+    const byId = await signedPost(peerToken, '/api/hub/peer/remote/forget-archived', { remoteId: 'mov_cor21_real' });
+    assert.equal(byId.status, 200);
+    assert.equal(JSON.parse(byId.body).forgotten, 0);
+    assert.equal(fs.existsSync(realFile), true);
+
+    // A key for a category whose key can collide is refused
+    const album = await signedPost(peerToken, '/api/hub/peer/remote/forget-archived', {
+      canonicalKey: 'title:music_album:greatest hits:2004',
+      category: 'music_album',
+    });
+    assert.equal(album.status, 409);
+    assert.ok(dbMod.getMediaById('alb_cor10_b'));
+
+    assert.equal((await pendingRequests()).length, pendingBefore);
+    assert.equal(dbMod.listPeerTombstones(0).some((t) => t.canonicalKey === 'tmdb:movie:880021'), false);
+    // A token without peer:remove cannot use it
+    const denied = await signedPost(syncOnlyPeerToken, '/api/hub/peer/remote/forget-archived', { remoteId: 'mov_cor21_real' });
+    assert.equal(denied.status, 403);
   });
 
   it('records the acting identity for every state-changing request without logging token values', async () => {

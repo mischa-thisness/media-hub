@@ -77,6 +77,7 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
   let mockPeerServer: http.Server;
   let mockPeerPort = 0;
   let mockPeerRemoveCalls: any[] = [];
+  let mockPeerForgetCalls: any[] = [];
   let mockPeerCatalogItems: any[] = [];
   let mockPeerPlaybackCalls: Array<{ path: string; body: any }> = [];
   let mockPeerIsLegacy = false;
@@ -179,6 +180,13 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
               items: mockPeerCatalogItems,
             })
           );
+          return;
+        }
+        if (u === '/api/hub/peer/remote/forget-archived') {
+          const parsed = body ? JSON.parse(body) : {};
+          mockPeerForgetCalls.push(parsed);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, nodeName: 'remote-mac', nodeLabel: 'MacBook Pro', forgotten: 1, keptPlayable: 0 }));
           return;
         }
         if (u === '/api/hub/peer/remote/remove-files') {
@@ -719,6 +727,78 @@ describe('MediaHub Transmission-Only, Watched-Archive & Peer-Mesh Removal Suite'
     });
     assert.equal(adultPeerDel.status, 400);
     assert.ok(dbMod.getMediaById('adult_peer_1'));
+  });
+
+  it('COR-21: forgetting an archived peer item is metadata-only (no removal request, no tombstone, no file trashed)', async () => {
+    mockPeerRemoveCalls = [];
+    mockPeerForgetCalls = [];
+    const now = Date.now();
+    const db = dbMod.getDb();
+    // This hub holds a real, playable copy of the same movie and an archived stub with the same key
+    const keepFile = path.join(MEDIA_DIR, 'Movies', 'Forget Me Film (2025).mkv');
+    fs.writeFileSync(keepFile, 'REAL-COPY-BYTES');
+    db.prepare(
+      `INSERT OR REPLACE INTO media_items (id, category, title, sort_title, year, tmdb_id, file_path, size_bytes, mtime_ms, added_at, enriched)
+       VALUES ('mov_forget_real', 'movie', 'Forget Me Film', 'forget me film', '2025', 445577, ?, 15, ?, ?, 1)`
+    ).run(keepFile, now - 600_000, now - 600_000);
+    const archivedItem = (id: string, category: string, title: string, tmdbId: number | null) => ({
+      id,
+      category,
+      parentId: null,
+      title,
+      subtitle: '',
+      year: '2025',
+      overview: '',
+      rating: null,
+      genres: [],
+      cast: [],
+      seasonNum: null,
+      episodeNum: null,
+      tmdbId,
+      poster: null,
+      backdrop: null,
+      sizeBytes: 0,
+      durationSec: 0,
+      subtitles: [],
+      extra: {},
+      addedAt: now - 900_000,
+      archivedAt: now - 300_000,
+      filesRemoved: true,
+      completed: true,
+    });
+    mockPeerCatalogItems = [
+      archivedItem('mac_mov_arch', 'movie', 'Forget Me Film', 445577),
+      archivedItem('mac_alb_arch', 'music_album', 'Greatest Hits', null),
+    ];
+    // The previous test left a background catalog refresh running; the second call fetches the new catalog
+    await peerMod.refreshAllPeersCatalog();
+    await peerMod.refreshAllPeersCatalog();
+    assert.equal(peerMod.getFederatedItemAndChildren('peer:remote-mac:mac_mov_arch')?.item.filesRemoved, true);
+
+    const del = await rawReq({ port: mainPort, method: 'DELETE', reqPath: '/api/hub/library/item/peer%3Aremote-mac%3Amac_mov_arch' });
+    assert.equal(del.status, 200);
+    const out = JSON.parse(del.body);
+    assert.equal(out.ok, true);
+    assert.equal(mockPeerRemoveCalls.length, 0);
+    const ownerCall = mockPeerForgetCalls.find((c) => c.remoteId === 'mac_mov_arch');
+    assert.ok(ownerCall);
+    assert.equal(ownerCall.canonicalKey, 'tmdb:movie:445577');
+    assert.ok(out.peers.some((p: any) => p.name === 'remote-mac' && p.status === 'forgotten'));
+    // The playable local copy and its file are untouched, and nothing was queued for removal anywhere
+    assert.equal(fs.existsSync(keepFile), true);
+    assert.equal(dbMod.getMediaById('mov_forget_real')?.filesRemoved, false);
+    assert.equal(dbMod.listPeerTombstones(0).some((t) => t.canonicalKey === 'tmdb:movie:445577'), false);
+    assert.equal(peerMod.getFederatedItemAndChildren('peer:remote-mac:mac_mov_arch'), null);
+
+    // A music album is forgotten by exact id on its own hub only: no key, no other peer
+    mockPeerForgetCalls = [];
+    const delAlbum = await rawReq({ port: mainPort, method: 'DELETE', reqPath: '/api/hub/library/item/peer%3Aremote-mac%3Amac_alb_arch' });
+    assert.equal(delAlbum.status, 200);
+    assert.equal(mockPeerForgetCalls.length, 1);
+    assert.equal(mockPeerForgetCalls[0].remoteId, 'mac_alb_arch');
+    assert.equal(mockPeerForgetCalls[0].canonicalKey, undefined);
+    assert.equal(mockPeerRemoveCalls.length, 0);
+    assert.equal(dbMod.listPeerTombstones(0).some((t) => t.category === 'music_album'), false);
   });
 
   it('queues delayed offline CRDT tombstones for local approval, then removes older files while protecting newer re-downloads', async () => {

@@ -49,6 +49,7 @@ import { emitHubEvent } from './events.js';
 import { isLocalRequest } from './locality.js';
 import {
   canRemoveAcrossMeshByKey,
+  forgetLocalArchivedItems,
   removeLocalMediaFiles,
   type LocalRemovalRequest,
   type LocalRemovalResult,
@@ -3194,6 +3195,123 @@ export async function removeFilesAcrossMesh(opts: {
   };
 }
 
+export interface ForgetArchivedNodeReport {
+  name: string;
+  label: string;
+  status: 'forgotten' | 'not_present' | 'kept_playable' | 'error' | 'offline';
+  forgotten: number;
+  error?: string;
+}
+
+export interface ForgetArchivedMeshResult {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  itemId: string;
+  title: string;
+  category: string;
+  localForgotten: number;
+  peers: ForgetArchivedNodeReport[];
+}
+
+/**
+ * "Forget" a file-less (archived) peer item (COR-21). Metadata only: the owning peer deletes that exact
+ * archived row, and for movies and TV this hub and the other peers delete their archived rows with the same
+ * canonical key. No file is trashed, no removal request is queued and no tombstone is written, so a peer that
+ * was offline, or holds a real copy that was never merged into the card, keeps its files.
+ */
+export async function forgetArchivedAcrossMesh(itemId: string): Promise<ForgetArchivedMeshResult> {
+  const parsedPeer = parsePeerItemId(itemId);
+  const fed = getFederatedItemAndChildren(itemId);
+  const base = { itemId, title: '', category: '', localForgotten: 0, peers: [] as ForgetArchivedNodeReport[] };
+  if (!fed || !parsedPeer) return { ...base, ok: false, statusCode: 404, error: 'Item not found' };
+  const { item } = fed;
+  if (item.category === 'adult') return { ...base, ok: false, statusCode: 400, error: 'Unsupported media category' };
+  if (!item.filesRemoved) {
+    return { ...base, ok: false, statusCode: 400, error: 'Use /api/hub/library/remove-files to remove on-disk files first.' };
+  }
+
+  let parentShow: any | null = null;
+  if (item.category === 'tv_episode' && item.parentId) {
+    parentShow = getFederatedItemAndChildren(item.parentId)?.item ?? null;
+  }
+  const byKey = canRemoveAcrossMeshByKey(item.category);
+  const canonicalKey = byKey
+    ? buildCanonicalKey({
+        category: item.category,
+        tmdbId: item.tmdbId,
+        parentTmdbId: parentShow?.tmdbId ?? item.extra?.parentTmdbId ?? null,
+        title: item.title,
+        parentTitle: parentShow?.title ?? item.extra?.parentTitle ?? (item.category === 'tv_episode' ? item.subtitle || '' : ''),
+        year: item.year,
+        parentYear: parentShow?.year ?? item.extra?.parentYear ?? '',
+        seasonNum: item.seasonNum,
+        episodeNum: item.episodeNum,
+      })
+    : '';
+
+  const localForgotten = canonicalKey ? forgetLocalArchivedItems({ canonicalKey, category: item.category }).forgotten : 0;
+
+  const vault = getVault();
+  const owner = parsedPeer.peerName.toLowerCase();
+  const targetPeers = vault.peers.filter((p) => canonicalKey || p.name.toLowerCase() === owner);
+  const peers: ForgetArchivedNodeReport[] = await Promise.all(
+    targetPeers.map(async (peer): Promise<ForgetArchivedNodeReport> => {
+      const isOwner = peer.name.toLowerCase() === owner;
+      try {
+        const resp = await peerFetch(
+          peer,
+          '/api/hub/peer/remote/forget-archived',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              remoteId: isOwner ? parsedPeer.remoteId : undefined,
+              canonicalKey: canonicalKey || undefined,
+              category: item.category,
+            }),
+          },
+          20000
+        );
+        const data = (await resp.json().catch(() => ({}))) as any;
+        if (!resp.ok) {
+          const error =
+            resp.status === 404 || resp.status === 403
+              ? 'That hub does not support forgetting archived items yet (update it); nothing was removed there'
+              : data.error || `HTTP ${resp.status}`;
+          return { name: peer.name, label: peer.label, status: 'error', forgotten: 0, error };
+        }
+        const forgotten = Number(data.forgotten ?? 0);
+        const status = forgotten > 0 ? 'forgotten' : Number(data.keptPlayable ?? 0) > 0 ? 'kept_playable' : 'not_present';
+        return { name: peer.name, label: data.nodeLabel || peer.label, status, forgotten };
+      } catch {
+        return { name: peer.name, label: peer.label, status: 'offline', forgotten: 0, error: 'Peer offline' };
+      }
+    })
+  );
+
+  // Drop the forgotten archived cards from the cached peer catalogs right away
+  for (const entry of peerCache.values()) {
+    const isOwner = entry.peer.name.toLowerCase() === owner;
+    entry.items = entry.items.filter((it) => {
+      if (isOwner && it.id === itemId) return false;
+      return !(canonicalKey && it.filesRemoved && it.category === item.category && buildCanonicalKey(it) === canonicalKey);
+    });
+  }
+  markPeerCacheChanged();
+  refreshAllPeersCatalog().catch(() => {});
+
+  emitHubEvent('library', { action: 'forget_archived', itemId, title: item.title });
+  return {
+    ok: true,
+    itemId,
+    title: item.title,
+    category: item.category,
+    localForgotten,
+    peers,
+  };
+}
+
 export async function forwardDownloadToPeer(opts: {
   peerName: string;
   mediaType: string;
@@ -3814,6 +3932,37 @@ export function createPeerRouter(resolveDownloadDir: (mediaType: string, platfor
       }
 
       res.json(rem);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // COR-21: metadata-only purge of archived (file-less) rows. Never trashes a file, never queues a removal,
+  // never writes a tombstone, and leaves any row that still has files alone.
+  router.post('/remote/forget-archived', requirePeerAuth, (req, res) => {
+    const b = req.body ?? {};
+    const category = typeof b.category === 'string' ? b.category.trim() : '';
+    if (category.toLowerCase() === 'adult') {
+      return res.status(400).json({ ok: false, error: 'Unsupported media category' });
+    }
+    try {
+      const remoteId = typeof b.remoteId === 'string' && b.remoteId.trim() ? b.remoteId.trim() : '';
+      const result = remoteId
+        ? forgetLocalArchivedItems({ itemId: remoteId })
+        : forgetLocalArchivedItems({ canonicalKey: typeof b.canonicalKey === 'string' ? b.canonicalKey : '', category });
+      if (result.ambiguous) {
+        return res.status(409).json({ ok: false, ambiguous: true, error: 'Not uniquely identified on this hub' });
+      }
+      if (result.forgotten > 0) {
+        emitHubEvent('library', { action: 'forget_archived', title: result.titles[0] || '' });
+      }
+      res.json({
+        ok: true,
+        nodeName: getVault().nodeName,
+        nodeLabel: getVault().nodeLabel,
+        forgotten: result.forgotten,
+        keptPlayable: result.keptPlayable,
+      });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message });
     }
