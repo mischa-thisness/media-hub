@@ -114,8 +114,9 @@ Generate client configs automatically via `python3 mcp/media_hub_mcp.py --print-
 | `mediahub_item_details` | Yes | Full metadata, files, subtitles, episodes/tracks, watch progress, collections & ratings for local or TMDB titles |
 | `mediahub_watchlist` | No | `list`, `add`, `remove`, `mark_watched`, `mark_unwatched`, `set_rating`, `list_ratings`, `history` |
 | `mediahub_playback` | No | `status`, `play`, `pause`, `resume`, `toggle`, `seek`, `stop`, `volume`, `subtitles` via native IINA / mpv IPC |
-| `mediahub_downloads` | No | `list`, `add` (magnet/URL/smart Prowlarr, Custom Sources, or Book Mirrors), `pause`, `resume`, `remove`, `start_daemon` |
+| `mediahub_downloads` | No | `list`, `add` (magnet/URL/smart Prowlarr, Custom Sources, or Book Mirrors), `pause`, `resume`, `remove` (`delete_data` needs a two-step `confirmation_token`), `start_daemon` |
 | `mediahub_library_ops` | No | `scan`, `organize`, `search_subtitles`, `fetch_subtitles`, `refresh_trackers`, `scout_episodes`, `organizer_log`, `storage_summary` |
+| `mediahub_remove_files` | No (destructive) | Move an item's files to the Trash, locally (default) or on every Peer Mesh node; the first call returns a summary and a single-use `confirmation_token` to echo back after the user approves |
 | `mediahub_ai_dossier` | Yes | `status`, `title_dossier` (critic/AV dossier), `episode_recap` (spoiler-free), `concierge`, `ask_discovery` |
 | `mediahub_cinema_mode` | No | `status`, `sonos_cinema` (Sonos Beam Night Mode & Speech Enhancement), `pixel_push` (Android ADB travel-sync) |
 | `mediahub_collections` | No | `list`, `get`, `create`, `rename`, `add_item`, `remove_item`, `delete` custom collections & playlists |
