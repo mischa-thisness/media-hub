@@ -1,0 +1,35 @@
+# gitleaks configuration (ENG-7). CI runs gitleaks on the commits of every push and pull request
+# (.github/workflows/ci.yml); scripts/secret_audit.py adds the project's PII rules and runs offline.
+title = "MediaHub gitleaks config"
+
+[extend]
+# Keep all of gitleaks' built-in rules (generic-api-key, provider token formats, private keys, ...).
+useDefault = true
+
+# A vendor API key passed in a URL query string, e.g. ...?apiKey=<value>. This is the shape of the Metacritic
+# key that the old regex audit missed (SEC-15).
+[[rules]]
+id = "api-key-in-url-query"
+description = "API key in a URL query string"
+regex = '''(?i)[?&](?:api[_-]?key|apikey|access[_-]?token|token|secret)=([A-Za-z0-9_\-+/=.%]{16,})'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["apikey", "api_key", "api-key", "token", "secret"]
+
+[allowlist]
+description = "Obvious test values and fixtures"
+# Synthetic values used by the node:test suites and the Python bridge self-test. They are made up, and the
+# suites assert that they never leave the hub.
+regexTarget = "match"
+regexes = [
+  '''(?i)placeholder''',
+  '''(?i)synthetic''',
+  '''(?i)selftest''',
+  '''(?i)\btest[-_]''',
+  '''(?i)[-_]test[-_]''',
+  '''(?i)example''',
+  '''\$\{''',
+]
+paths = [
+  '''(^|/)package-lock\.json$''',
+]

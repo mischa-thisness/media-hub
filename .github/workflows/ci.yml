@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # gitleaks scans the pushed / pull request commit range, which needs the history.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -41,37 +44,20 @@ jobs:
       - name: Verify cross-platform icon generator
         run: node scripts/make-icon.mjs windows/MediaHubApp/MediaHub.ico
 
-      - name: Zero-PII & secret leak audit
+      # ENG-7: gitleaks is the secret scanner (built-in rules plus .gitleaks.toml) for the commits of each push
+      # and pull request; scripts/secret_audit.py keeps the project's PII rules and scans every tracked file.
+      - name: PII & secret audit (tracked files)
         run: |
-          python3 - << 'PY'
-          import os, re, sys
-          patterns = [
-              r'[a-z0-9-]+\.(?!example\.ts\.net|tailnet\.ts\.net|your-tailnet\.ts\.net)[a-z0-9-]+\.ts\.net',
-              r'RINCON_[0-9A-F]{12,}',
-              r'sk-[a-zA-Z0-9]{20,}',
-              r'ghp_[a-zA-Z0-9]{20,}',
-              r'[A-Za-z0-9._%+-]+@gmail\.com',
-              r'(?<![A-Za-z0-9_])C:\\Users\\(?!<user>|YourUser|username)[A-Za-z0-9._-]+\\',
-              r'(?<![A-Za-z0-9_])/Users/(?!<user>|youruser|username)[A-Za-z0-9._-]+/',
-          ]
-          rx = re.compile('|'.join(patterns), re.IGNORECASE)
-          skip = {'node_modules', '.git', 'dist', 'bin', 'obj'}
-          hits = []
-          for dp, dn, fn in os.walk('.'):
-              dn[:] = [d for d in dn if d not in skip]
-              for f in fn:
-                  if f in ('package-lock.json', 'ci.yml'):
-                      continue
-                  p = os.path.join(dp, f)
-                  with open(p, 'r', encoding='utf-8', errors='ignore') as fh:
-                      for i, line in enumerate(fh, 1):
-                          if rx.search(line):
-                              hits.append(f'{p}:{i}: {line.strip()[:120]}')
-          if hits:
-              print('PII/secret leaks detected:\n' + '\n'.join(hits))
-              sys.exit(1)
-          print('PII audit passed: 0 leaks.')
-          PY
+          python3 scripts/secret_audit.py --self-test
+          python3 scripts/secret_audit.py
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+          GITLEAKS_ENABLE_COMMENTS: false
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
 
   macos-native:
     name: macOS Shell, LaunchAgent & Server Tests (macOS)
