@@ -1019,6 +1019,31 @@ export function listOrganizerLog(limit = 60) {
   }));
 }
 
+/**
+ * Retention for local logs (SEC-23): deletes organizer_log rows (absolute file paths) and playback_history rows
+ * older than the given number of days. 0 keeps that log. playback_state (progress, watched) is never touched.
+ */
+export function pruneLocalLogs(opts: { organizerLogDays: number; historyDays: number; now?: number }): {
+  organizerLog: number;
+  playbackHistory: number;
+} {
+  const now = opts.now ?? Date.now();
+  const out = { organizerLog: 0, playbackHistory: 0 };
+  try {
+    if (opts.organizerLogDays > 0) {
+      out.organizerLog = Number(
+        db.prepare(`DELETE FROM organizer_log WHERE created_at < ?`).run(now - opts.organizerLogDays * 86_400_000).changes ?? 0
+      );
+    }
+    if (opts.historyDays > 0) {
+      out.playbackHistory = Number(
+        db.prepare(`DELETE FROM playback_history WHERE played_at < ?`).run(now - opts.historyDays * 86_400_000).changes ?? 0
+      );
+    }
+  } catch {}
+  return out;
+}
+
 export function getSetting(key: string, fallback: string): string {
   try {
     const r = db.prepare(`SELECT value FROM kv_meta WHERE key = ?`).get(key) as { value?: string } | undefined;

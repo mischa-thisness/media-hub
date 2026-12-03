@@ -33,6 +33,7 @@ import { emitHubEvent } from '../events.js';
 import { applySonosCinemaMode, getHardwareStatus, pushItemToPixel } from '../hardware.js';
 import { getRetiredLeftovers, runMediaOrganizer, trashRetiredLeftovers } from '../organizer.js';
 import { getPeerMeshSummary, schedulePeerStateSync } from '../peerMesh.js';
+import { getPrivacySettings } from '../privacy.js';
 import {
   DOWNLOADS_ROOT,
   GAME_DOWNLOADS_ROOT,
@@ -433,11 +434,14 @@ systemRouter.get('/settings', (_req, res) => {
     displayProfile: getSetting('display_profile', ''),
     agentMcpEnabled,
     importDownloadsVideos: getSetting('import_downloads_videos', 'false') === 'true',
+    aiProfileContext: getSetting('ai_profile_context', 'false') === 'true',
+    privacy: getPrivacySettings(),
   });
 });
 
 systemRouter.post('/settings', (req, res) => {
-  const { qualityProfile, cinemaModeSonos, displayProfile, agentMcpEnabled, importDownloadsVideos } = req.body ?? {};
+  const { qualityProfile, cinemaModeSonos, displayProfile, agentMcpEnabled, importDownloadsVideos, aiProfileContext, privacy } =
+    req.body ?? {};
   if (typeof qualityProfile === 'string' && ['uhd_4k_hdr', 'balanced_1080p', 'compact_hevc'].includes(qualityProfile)) {
     setSetting('quality_profile', qualityProfile);
   }
@@ -454,6 +458,27 @@ systemRouter.post('/settings', (req, res) => {
     setSetting('import_downloads_videos', importDownloadsVideos ? 'true' : 'false');
     scanAllLibraries().catch(() => {});
   }
+  // SEC-23: opt-in for the AI profile excerpt and the privacy switches (environment variables still win).
+  if (typeof aiProfileContext === 'boolean') {
+    setSetting('ai_profile_context', aiProfileContext ? 'true' : 'false');
+  }
+  if (privacy && typeof privacy === 'object') {
+    if (typeof privacy.backgroundFetch === 'boolean') {
+      setSetting('privacy_background_fetch', privacy.backgroundFetch ? 'true' : 'false');
+    }
+    if (typeof privacy.torrentIndexAutoSync === 'boolean') {
+      setSetting('privacy_torrent_index_autosync', privacy.torrentIndexAutoSync ? 'true' : 'false');
+    }
+    for (const [field, key] of [
+      ['organizerLogRetentionDays', 'privacy_organizer_log_retention_days'],
+      ['historyRetentionDays', 'privacy_history_retention_days'],
+    ] as const) {
+      const days = privacy[field];
+      if (typeof days === 'number' && Number.isInteger(days) && days >= 0 && days <= 36500) {
+        setSetting(key, String(days));
+      }
+    }
+  }
   const envFlag = process.env.MEDIAHUB_MCP_ENABLED;
   const effMcp =
     envFlag !== undefined
@@ -467,6 +492,8 @@ systemRouter.post('/settings', (req, res) => {
     displayProfile: getSetting('display_profile', ''),
     agentMcpEnabled: effMcp,
     importDownloadsVideos: getSetting('import_downloads_videos', 'false') === 'true',
+    aiProfileContext: getSetting('ai_profile_context', 'false') === 'true',
+    privacy: getPrivacySettings(),
   };
   emitHubEvent('config', payload);
   res.json(payload);

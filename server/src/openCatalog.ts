@@ -2,11 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import { TtlCache } from './cache.js';
 import { IS_WINDOWS, MEDIA_ROOT } from './platform.js';
+import { GENERIC_USER_AGENT } from './privacy.js';
 import { safeUpstreamText } from './routes/torznab.js';
 import { hostMatchesDomain, safeFetch } from './safeFetch.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 
-const UA = 'MediaHub/4.3 (https://github.com/mischa-thisness/media-hub)';
+// SEC-23: a generic User-Agent; torrent and catalog sites are not told which software or project is asking.
+const UA = GENERIC_USER_AGENT;
 const openCache = new TtlCache(350);
 
 export interface OpenDiscoverItem {

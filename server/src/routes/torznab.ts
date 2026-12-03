@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { TtlCache } from '../cache.js';
 import { getCustomSourceById } from '../customSources.js';
+import { GENERIC_USER_AGENT } from '../privacy.js';
 import { safeFetch } from '../safeFetch.js';
 import { isValidTorrentHash, validateDownloadUrl } from '../torrentClient.js';
 import { isAdultReleaseTitle, queryDhtCsvSource, queryRssMagnetSource, queryTorznabSource } from '../torrentIndex.js';
@@ -8,7 +9,8 @@ import { enrichMagnetWithTrackers } from '../vault.js';
 
 export const torznabRouter = Router();
 
-const UA = 'MediaHub/4.3 (https://github.com/mischa-thisness/media-hub)';
+// SEC-23: a generic User-Agent; torrent and catalog sites are not told which software or project is asking.
+const UA = GENERIC_USER_AGENT;
 const MAX_UPSTREAM_BYTES = 2 * 1024 * 1024; // 2 MB cap on upstream HTML/XML/JSON responses
 const bridgeCache = new TtlCache(300);
 

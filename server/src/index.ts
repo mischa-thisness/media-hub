@@ -19,6 +19,7 @@ import {
 } from './accessTokens.js';
 import { recordAudit } from './auditLog.js';
 import { ensureBuiltinPlaylists, warmEmptyBuiltinPlaylists } from './curatedLists.js';
+import { pruneLocalLogs } from './db.js';
 import { acquireInstanceLock } from './instanceLock.js';
 import {
   getPeerSurface,
@@ -47,6 +48,12 @@ import {
   syncSharedIndexesWithPeers,
 } from './peerMesh.js';
 import { getPlatformDescriptor } from './platform.js';
+import {
+  getOrganizerLogRetentionDays,
+  getPlaybackHistoryRetentionDays,
+  isBackgroundFetchEnabled,
+  isTorrentIndexAutoSyncEnabled,
+} from './privacy.js';
 import { ensureImdbRatingsDataset } from './ratings.js';
 import { catalogRouter } from './routes/catalog.js';
 import { discoverRouter, hubActionRouter, resolveDownloadDir } from './routes/discover.js';
@@ -449,8 +456,26 @@ function startBackgroundJobs(): void {
       `[MediaHub v${MEDIAHUB_VERSION}] Index hygiene: -${hygiene.removedDuplicates} dups, -${hygiene.removedSuspicious} fake-seeder rows, +${hygiene.imdbEnriched} IMDb ratings linked.`
     );
   }
-  ensureImdbRatingsDataset().catch(() => {});
-  refreshPublicTrackers(false).catch(() => {});
+  // SEC-23: automatic third-party fetches honour the privacy switches (privacy.ts), re-checked on every tick.
+  if (isBackgroundFetchEnabled()) {
+    ensureImdbRatingsDataset().catch(() => {});
+    refreshPublicTrackers(false).catch(() => {});
+  } else {
+    console.log(`[MediaHub v${MEDIAHUB_VERSION}] Background fetches disabled (MEDIAHUB_BACKGROUND_FETCH / backgroundFetch).`);
+  }
+  const pruneLogs = () => {
+    const pruned = pruneLocalLogs({
+      organizerLogDays: getOrganizerLogRetentionDays(),
+      historyDays: getPlaybackHistoryRetentionDays(),
+    });
+    if (pruned.organizerLog + pruned.playbackHistory > 0) {
+      console.log(
+        `[MediaHub v${MEDIAHUB_VERSION}] Retention: pruned ${pruned.organizerLog} organizer log and ${pruned.playbackHistory} watch history rows.`
+      );
+    }
+  };
+  pruneLogs();
+  setInterval(pruneLogs, 24 * 3600_000);
 
   // Peer-Mesh-first shared index & playlist warm-up: pull from online peer before hitting upstream catalogs!
   const INDEX_REFRESH_MS = 24 * 3600_000;
@@ -469,12 +494,13 @@ function startBackgroundJobs(): void {
       }
       const st = getTorrentIndexStats();
       const isFresh = st.total > 0 && Date.now() - st.lastSyncedAt < INDEX_REFRESH_MS;
-      if (!isFresh) {
+      // Public torrent sites are contacted automatically only when the user opted in (SEC-23).
+      if (!isFresh && isTorrentIndexAutoSyncEnabled()) {
         const startedAt = Date.now();
         await syncTorrentIndex({ deep: false });
         pushSharedIndexesToPeers({ since: startedAt - 1000, includeTorrentIndex: true, includePlaylists: false }).catch(() => {});
       }
-      if (isBoot) {
+      if (isBoot && isBackgroundFetchEnabled()) {
         const warmed = await warmEmptyBuiltinPlaylists();
         if (warmed > 0) {
           console.log(`[MediaHub v${MEDIAHUB_VERSION}] Warmed ${warmed} empty built-in curated playlists & syncing to peers.`);
@@ -495,7 +521,7 @@ function startBackgroundJobs(): void {
 
   // Auto-refresh public trackers every 12 hours (checked every 6h)
   setInterval(() => {
-    refreshPublicTrackers(false).catch(() => {});
+    if (isBackgroundFetchEnabled()) refreshPublicTrackers(false).catch(() => {});
   }, 6 * 3600_000);
 
   // Refresh local searchable torrent index once per day (only if peer hasn't already synced within 24h)

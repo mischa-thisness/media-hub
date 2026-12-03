@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { getCustomSourceById, listCustomSources, type CustomSource } from './customSources.js';
 import { getDb, normalizeTitleKey } from './db.js';
 import { emitHubEvent } from './events.js';
+import { GENERIC_USER_AGENT } from './privacy.js';
 import { redactSecretUrl } from './secretUrl.js';
 import { isValidTorrentHash, validateDownloadUrl } from './torrentClient.js';
 import { enrichMagnetWithTrackers, fetchJson, formatBytes, getVault } from './vault.js';
@@ -107,7 +108,8 @@ export interface ParsedReleaseMeta {
   episodeNum: number | null;
 }
 
-const UA = 'MediaHub/4.3 (https://github.com/mischa-thisness/media-hub)';
+// SEC-23: a generic User-Agent; torrent and catalog sites are not told which software or project is asking.
+const UA = GENERIC_USER_AGENT;
 
 const ADULT_TITLE_RE =
   /\b(xxx|porn\w*|pornhub|xvideos|brazzers|bangbros|naughty\s*america|reality\s*kings|blacked(?:raw)?|vixen|tushy|deeper|slayed|jav\s*uncensored|onlyfans|manyvids|chaturbate|myfreecams|cam4|hentai|faketaxi|mofos|teamskeet|evil\s*angel|jules\s*jordan|digital\s*playground|dorcel|marc\s*dorcel|private\.com|18\+|nsfw|erotic(?:a|s)?|monster\s+breeding)\b/i;
@@ -530,7 +532,7 @@ async function fetchJsonSimple(url: string, fetchFn: typeof fetch = fetch, timeo
 
 async function fetchTextSimple(url: string, fetchFn: typeof fetch = fetch, timeoutMs = 12000): Promise<string> {
   const resp = await fetchFn(url, {
-    headers: { 'User-Agent': 'MediaHub/4.6 (https://github.com/mischa-thisness/media-hub)' },
+    headers: { 'User-Agent': UA },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} on ${url}`);
