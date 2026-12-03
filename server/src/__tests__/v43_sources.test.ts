@@ -485,4 +485,98 @@ describe('MediaHub v4.3 P0 Hardening & Open-Media Torznab/Direct Suite', () => {
     assert.ok(add, 'Grab must reach Transmission torrent-add');
     assert.match(String(add!.args.filename), new RegExp(`btih:${hash}`));
   });
+
+  it('SEC-6: keyed custom Torznab sources keep their key server-side; local index results and the source list never show it', async () => {
+    const secretMod = await import('../secretUrl.js');
+    const customMod = await import('../customSources.js');
+    const indexTorrentMod = await import('../torrentIndex.js');
+    // Obvious placeholders, never real keys.
+    const SOURCE_KEY = 'placeholder-custom-source-key';
+    const URL_KEY = 'placeholder-url-embedded-key';
+
+    // Pure helper: only the source's exact origin gets its key back, and never a second one.
+    const srcs = [{ baseUrl: 'https://indexer.example/api/torznab', apiKey: SOURCE_KEY }];
+    assert.equal(
+      secretMod.withCustomSourceApiKey('https://indexer.example/dl/7?file=x', srcs),
+      `https://indexer.example/dl/7?file=x&apikey=${SOURCE_KEY}`
+    );
+    assert.equal(secretMod.withCustomSourceApiKey('https://indexer.example/t.torrent', srcs), `https://indexer.example/t.torrent?apikey=${SOURCE_KEY}`);
+    for (const other of [
+      'https://evil.example/dl/7?file=x',
+      'http://indexer.example/dl/7',
+      'https://indexer.example:8443/dl/7',
+      'https://indexer.example.evil.example/dl/7',
+      'https://indexer.example/dl/7?apikey=already',
+      'magnet:?xt=urn:btih:abc',
+    ]) {
+      assert.equal(secretMod.withCustomSourceApiKey(other, srcs), other, other);
+    }
+    assert.equal(secretMod.withCustomSourceApiKey('https://indexer.example/dl/7', [{ baseUrl: 'https://indexer.example' }]), 'https://indexer.example/dl/7');
+    assert.equal(
+      secretMod.maskSecretUrl(`https://u:p@feeds.example/t?q=1&apikey=${URL_KEY}#f`),
+      `https://${secretMod.SECRET_MASK}@feeds.example/t?q=1&apikey=${secretMod.SECRET_MASK}#f`
+    );
+
+    // Grab from a keyed custom source: the hub fetches the .torrent with the key re-attached.
+    customMod.upsertCustomSource({ name: 'Keyed Indexer', adapter: 'torznab', baseUrl: 'https://indexer.example/api/torznab', apiKey: SOURCE_KEY });
+    const fetched: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : String(input?.url ?? input);
+      if (/^https:\/\/(indexer|other)\.example\//.test(url)) {
+        fetched.push(url);
+        return new Response(Buffer.concat([Buffer.from('d8:announce'), Buffer.alloc(40, 0x61), Buffer.from('e')]), { status: 200 });
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+    try {
+      // What a client sends back after a search: the stored, redacted link.
+      await torrentMod.queueTorrent({ downloadUrl: 'https://indexer.example/dl/7?file=Keyed+Release', downloadDir: DOWNLOADS_DIR });
+      await torrentMod.queueTorrent({ downloadUrl: 'https://other.example/dl/7?file=Other', downloadDir: DOWNLOADS_DIR });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.deepEqual(fetched, [
+      `https://indexer.example/dl/7?file=Keyed+Release&apikey=${SOURCE_KEY}`,
+      'https://other.example/dl/7?file=Other',
+    ]);
+
+    // A key typed into the source URL is masked for API readers; saving the masked URL back keeps it.
+    const urlKeyed = customMod.upsertCustomSource({
+      name: 'Url Keyed',
+      adapter: 'torznab',
+      baseUrl: `https://feeds.example/torznab?t=search&apikey=${URL_KEY}`,
+    });
+    const listed = customMod.listCustomSources();
+    assert.equal(JSON.stringify(listed).includes(URL_KEY), false);
+    assert.equal(JSON.stringify(listed).includes(SOURCE_KEY), false);
+    const shown = listed.find((x) => x.id === urlKeyed.id)!;
+    assert.equal(shown.baseUrl, `https://feeds.example/torznab?t=search&apikey=${secretMod.SECRET_MASK}`);
+    customMod.updateCustomSource(urlKeyed.id, { baseUrl: shown.baseUrl, name: 'Url Keyed (renamed)' });
+    const stored = customMod.getCustomSourceById(urlKeyed.id)!;
+    assert.equal(stored.name, 'Url Keyed (renamed)');
+    assert.equal(stored.baseUrl, `https://feeds.example/torznab?t=search&apikey=${URL_KEY}`);
+    assert.throws(
+      () => customMod.updateCustomSource(urlKeyed.id, { baseUrl: `https://feeds.example/other?apikey=${secretMod.SECRET_MASK}` }),
+      /masked key/
+    );
+    const sourcesRes = await rawReq({ port: mainPort, reqPath: '/api/hub/sources' });
+    assert.equal(sourcesRes.status, 200);
+    assert.equal(sourcesRes.body.includes(URL_KEY), false);
+    assert.equal(sourcesRes.body.includes(SOURCE_KEY), false);
+
+    // Local index search output is redacted even for a row that somehow still carries a key.
+    dbMod
+      .getDb()
+      .prepare(
+        `INSERT INTO torrent_index (info_hash, title, clean_title, clean_title_norm, category, imdb_id, size_bytes, seeders, source, torrent_url, indexed_at)
+         VALUES (?, ?, ?, ?, 'movie', 'tt7654321', ?, 25, 'custom:keyed-indexer', ?, ?)`
+      )
+      .run('d'.repeat(40), 'Raw Keyed Row 2003 1080p', 'Raw Keyed Row', 'raw keyed row', 2_000_000_000, `https://indexer.example/dl/9?apikey=${SOURCE_KEY}&file=r`, Date.now());
+    const local = indexTorrentMod.findLocalReleasesForQuery({ q: 'Raw Keyed Row', cat: 'movie', imdbId: 'tt7654321' });
+    const hit = local.find((r) => r.title === 'Raw Keyed Row 2003 1080p');
+    assert.ok(hit);
+    assert.equal(hit!.downloadUrl, 'https://indexer.example/dl/9?file=r');
+    assert.equal(JSON.stringify(local).includes(SOURCE_KEY), false);
+  });
 });

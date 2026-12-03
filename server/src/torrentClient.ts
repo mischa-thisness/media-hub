@@ -8,7 +8,8 @@ import {
   isPathInside,
   startTransmissionBackground,
 } from './platform.js';
-import { withProwlarrApiKey } from './secretUrl.js';
+import { listCustomSources } from './customSources.js';
+import { withCustomSourceApiKey, withProwlarrApiKey } from './secretUrl.js';
 import { enrichMagnetWithTrackers, getVault, readCachedTrackerLines, transmissionRpc } from './vault.js';
 
 export type TorrentEngine = 'transmission';
@@ -385,7 +386,11 @@ export async function queueTorrent(opts: {
 
   // SEC-6: Prowlarr links are stored and shared without their apikey; re-attach it only for this server-side fetch.
   const prowlarrBase = (process.env.PROWLARR_URL || 'http://127.0.0.1:9696').replace(/\/+$/, '');
-  const keyedUrl = withProwlarrApiKey(opts.downloadUrl, prowlarrBase, getVault().prowlarrKey);
+  // Same for a keyed user-configured Torznab source: its key goes back only to that source's own origin.
+  const keyedUrl = withCustomSourceApiKey(
+    withProwlarrApiKey(opts.downloadUrl, prowlarrBase, getVault().prowlarrKey),
+    listCustomSources({ includeSecrets: true, adapter: 'torznab', enabledOnly: true })
+  );
   let currentUrl = validateDownloadUrl(keyedUrl).toString();
   let dlResp: globalThis.Response | null = null;
   for (let hop = 0; hop <= 2; hop++) {

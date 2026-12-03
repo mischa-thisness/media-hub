@@ -1605,7 +1605,8 @@ export function findLocalReleasesForQuery(opts: {
       leechers: Number(r.leechers ?? 0),
       publishDate: r.published_at ? new Date(Number(r.published_at)).toISOString().slice(0, 10) : '',
       magnetUrl: String(r.magnet_url || ''),
-      downloadUrl: String(r.torrent_url || ''),
+      // Rows are redacted on write and scrubbed at start; redact again like every other reader (SEC-6).
+      downloadUrl: redactSecretUrl(String(r.torrent_url || '')),
       fromLocalIndex: true as const,
     }));
 }

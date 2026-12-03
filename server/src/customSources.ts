@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { getSetting, setSetting } from './db.js';
+import { maskSecretUrl, SECRET_MASK } from './secretUrl.js';
 import { validateDownloadUrl } from './torrentClient.js';
 
 export type CustomSourceAdapter =
@@ -208,9 +209,11 @@ export function listCustomSources(opts: {
   if (opts.adapter) list = list.filter((s) => s.adapter === opts.adapter);
   if (opts.enabledOnly) list = list.filter((s) => s.enabled);
   if (!opts.includeSecrets) {
+    // A key typed into the URL itself (?apikey=..., user:pass@) is masked like the apiKey field (SEC-6).
     return list.map((s) => ({
       ...s,
-      apiKey: s.apiKey ? '••••••••' : undefined,
+      baseUrl: maskSecretUrl(s.baseUrl),
+      apiKey: s.apiKey ? SECRET_MASK : undefined,
     }));
   }
   return list;
@@ -240,7 +243,16 @@ export function upsertCustomSource(input: {
   if (ADULT_SOURCE_RX.test(name) || ADULT_SOURCE_RX.test(String(input.baseUrl || ''))) {
     throw new Error('MediaHub is strictly SFW-only; adult sources are not supported');
   }
-  const baseUrl = normalizeBaseUrl(input.baseUrl, adapter);
+  const existingForUrl = input.id ? readRawSources().find((s) => s.id === String(input.id).trim().toLowerCase()) : undefined;
+  let rawBaseUrl = String(input.baseUrl || '').trim();
+  // The list API shows a URL-embedded key masked; sending that masked URL back unchanged keeps the stored one.
+  if (existingForUrl && rawBaseUrl.replace(/\/+$/, '') === maskSecretUrl(existingForUrl.baseUrl).replace(/\/+$/, '')) {
+    rawBaseUrl = existingForUrl.baseUrl;
+  }
+  if (rawBaseUrl.includes(SECRET_MASK)) {
+    throw new Error('The source URL contains a masked key; enter the full key again (or use the API key field).');
+  }
+  const baseUrl = normalizeBaseUrl(rawBaseUrl, adapter);
   const adapterMeta = CUSTOM_SOURCE_ADAPTERS.find((a) => a.id === adapter)!;
   const category: CustomSourceCategory =
     input.category && VALID_CATEGORIES.has(input.category) ? input.category : adapterMeta.categoryDefault;
