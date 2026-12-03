@@ -46,6 +46,14 @@ internal sealed class PopoutForm : Form
                 await _webView.EnsureCoreWebView2Async();
             }
 
+            // Pop-outs share the main window's WebView2 profile (and so the hub origin's storage): DevTools are
+            // Debug-only here too, as in MainForm (SEC-18).
+#if DEBUG
+            _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
+#else
+            _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+#endif
+
             _webView.CoreWebView2.NavigationStarting += (_, args) =>
             {
                 if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var u))
