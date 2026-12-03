@@ -309,6 +309,70 @@ function isSameInode(a: string, b: string): boolean {
   }
 }
 
+/**
+ * Rank of a video's quality for upgrade decisions (COR-20): resolution first, then source. The resolution comes
+ * from ffprobe (`videoRes`, as stored by the scanner) when known, otherwise from the file name. 0 means unknown.
+ */
+export function qualityRank(filename: string, videoRes = ''): number {
+  const fromProbe = String(videoRes || '').toLowerCase();
+  const lower = filename.toLowerCase();
+  const resOf = (s: string): number => {
+    if (/\b(2160p|4k|uhd)\b/.test(s)) return 2160;
+    const m = s.match(/\b(\d{3,4})p\b/);
+    return m ? parseInt(m[1], 10) : 0;
+  };
+  const res = resOf(fromProbe) || resOf(lower.replace(/[._]/g, ' '));
+  if (!res) return 0;
+  const source = /remux/.test(lower)
+    ? 4
+    : /bluray|blu-ray|bdrip/.test(lower)
+    ? 3
+    : /web-dl|webdl/.test(lower)
+    ? 2
+    : /webrip/.test(lower)
+    ? 1
+    : 0;
+  return res * 10 + source;
+}
+
+/** Feature-length videos in dir other than exclude (only those whose name holds episodeCode, when given). */
+function organizedCopies(dir: string, exclude: string, episodeCode: string | null): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries) {
+    if (!e.isFile() || !VIDEO_EXTS.has(path.extname(e.name).toLowerCase())) continue;
+    if (episodeCode != null && !e.name.includes(episodeCode)) continue;
+    const full = path.resolve(dir, e.name);
+    if (pathKey(full) === pathKey(exclude)) continue;
+    if (fileSize(full) < 25 * 1024 * 1024) continue; // samples and trailers
+    out.push(full);
+  }
+  return out;
+}
+
+/** Subtitle files named after a video (Video.srt, Video.en.srt) beside it. */
+function sidecarSubtitles(videoPath: string): string[] {
+  const dir = path.dirname(videoPath);
+  const stem = path.basename(videoPath, path.extname(videoPath));
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => {
+        const ext = path.extname(f).toLowerCase();
+        const s = path.basename(f, ext);
+        return SUB_EXTS.has(ext) && (s === stem || s.startsWith(stem + '.'));
+      })
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
 function fileSize(p: string): number {
   try {
     return fs.statSync(p).size;
@@ -388,6 +452,8 @@ export interface OrganizeSummary {
   junkCleaned: number;
   skippedActive: number;
   actions: Array<{ action: string; from: string; to: string }>;
+  /** Worse copies moved to the Trash because a better one was organized (organizer_replace_upgrades, COR-20). */
+  upgradesReplaced?: number;
   /** Set when the whole run was skipped without touching any file, e.g. 'transmission-unavailable'. */
   skipped?: string;
   skippedDetail?: string;
@@ -428,6 +494,7 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
     }
 
     const importDownloads = getSetting('import_downloads_videos', 'false') === 'true';
+    const replaceUpgrades = getSetting('organizer_replace_upgrades', 'false') === 'true';
     const candidates = [
       ...(importDownloads ? walkAllFiles(DOWNLOADS_TOR) : []),
       ...walkAllFiles(MOVIES_DIR),
@@ -441,6 +508,8 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
       if (fs.existsSync(c.srcPath)) seedClones.set(pathKey(c.srcPath), c.dstPath);
       else forgetSeedClone(c.srcPath);
     }
+    /** Organized files that are the hardlink/clone of a seed copy that still exists. */
+    const seedCloneDsts = () => new Set([...seedClones.values()].map(pathKey));
     /** The release copy at src is a seed hardlink/clone of the organized file at dst (same file, or recorded with equal size). */
     const isSeedCopyOf = (src: string, dst: string): boolean => {
       if (pathKey(src) === pathKey(dst)) return false;
@@ -565,18 +634,32 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
 
       if (path.resolve(dstPath) === srcPath) continue;
 
-      // Check for duplicate file already organized in destination folder (e.g. duplicate S01E03 in Downloads/tor)
+      // Copies of the same title already organized in the destination folder (COR-20): for TV the same episode
+      // in its Season folder, for a movie any feature-length video in its folder (other quality tags give other
+      // file names). A better copy is organized next to them, an equal or worse one counts as a duplicate.
       const dstDir = path.dirname(dstPath);
       let existingPath: string | null = null;
+      let upgradeOf: string[] = [];
       if (fs.existsSync(dstPath)) {
         existingPath = dstPath;
-      } else if (isTv && hint.season != null && hint.episode != null && fs.existsSync(dstDir)) {
-        const code = `S${String(hint.season).padStart(2, '0')}E${String(hint.episode).padStart(2, '0')}`;
-        // The file itself may already sit in its Season folder under another name: it is not its own duplicate.
-        const existingSameEp = fs
-          .readdirSync(dstDir)
-          .find((f) => VIDEO_EXTS.has(path.extname(f).toLowerCase()) && f.includes(code) && pathKey(path.join(dstDir, f)) !== pathKey(srcPath));
-        if (existingSameEp) existingPath = path.join(dstDir, existingSameEp);
+      } else {
+        const episodeCode =
+          isTv && hint.season != null && hint.episode != null
+            ? `S${String(hint.season).padStart(2, '0')}E${String(hint.episode).padStart(2, '0')}`
+            : null;
+        const others = organizedCopies(dstDir, srcPath, episodeCode);
+        const seedOf = others.find((o) => isSeedCopyOf(srcPath, o));
+        if (seedOf) {
+          existingPath = seedOf;
+        } else if (others.length > 0) {
+          const newRank = qualityRank(path.basename(srcPath), dbRow?.video_res);
+          const ranks = others.map((o) => qualityRank(path.basename(o), dbByPath.get(o)?.video_res));
+          if (newRank > 0 && ranks.every((r) => r > 0)) {
+            if (ranks.every((r) => newRank > r)) upgradeOf = others;
+            else existingPath = others[ranks.indexOf(Math.max(...ranks))];
+          }
+          // Quality unknown on either side: keep both; the new copy is organized under its own file name.
+        }
       }
 
       if (existingPath) {
@@ -621,6 +704,27 @@ export async function runMediaOrganizer(): Promise<OrganizeSummary> {
       }
       recordOrganizerAction(mode, srcPath, dstPath, keepSeeding ? CLONE_NOTE : 'Moved & standardized filename');
       summary.actions.push({ action: mode, from: srcPath, to: dstPath });
+
+      // The new file is a better copy of what was there (COR-20). With organizer_replace_upgrades on, the worse
+      // copies go to the Trash (their watch progress moves to the new file on the next scan); otherwise both stay.
+      // A copy that is a torrent's file or the organized twin of a seeding download is never replaced.
+      for (const old of upgradeOf) {
+        if (!replaceUpgrades) {
+          recordOrganizerAction('upgrade_kept', old, dstPath, 'Better copy organized; previous copy kept (replacing upgrades is off)');
+          continue;
+        }
+        if (seeding.has(old) || downloading.has(old) || seedCloneDsts().has(pathKey(old))) {
+          recordOrganizerAction('upgrade_kept', old, dstPath, 'Better copy organized; previous copy kept (still used by a torrent)');
+          continue;
+        }
+        const oldSubs = sidecarSubtitles(old);
+        if (await safeTrash(old)) {
+          for (const sub of oldSubs) await safeTrash(sub);
+          recordOrganizerAction('upgrade_replace', old, dstPath, `Replaced by a better copy; previous copy moved to ${TRASH_NAME}`);
+          summary.upgradesReplaced = (summary.upgradesReplaced ?? 0) + 1;
+          summary.actions.push({ action: 'upgrade_replace', from: old, to: dstPath });
+        }
+      }
     }
 
     // Clean up release spam (.nfo, readme .txt) & empty leftover folders

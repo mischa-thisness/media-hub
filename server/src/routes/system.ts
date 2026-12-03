@@ -436,14 +436,23 @@ systemRouter.get('/settings', (_req, res) => {
     displayProfile: getSetting('display_profile', ''),
     agentMcpEnabled,
     importDownloadsVideos: getSetting('import_downloads_videos', 'false') === 'true',
+    replaceUpgrades: getSetting('organizer_replace_upgrades', 'false') === 'true',
     aiProfileContext: getSetting('ai_profile_context', 'false') === 'true',
     privacy: getPrivacySettings(),
   });
 });
 
 systemRouter.post('/settings', (req, res) => {
-  const { qualityProfile, cinemaModeSonos, displayProfile, agentMcpEnabled, importDownloadsVideos, aiProfileContext, privacy } =
-    req.body ?? {};
+  const {
+    qualityProfile,
+    cinemaModeSonos,
+    displayProfile,
+    agentMcpEnabled,
+    importDownloadsVideos,
+    replaceUpgrades,
+    aiProfileContext,
+    privacy,
+  } = req.body ?? {};
   if (typeof qualityProfile === 'string' && ['uhd_4k_hdr', 'balanced_1080p', 'compact_hevc'].includes(qualityProfile)) {
     setSetting('quality_profile', qualityProfile);
   }
@@ -459,6 +468,10 @@ systemRouter.post('/settings', (req, res) => {
   if (typeof importDownloadsVideos === 'boolean') {
     setSetting('import_downloads_videos', importDownloadsVideos ? 'true' : 'false');
     scanAllLibraries().catch(() => {});
+  }
+  // COR-20: opt-in for the organizer to move a worse copy to the Trash when it organizes a better one.
+  if (typeof replaceUpgrades === 'boolean') {
+    setSetting('organizer_replace_upgrades', replaceUpgrades ? 'true' : 'false');
   }
   // SEC-23: opt-in for the AI profile excerpt and the privacy switches (environment variables still win).
   if (typeof aiProfileContext === 'boolean') {
@@ -494,6 +507,7 @@ systemRouter.post('/settings', (req, res) => {
     displayProfile: getSetting('display_profile', ''),
     agentMcpEnabled: effMcp,
     importDownloadsVideos: getSetting('import_downloads_videos', 'false') === 'true',
+    replaceUpgrades: getSetting('organizer_replace_upgrades', 'false') === 'true',
     aiProfileContext: getSetting('ai_profile_context', 'false') === 'true',
     privacy: getPrivacySettings(),
   };

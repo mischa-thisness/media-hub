@@ -96,6 +96,7 @@ export const OpsCenter: React.FC<Props> = ({
   const [qualityProfile, setQualityProfile] = useState('balanced_1080p');
   const [cinemaModeSonos, setCinemaModeSonos] = useState(true);
   const [importDownloadsVideos, setImportDownloadsVideos] = useState(false);
+  const [replaceUpgrades, setReplaceUpgrades] = useState(false);
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
   const [sonosBusy, setSonosBusy] = useState(false);
   const [tvStatus, setTvStatus] = useState<TvBridgeStatus | null>(null);
@@ -122,11 +123,14 @@ export const OpsCenter: React.FC<Props> = ({
 
   useEffect(() => {
     if (subTab !== 'storage' && subTab !== 'queue') return;
-    apiFetch<{ qualityProfile: string; cinemaModeSonos: boolean; importDownloadsVideos?: boolean }>('/api/hub/settings')
+    apiFetch<{ qualityProfile: string; cinemaModeSonos: boolean; importDownloadsVideos?: boolean; replaceUpgrades?: boolean }>(
+      '/api/hub/settings'
+    )
       .then((s) => {
         if (s.qualityProfile) setQualityProfile(s.qualityProfile);
         setCinemaModeSonos(Boolean(s.cinemaModeSonos));
         setImportDownloadsVideos(Boolean(s.importDownloadsVideos));
+        setReplaceUpgrades(Boolean(s.replaceUpgrades));
       })
       .catch(() => {});
     if (subTab === 'storage') {
@@ -265,6 +269,12 @@ export const OpsCenter: React.FC<Props> = ({
         : 'Downloads/tor excluded from Library auto-import (Media folder only)'
     );
     onRefreshAll();
+  };
+
+  const handleToggleReplaceUpgrades = async (val: boolean) => {
+    setReplaceUpgrades(val);
+    await apiFetch('/api/hub/settings', { method: 'POST', body: JSON.stringify({ replaceUpgrades: val }) }).catch(() => {});
+    onToast(val ? 'A better copy now replaces the old one (old copy goes to the Trash)' : 'Better copies are kept next to the old one');
   };
 
   const handleToggleSonosNightNow = async () => {
@@ -1042,6 +1052,18 @@ export const OpsCenter: React.FC<Props> = ({
                 title="By default MediaHub only indexes and organizes ~/Media/* folders and leaves downloaded videos in Downloads/tor untouched"
               >
                 Import from Downloads/tor: {importDownloadsVideos ? 'ON' : 'OFF (Default)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleReplaceUpgrades(!replaceUpgrades)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                  replaceUpgrades
+                    ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                    : 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-zinc-200'
+                }`}
+                title="When the organizer files a higher-quality copy of a movie or episode, move the lower-quality copy to the Trash instead of keeping both"
+              >
+                Replace upgraded copies: {replaceUpgrades ? 'ON' : 'OFF (Default)'}
               </button>
             </div>
             {(() => {

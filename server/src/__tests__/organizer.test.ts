@@ -375,6 +375,78 @@ describe('Media organizer', () => {
       assert.deepEqual(fs.readdirSync(MOVIES_DIR), [], 'nothing from TV lands in Movies');
     });
 
+    describe('quality-aware duplicates (COR-20)', () => {
+      const season = path.join(TV_DIR, 'Show', 'Season 01');
+
+      beforeEach(() => dbMod.setSetting('organizer_replace_upgrades', 'false'));
+
+      it('qualityRank orders resolution first, then source, and reports unknown as 0', () => {
+        const r = organizer.qualityRank;
+        assert.ok(r('Film.2160p.WEB-DL.mkv') > r('Film.1080p.REMUX.mkv'));
+        assert.ok(r('Film.1080p.BluRay.mkv') > r('Film.1080p.WEB-DL.mkv'));
+        assert.ok(r('Show - S01E02 [1080p WEB-DL].mkv') > r('Show - S01E02 [720p].mkv'));
+        assert.equal(r('Film.4K.mkv'), r('Film.2160p.mkv'));
+        assert.equal(r('Show - S01E02.mkv'), 0);
+        assert.equal(r('Show - S01E02.mkv', '4K UHD'), r('x.2160p.mkv'), 'ffprobe resolution is used when known');
+      });
+
+      it('organizes a better episode next to the old one instead of trashing it', async () => {
+        const old = writeFile(path.join(season, 'Show - S01E02 [720p].mkv'), BIG);
+        const better = writeFile(path.join(TOR_DIR, 'Show.S01E02.1080p.WEB-DL.mkv'), BIG);
+        const summary = await organizer.runMediaOrganizer();
+        assert.equal(summary.duplicatesTrashed, 0);
+        assert.equal(fs.existsSync(better), false);
+        assert.equal(fs.existsSync(path.join(season, 'Show - S01E02 [1080p WEB-DL].mkv')), true, 'better copy organized');
+        assert.equal(fs.existsSync(old), true, 'old copy kept while replacing upgrades is off');
+        assert.equal(trashCount(), 0);
+      });
+
+      it('trashes an equal or worse episode download and keeps both when quality is unknown', async () => {
+        const kept = writeFile(path.join(season, 'Show - S01E02 [1080p].mkv'), BIG);
+        const worse = writeFile(path.join(TOR_DIR, 'Show.S01E02.720p.mkv'), BIG);
+        const untagged = writeFile(path.join(season, 'Show - S01E03.mkv'), BIG);
+        const tagged = writeFile(path.join(TOR_DIR, 'Show.S01E03.1080p.mkv'), BIG);
+        const summary = await organizer.runMediaOrganizer();
+        assert.equal(summary.duplicatesTrashed, 1);
+        assert.equal(fs.existsSync(worse), false);
+        assert.equal(fs.existsSync(kept), true);
+        assert.equal(fs.existsSync(untagged), true);
+        assert.equal(fs.existsSync(tagged), false);
+        assert.equal(fs.existsSync(path.join(season, 'Show - S01E03 [1080p].mkv')), true, 'unknown quality: both kept');
+      });
+
+      it('replaces a worse movie copy and its subtitles when organizer_replace_upgrades is on', async () => {
+        dbMod.setSetting('organizer_replace_upgrades', 'true');
+        const filmDir = path.join(MOVIES_DIR, 'Film (2020)');
+        const old = writeFile(path.join(filmDir, 'Film (2020) [720p].mkv'), BIG);
+        const oldSub = writeFile(path.join(filmDir, 'Film (2020) [720p].en.srt'));
+        const better = writeFile(path.join(MOVIES_DIR, 'Film.2020.2160p.BluRay', 'Film.2020.2160p.BluRay.mkv'), BIG);
+        const summary = await organizer.runMediaOrganizer();
+        assert.equal(summary.upgradesReplaced, 1);
+        assert.equal(fs.existsSync(better), false);
+        assert.equal(fs.existsSync(path.join(filmDir, 'Film (2020) [2160p BluRay].mkv')), true);
+        assert.equal(fs.existsSync(old), false, 'worse copy moved to the Trash');
+        assert.equal(fs.existsSync(oldSub), false, 'its subtitle too');
+      });
+
+      it('never replaces the organized twin of a download that is still seeding', async () => {
+        dbMod.setSetting('organizer_replace_upgrades', 'true');
+        const filmDir = path.join(MOVIES_DIR, 'Seeded (2021)');
+        const releaseDir = path.join(MOVIES_DIR, 'Seeded.2021.720p');
+        writeFile(path.join(releaseDir, 'Seeded.2021.720p.mkv'), BIG);
+        mockTorrents = [{ status: 6, percentDone: 1, downloadDir: MOVIES_DIR, files: [{ name: 'Seeded.2021.720p/Seeded.2021.720p.mkv' }] }];
+        await organizer.runMediaOrganizer();
+        const twin = path.join(filmDir, 'Seeded (2021) [720p].mkv');
+        assert.equal(fs.existsSync(twin), true);
+
+        writeFile(path.join(MOVIES_DIR, 'Seeded.2021.1080p', 'Seeded.2021.1080p.mkv'), BIG + 4096);
+        const summary = await organizer.runMediaOrganizer();
+        assert.equal(summary.upgradesReplaced ?? 0, 0);
+        assert.equal(fs.existsSync(path.join(filmDir, 'Seeded (2021) [1080p].mkv')), true);
+        assert.equal(fs.existsSync(twin), true, 'seeding twin is kept');
+      });
+    });
+
     it('leaves Downloads/tor alone (no import, no cleanup) while import_downloads_videos is off', async () => {
       dbMod.setSetting('import_downloads_videos', 'false');
       const release = writeFile(path.join(TOR_DIR, 'Movie.Name.2020.1080p.WEB-DL', 'Movie.Name.2020.1080p.WEB-DL.mkv'), BIG);

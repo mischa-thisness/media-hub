@@ -450,6 +450,8 @@ describe('MediaHub Server Audit & Cross-Platform Test Suite', () => {
     // Default setting import_downloads_videos is false
     const settingsRes = await rawHttpRequest({ port, reqPath: '/api/hub/settings' });
     assert.equal(JSON.parse(settingsRes.body).importDownloadsVideos, false);
+    // COR-20: replacing upgraded copies is opt-in
+    assert.equal(JSON.parse(settingsRes.body).replaceUpgrades, false);
 
     await scannerMod.scanAllLibraries();
     const allRows = dbMod.getDb().prepare(`SELECT title, file_path FROM media_items`).all() as any[];
