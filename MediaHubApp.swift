@@ -426,6 +426,12 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return url.path.hasPrefix("/api/hub/peer/stream/") || url.path.hasPrefix("/api/hub/file/")
     }
 
+    /// Local files the IINA-less fallback may hand to their default app (see handlePlayInIINA).
+    private static let defaultAppMediaExtensions: Set<String> = [
+        "mkv", "mp4", "m4v", "mov", "avi", "webm", "wmv", "mpg", "mpeg", "ts", "m2ts",
+        "mp3", "flac", "m4a", "aac", "opus", "ogg", "wav",
+    ]
+
     /// An existing file named by an absolute path. Entries that pass start with "/" and so can never be read as
     /// an iina-cli or mpv option (SEC-9).
     private func isExistingAbsoluteFile(_ raw: String) -> Bool {
@@ -479,7 +485,16 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             if let u = URL(string: primaryFile), isAllowedStreamURL(primaryFile) {
                 NSWorkspace.shared.open(u)
             } else {
-                NSWorkspace.shared.open(URL(fileURLWithPath: primaryFile))
+                // Default-app fallback for media files only: an .app, .command or installer would be launched,
+                // bypassing launchGame's Media/Games confinement and approval prompt (SEC-9).
+                let fileURL = URL(fileURLWithPath: primaryFile)
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: primaryFile, isDirectory: &isDir), !isDir.boolValue,
+                      Self.defaultAppMediaExtensions.contains(fileURL.pathExtension.lowercased()) else {
+                    notifyToast("IINA is not installed, and only media files are opened with their default app.")
+                    return
+                }
+                NSWorkspace.shared.open(fileURL)
             }
             return
         }

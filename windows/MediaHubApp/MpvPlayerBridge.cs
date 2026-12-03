@@ -47,6 +47,18 @@ internal sealed class MpvPlayerBridge
         return IsAllowedLocalStreamUrl(target) || LocalPathPolicy.IsExistingLocalFile(target);
     }
 
+    // Only these local files are handed to the Windows shell association when no player is installed. Anything else
+    // (.exe, .bat, .lnk, an installer in Game Downloads) would run as a program, bypassing GameLauncher's Media\Games
+    // confinement and approval prompt (SEC-9).
+    private static readonly HashSet<string> ShellOpenMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".wmv", ".mpg", ".mpeg", ".m2ts",
+        ".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg", ".wav",
+    };
+
+    private static bool IsSafeForShellOpen(string target) =>
+        IsAllowedLocalStreamUrl(target) || ShellOpenMediaExtensions.Contains(Path.GetExtension(target));
+
     private static bool IsValidSubtitle(string sub)
     {
         if (string.IsNullOrWhiteSpace(sub)) return false;
@@ -151,7 +163,12 @@ internal sealed class MpvPlayerBridge
         var player = DiscoverPlayer();
         if (player == null)
         {
-            // Fallback to default Windows media player association
+            // Fallback to default Windows media player association, for media files and hub streams only.
+            if (!IsSafeForShellOpen(req.Files[0]))
+            {
+                notifyToast("No media player found, and only media files are opened with their default app.");
+                return;
+            }
             try
             {
                 Process.Start(new ProcessStartInfo(req.Files[0]) { UseShellExecute = true });
