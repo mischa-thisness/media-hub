@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v4.7.0] — 2026-12-04
+
+### Highlights
+- **CI & Repo Hygiene:** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
+
 ### Added
 - **Linux Headless NAS/LXC Support & Desktop Remote Hub Mode (`68a5b1c`):** Added Linux headless NAS/LXC server support and desktop remote-hub client mode across `MediaHubApp.swift` (macOS), `MediaHubApp` (Windows 11 + `MpvPlayerBridge`), TypeScript server (`server/src/`), and web UI (`web/src/lib/api.ts`).
 
