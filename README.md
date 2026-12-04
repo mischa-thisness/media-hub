@@ -304,5 +304,6 @@ No API keys, tokens, or personal data are stored in this repository. Runtime pat
 - [skills/media-hub/SKILL.md](skills/media-hub/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Developer & coding-agent workspace context.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Threat model, security boundaries, and disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local build, test, and contribution guidelines.
