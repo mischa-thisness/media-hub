@@ -108,7 +108,9 @@ export function createApp() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
 
-    const localHost = isLocalHostname(req.headers.host);
+    const _ra = String(req.socket?.remoteAddress || "").trim();
+    const fromLoopbackSocket = _ra === "127.0.0.1" || _ra === "::1" || _ra === "::ffff:127.0.0.1";
+    const localHost = fromLoopbackSocket && isLocalHostname(req.headers.host);
     const agentRoute = isAgentRoutePath(req.path);
     const authedRemoteAgent = agentRoute && hasValidAgentBearerToken(req);
     const authedPeerRoute = isPeerRemoteRoutePath(req.path) && hasValidPeerBearerToken(req);
