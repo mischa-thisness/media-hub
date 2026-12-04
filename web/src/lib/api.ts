@@ -25,6 +25,12 @@ export function isAndroidNativeShell(): boolean {
   return typeof window !== 'undefined' && Boolean(window.MediaHubAndroid?.postMessage);
 }
 
+export function isRemoteWebOrigin(): boolean {
+  if (typeof window === 'undefined' || isAndroidNativeShell()) return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  return Boolean(host && host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]');
+}
+
 function detectInitialPlatform(): PlatformDescriptor {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isAndroid = isAndroidNativeShell() || /Android/i.test(ua);
@@ -76,6 +82,22 @@ export function setServerPlatform(platform: PlatformDescriptor | undefined): voi
       playerInstalled: true,
       playerIpcCapable: true,
       fileManagerLabel: 'Hub',
+    };
+    return;
+  }
+  if (isRemoteWebOrigin()) {
+    const client = detectInitialPlatform();
+    currentPlatform = {
+      ...platform,
+      os: client.os,
+      isWindows: client.isWindows,
+      isMac: client.isMac,
+      playerName: client.playerName,
+      playerInstalled: true,
+      playerIpcCapable: true,
+      shortcutMod: client.shortcutMod,
+      fileManagerLabel: client.fileManagerLabel,
+      trashLabel: client.trashLabel,
     };
     return;
   }
@@ -206,6 +228,8 @@ export function playInExternalPlayer(opts: {
   sourceLabel?: string;
 }): void {
   const onAndroid = isAndroidNativeShell();
+  const remoteWeb = isRemoteWebOrigin();
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
   if (!onAndroid) {
     // Optional Sonos Beam Gen 2 Cinema Mode auto-handoff (Night Sound + Speech Enhancement after 10 PM, pure local LAN UPnP!)
@@ -215,18 +239,35 @@ export function playInExternalPlayer(opts: {
     }).catch(() => {});
   }
 
+  let resolvedFilePath = opts.filePath;
+  let resolvedFiles = opts.files ?? [opts.filePath];
+  if (remoteWeb && origin) {
+    const toRemoteUrl = (p: string): string => {
+      if (!p) return p;
+      if (p.startsWith('http://') || p.startsWith('https://')) return p;
+      if (p.startsWith('/api/hub/')) return `${origin}${p}`;
+      if (opts.itemId) return `${origin}/api/hub/file/${encodeURIComponent(opts.itemId)}`;
+      return p;
+    };
+    resolvedFilePath = toRemoteUrl(opts.filePath);
+    resolvedFiles = resolvedFiles.map(toRemoteUrl);
+  }
+
   let resolvedSubtitles = opts.subtitles ?? [];
-  if (onAndroid && resolvedSubtitles.length === 0 && opts.itemId && (opts.subtitleCount ?? 0) > 0) {
+  if ((onAndroid || remoteWeb) && resolvedSubtitles.length === 0 && opts.itemId && (opts.subtitleCount ?? 0) > 0) {
+    const prefix = remoteWeb && origin ? origin : '';
     resolvedSubtitles = Array.from(
       { length: Math.min(opts.subtitleCount ?? 0, 20) },
-      (_, idx) => `/api/hub/sub/${encodeURIComponent(opts.itemId!)}/${idx}`
+      (_, idx) => `${prefix}/api/hub/sub/${encodeURIComponent(opts.itemId!)}/${idx}`
     );
+  } else if (remoteWeb && origin) {
+    resolvedSubtitles = resolvedSubtitles.map((s) => (s.startsWith('/api/hub/') ? `${origin}${s}` : s));
   }
 
   const sent = postNative('playInIINA', {
     itemId: opts.itemId ?? '',
-    filePath: opts.filePath,
-    files: opts.files ?? [opts.filePath],
+    filePath: resolvedFilePath,
+    files: resolvedFiles,
     subtitles: resolvedSubtitles,
     title: opts.title,
     resumeSec: Math.max(0, Math.floor(opts.resumeSec ?? 0)),
@@ -234,9 +275,10 @@ export function playInExternalPlayer(opts: {
     sourceLabel: opts.sourceLabel ?? '',
   });
   if (!sent && currentPlatform.isMac) {
-    const targetUrl = opts.filePath.startsWith('http://')
-      ? opts.filePath
-      : 'file://' + opts.filePath.split('/').map(encodeURIComponent).join('/');
+    const targetUrl =
+      resolvedFilePath.startsWith('http://') || resolvedFilePath.startsWith('https://')
+        ? resolvedFilePath
+        : 'file://' + resolvedFilePath.split('/').map(encodeURIComponent).join('/');
     window.location.href = `iina://open?url=${encodeURIComponent(targetUrl)}`;
   }
 }

@@ -45,14 +45,23 @@ function isLocalHostname(hostHeader: string | undefined): boolean {
   return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(normalized);
 }
 
-function isAllowedOrigin(originHeader: string | undefined): boolean {
+function isAllowedOrigin(originHeader: string | undefined, hostHeader?: string | undefined): boolean {
   if (!originHeader) return true;
   try {
     const parsed = new URL(originHeader);
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]')
-    );
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') {
+      return true;
+    }
+    if (
+      process.env.MEDIAHUB_ALLOW_PRIVATE_LAN_UI === '1' &&
+      hostHeader &&
+      parsed.host.toLowerCase() === hostHeader.trim().toLowerCase() &&
+      (isPrivateLanHostHeader(hostHeader) || isTailscaleHostHeader(hostHeader))
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -141,6 +150,13 @@ export function createApp() {
       req.method === 'GET' &&
       req.path === '/api/hub/health' &&
       (isTailscaleHostHeader(req.headers.host) || (fromPrivateNet && isPrivateLanHostHeader(req.headers.host)));
+    // Opt-in dedicated headless NAS/LXC UI mode: strictly private RFC 1918 LAN / Tailnet + same-origin CSRF
+    const allowPrivateLanUi =
+      process.env.MEDIAHUB_ALLOW_PRIVATE_LAN_UI === '1' &&
+      !agentRoute &&
+      !isPeerRemoteRoutePath(req.path) &&
+      fromPrivateNet &&
+      (isPrivateLanHostHeader(req.headers.host) || isTailscaleHostHeader(req.headers.host));
 
     if (
       !localHost &&
@@ -150,13 +166,14 @@ export function createApp() {
       !authedLanTvClient &&
       !tvPairClaimRoute &&
       !tvTopShelfRoute &&
-      !lanHealthProbe
+      !lanHealthProbe &&
+      !allowPrivateLanUi
     ) {
       res.status(403).json({ error: 'Forbidden host header' });
       return;
     }
     const origin = req.headers.origin;
-    if (origin && !isAllowedOrigin(origin)) {
+    if (origin && !isAllowedOrigin(origin, req.headers.host)) {
       res.status(403).json({ error: 'Cross-origin access to local MediaHub daemon is forbidden' });
       return;
     }

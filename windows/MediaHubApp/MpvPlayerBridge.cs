@@ -10,10 +10,12 @@ internal sealed class MpvPlayerBridge
 {
     private readonly HttpClient _http;
     private readonly string _apiBase;
+    private readonly string _allowedHost;
 
-    public MpvPlayerBridge(string apiBase = "http://127.0.0.1:3100")
+    public MpvPlayerBridge(string apiBase = "http://127.0.0.1:3100", string allowedHost = "localhost")
     {
         _apiBase = apiBase.TrimEnd('/');
+        _allowedHost = string.IsNullOrWhiteSpace(allowedHost) ? "localhost" : allowedHost.Trim().ToLowerInvariant();
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
     }
 
@@ -26,17 +28,22 @@ internal sealed class MpvPlayerBridge
         string Title,
         int ResumeSec);
 
-    private static bool IsAllowedLocalStreamUrl(string target)
+    private bool IsAllowedHubHost(string host)
+    {
+        string h = host.ToLowerInvariant();
+        return h == "127.0.0.1" || h == "localhost" || h == _allowedHost;
+    }
+
+    private bool IsAllowedLocalStreamUrl(string target)
     {
         if (!Uri.TryCreate(target, UriKind.Absolute, out var uri)) return false;
-        if (uri.Scheme != Uri.UriSchemeHttp) return false;
-        string host = uri.Host.ToLowerInvariant();
-        if (host != "127.0.0.1" && host != "localhost") return false;
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
+        if (!IsAllowedHubHost(uri.Host)) return false;
         return uri.AbsolutePath.StartsWith("/api/hub/peer/stream/", StringComparison.OrdinalIgnoreCase)
             || uri.AbsolutePath.StartsWith("/api/hub/file/", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsValidTarget(string target)
+    private bool IsValidTarget(string target)
     {
         if (string.IsNullOrWhiteSpace(target)) return false;
         return IsAllowedLocalStreamUrl(target) || File.Exists(target);
@@ -200,7 +207,7 @@ internal sealed class MpvPlayerBridge
         foreach (string sub in req.Subtitles)
         {
             if (string.IsNullOrWhiteSpace(sub)) continue;
-            if (File.Exists(sub) || (Uri.TryCreate(sub, UriKind.Absolute, out var su) && su.Scheme == Uri.UriSchemeHttp && (su.Host == "127.0.0.1" || su.Host == "localhost")))
+            if (File.Exists(sub) || (Uri.TryCreate(sub, UriKind.Absolute, out var su) && (su.Scheme == Uri.UriSchemeHttp || su.Scheme == Uri.UriSchemeHttps) && IsAllowedHubHost(su.Host)))
             {
                 mpvPsi.ArgumentList.Add($"--sub-file={sub}");
             }

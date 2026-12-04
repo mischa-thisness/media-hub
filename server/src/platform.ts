@@ -331,13 +331,12 @@ export async function moveToTrash(targetPath: string): Promise<boolean> {
 export function cloneOrMoveFile(src: string, dst: string, keepSeeding: boolean): 'cloned' | 'moved' {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   if (keepSeeding) {
-    if (IS_WINDOWS) {
+    if (IS_WINDOWS || !IS_MAC) {
       try {
         fs.linkSync(src, dst);
         return 'cloned';
       } catch {
-        fs.copyFileSync(src, dst);
-        return 'cloned';
+        // Cross-device or unsupported filesystem — fall through to reflink/copy
       }
     }
     try {
@@ -542,12 +541,13 @@ export async function launchGamePath(resolvedPath: string): Promise<void> {
 }
 
 export function getStorageDriveLabel(): string {
+  if (process.env.MEDIAHUB_STORAGE_LABEL) return process.env.MEDIAHUB_STORAGE_LABEL;
   if (IS_MAC) return 'Macintosh HD (APFS)';
   if (IS_WINDOWS) {
     const drive = path.parse(MEDIA_ROOT).root.replace(/\\+$/, '') || 'C:';
     return `${drive} Drive (NTFS)`;
   }
-  return 'Local Storage';
+  return 'Local Storage (ext4)';
 }
 
 export interface PlatformDescriptor {
@@ -578,7 +578,11 @@ export function getPlatformDescriptor(): PlatformDescriptor {
     fileManagerLabel: IS_WINDOWS ? 'Explorer' : IS_MAC ? 'Finder' : 'Files',
     trashLabel: IS_WINDOWS ? 'Recycle Bin' : IS_MAC ? 'macOS Trash' : 'Trash',
     storageLabel: getStorageDriveLabel(),
-    cloneLabel: IS_WINDOWS ? 'NTFS zero-copy hardlink' : IS_MAC ? 'APFS zero-copy clone' : 'reflink clone',
-    mediaRootDisplay: IS_WINDOWS ? '%USERPROFILE%\\Media' : '~/Media',
+    cloneLabel: IS_WINDOWS ? 'NTFS zero-copy hardlink' : IS_MAC ? 'APFS zero-copy clone' : 'Zero-copy hardlink',
+    mediaRootDisplay: process.env.MEDIAHUB_MEDIA_DIR
+      ? MEDIA_ROOT
+      : IS_WINDOWS
+      ? '%USERPROFILE%\\Media'
+      : '~/Media',
   };
 }

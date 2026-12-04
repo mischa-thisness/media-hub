@@ -131,7 +131,7 @@ export function isPrivateLanHostHeader(hostHeader: string | undefined): boolean 
     const colon = host.lastIndexOf(':');
     if (colon > 0) host = host.slice(0, colon);
   }
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.ts.net')) return true;
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.home.arpa') || host.endsWith('.ts.net')) return true;
   return isPrivateLanOrTailnetIp(host);
 }
 
@@ -156,7 +156,7 @@ export function getLocalLanIpv4s(): string[] {
       let score = 10;
       if (ip.startsWith('192.168.')) score += 40;
       else if (ip.startsWith('10.')) score += 25;
-      if (/wi-fi|wifi|wlan|en0|ethernet/i.test(lowName)) score += 30;
+      if (/wi-fi|wifi|wlan|en0|eth0|enp|eno|ethernet/i.test(lowName)) score += 30;
       scored.push({ ip, score });
     }
   }

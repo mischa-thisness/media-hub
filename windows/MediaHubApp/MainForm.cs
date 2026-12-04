@@ -9,7 +9,9 @@ namespace MediaHubApp;
 
 internal sealed class MainForm : Form
 {
-    private const string HubOrigin = "http://localhost:3100";
+    private readonly string _hubOrigin;
+    private readonly string _allowedHost;
+    private readonly bool _isRemote;
 
     private readonly WebView2 _webView;
     private readonly MpvPlayerBridge _player;
@@ -24,13 +26,18 @@ internal sealed class MainForm : Form
     private FormBorderStyle _preFullscreenBorder = FormBorderStyle.Sizable;
     private bool _disposing;
 
-    public MainForm(DaemonManager daemon)
+    public MainForm(DaemonManager daemon, string hubOrigin = "http://localhost:3100", bool isRemote = false, string remoteLabel = "Remote Hub")
     {
         _daemon = daemon;
-        _player = new MpvPlayerBridge();
+        _hubOrigin = hubOrigin.TrimEnd('/');
+        _isRemote = isRemote;
+        _allowedHost = Uri.TryCreate(_hubOrigin, UriKind.Absolute, out var parsedHub)
+            ? parsedHub.Host.ToLowerInvariant()
+            : "localhost";
+        _player = new MpvPlayerBridge(isRemote ? _hubOrigin : "http://127.0.0.1:3100", _allowedHost);
         _appIcon = LoadEmbeddedIcon();
 
-        Text = "MediaHub";
+        Text = isRemote ? $"MediaHub — {remoteLabel}" : "MediaHub";
         Size = new Size(1460, 940);
         MinimumSize = new Size(980, 640);
         StartPosition = FormStartPosition.CenterScreen;
@@ -156,7 +163,7 @@ internal sealed class MainForm : Form
         core.ContainsFullScreenElementChanged += OnHtmlFullScreenChanged;
         _webView.KeyDown += OnMainFormKeyDown;
 
-        core.Navigate($"{HubOrigin}/");
+        core.Navigate($"{_hubOrigin}/");
 
         if (!string.IsNullOrWhiteSpace(verifyDumpPath))
         {
@@ -350,7 +357,7 @@ internal sealed class MainForm : Form
         if (scheme is "http" or "https")
         {
             string host = uri.Host.ToLowerInvariant();
-            if (host != "localhost" && host != "127.0.0.1")
+            if (host != "localhost" && host != "127.0.0.1" && host != _allowedHost)
             {
                 e.Cancel = true;
                 OpenExternal(uri.ToString());

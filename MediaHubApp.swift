@@ -50,10 +50,16 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private var window: NSWindow!
     private var webView: WKWebView!
     private var popouts: [PopoutWindowController] = []
-    private let hubOrigin = "http://localhost:3100"
+    private var hubOrigin = "http://localhost:3100"
+    private var apiBase = "http://127.0.0.1:3100"
+    private var remoteMode = false
+    private var remoteLabel = "Remote Hub"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        ensureDaemonsReady()
+        resolveHubTarget()
+        if !remoteMode {
+            ensureDaemonsReady()
+        }
         setupMenuBar()
         setupMainWindow()
 
@@ -72,21 +78,81 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         return true
     }
 
-    private func ensureDaemonsReady() {
+    private func probeHealthSync(_ base: String, timeoutSec: TimeInterval) -> Bool {
+        let clean = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/hub/health") else { return false }
         let sem = DispatchSemaphore(value: 0)
         var healthy = false
-        if let url = URL(string: "http://127.0.0.1:3100/api/hub/health") {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 1.0
-            URLSession.shared.dataTask(with: req) { _, resp, _ in
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                    healthy = true
-                }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 1.2)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeoutSec
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                healthy = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeoutSec + 0.25)
+        return healthy
+    }
+
+    private func resolveHubTarget() {
+        if let envUrl = ProcessInfo.processInfo.environment["MEDIAHUB_URL"], !envUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let clean = envUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            hubOrigin = clean
+            apiBase = clean
+            remoteMode = !isLoopbackUrl(clean)
+            return
         }
-        if !healthy {
+        let cfgUrl = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/media-hub/mode.json")
+        guard let data = try? Data(contentsOf: cfgUrl),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        let mode = (obj["mode"] as? String ?? "local").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mode == "zima" || mode == "remote" else { return }
+
+        let lanUrl = ((obj["remoteLanUrl"] as? String) ?? (obj["zimaLanUrl"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let tsUrl = ((obj["remoteTailscaleUrl"] as? String) ?? (obj["zimaTailscaleUrl"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !lanUrl.isEmpty || !tsUrl.isEmpty else { return }
+
+        remoteMode = true
+        if let lbl = obj["label"] as? String, !lbl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            remoteLabel = lbl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if !lanUrl.isEmpty && probeHealthSync(lanUrl, timeoutSec: 1.2) {
+            hubOrigin = lanUrl
+            apiBase = lanUrl
+        } else if !tsUrl.isEmpty && probeHealthSync(tsUrl, timeoutSec: 2.5) {
+            hubOrigin = tsUrl
+            apiBase = tsUrl
+        } else {
+            hubOrigin = !lanUrl.isEmpty ? lanUrl : tsUrl
+            apiBase = hubOrigin
+        }
+    }
+
+    private func isLoopbackUrl(_ raw: String) -> Bool {
+        guard let host = URL(string: raw)?.host?.lowercased() else { return true }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
+    private func isAllowedHubHost(_ host: String) -> Bool {
+        let low = host.lowercased()
+        if low == "localhost" || low == "127.0.0.1" { return true }
+        if let activeHost = URL(string: hubOrigin)?.host?.lowercased(), low == activeHost {
+            return true
+        }
+        return false
+    }
+
+    private func ensureDaemonsReady() {
+        if !probeHealthSync("http://127.0.0.1:3100", timeoutSec: 1.0) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             p.arguments = ["kickstart", "-k", "gui/\(getuid())/com.mediahub.daemon"]
@@ -150,7 +216,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             backing: .buffered,
             defer: false
         )
-        window.title = "MediaHub"
+        window.title = remoteMode ? "MediaHub — \(remoteLabel)" : "MediaHub"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.031, green: 0.039, blue: 0.059, alpha: 1.0)
         window.titlebarAppearsTransparent = true
@@ -185,9 +251,10 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
 
     private func isAllowedStreamURL(_ raw: String) -> Bool {
         guard let url = URL(string: raw),
-              url.scheme?.lowercased() == "http",
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
               let host = url.host?.lowercased(),
-              (host == "127.0.0.1" || host == "localhost") else {
+              isAllowedHubHost(host) else {
             return false
         }
         return url.path.hasPrefix("/api/hub/peer/stream/") || url.path.hasPrefix("/api/hub/file/")
@@ -196,12 +263,13 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     private func isAllowedSubtitleURL(_ raw: String) -> Bool {
         if FileManager.default.fileExists(atPath: raw) { return true }
         guard let url = URL(string: raw),
-              url.scheme?.lowercased() == "http",
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
               let host = url.host?.lowercased(),
-              (host == "127.0.0.1" || host == "localhost") else {
+              isAllowedHubHost(host) else {
             return false
         }
-        return url.path.hasPrefix("/api/hub/peer/sub/")
+        return url.path.hasPrefix("/api/hub/peer/sub/") || url.path.hasPrefix("/api/hub/sub/")
     }
 
     private func handlePlayInIINA(_ body: [String: Any]) {
@@ -401,7 +469,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     }
 
     private func postLibraryProgress(itemId: String, pos: Double, dur: Double, completed: Bool? = nil, ipcPath: String) {
-        guard let url = URL(string: "http://127.0.0.1:3100/api/hub/library/progress") else { return }
+        guard let url = URL(string: "\(apiBase)/api/hub/library/progress") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -466,7 +534,7 @@ final class MediaHubAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         if isMain {
             if scheme == "http" || scheme == "https" {
                 let host = url.host?.lowercased() ?? ""
-                if host == "localhost" || host == "127.0.0.1" {
+                if isAllowedHubHost(host) {
                     decisionHandler(.allow)
                 } else {
                     NSWorkspace.shared.open(url)
