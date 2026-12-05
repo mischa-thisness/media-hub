@@ -70,15 +70,33 @@ pkill -x MediaHubApp 2>/dev/null || true
 sleep 0.4
 mv "$TMP_BIN" "$APP_BUNDLE/Contents/MacOS/MediaHubApp"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/MediaHubApp"
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_ID="${CODESIGN_IDENTITY:-${SIGN_IDENTITY:-}}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]]*"Apple Development:.*".*/\1/p' | head -n1 || true)"
+fi
+if [[ -n "$SIGN_ID" ]]; then
+  codesign --force --deep --sign "$SIGN_ID" --identifier "dev.mediahub.app" "$APP_BUNDLE"
+else
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> Restarting com.mediahub.daemon..."
+HUB_MODE="local"
+MODE_FILE="$HOME/.config/media-hub/mode.json"
+if [[ -f "$MODE_FILE" ]] && grep -q '"mode"[[:space:]]*:[[:space:]]*"zima"' "$MODE_FILE"; then
+  HUB_MODE="zima"
+fi
+
 UID_NUM="$(id -u)"
-if [[ -f "$PLIST" ]]; then
+if [[ "$HUB_MODE" == "zima" ]]; then
+  echo "==> Preserving remote Zima mode (not starting local com.mediahub.daemon)."
+elif [[ -f "$PLIST" ]] && launchctl print "gui/$UID_NUM/com.mediahub.daemon" >/dev/null 2>&1; then
+  echo "==> Restarting com.mediahub.daemon..."
   launchctl bootout "gui/$UID_NUM/com.mediahub.daemon" 2>/dev/null || true
   sleep 0.4
   launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+elif [[ -f "$PLIST" ]]; then
+  echo "==> com.mediahub.daemon plist exists but is unloaded; leaving stopped."
 fi
 
 echo "==> Done! Launch /Applications/MediaHub.app or press ⌘R."

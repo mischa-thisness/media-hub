@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Zima Remote-Mode Safe Desktop Rebuilds (`scripts/build-windows.ps1`, `scripts/build-app.sh`):** Respects `~/.config/media-hub/mode.json` (`"mode": "zima"`) and disabled/unloaded daemon state so automated desktop wrapper updates never re-enable local `MediaHubDaemon` / `com.mediahub.daemon`; `build-app.sh` now also signs with `CODESIGN_IDENTITY` / `Apple Development:` when available.
+
 ## [v4.7.0] — 2026-12-04
 
 ### Highlights

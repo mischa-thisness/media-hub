@@ -148,7 +148,15 @@ if (-not $SkipInstall) {
         Write-Warning "Could not create Start Menu shortcut: $_"
     }
 
-    # Restart background Scheduled Task if the user registered MediaHubDaemon (and migrate legacy visible node.exe tasks)
+    # Restart background Scheduled Task ONLY if MediaHub is in local mode (not zima) and task is enabled
+    $modeFile = Join-Path $env:USERPROFILE ".config\media-hub\mode.json"
+    $hubMode = "local"
+    if (Test-Path $modeFile) {
+        try {
+            $mObj = Get-Content $modeFile -Raw | ConvertFrom-Json
+            if ($mObj.mode) { $hubMode = [string]$mObj.mode }
+        } catch {}
+    }
     $task = Get-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
     if ($task) {
         $mediaHubExe = Join-Path $InstallDir "MediaHub.exe"
@@ -164,8 +172,12 @@ if (-not $SkipInstall) {
             $task.Settings.Hidden = $true
             Set-ScheduledTask -TaskName "MediaHubDaemon" -Action $newAction -Settings $task.Settings | Out-Null
         }
-        Write-Host "==> Starting MediaHubDaemon scheduled task (hidden)..." -ForegroundColor Cyan
-        Start-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+        if ($hubMode -eq "zima" -or $task.State -eq "Disabled") {
+            Write-Host "==> Preserving disabled local MediaHubDaemon (mode=$hubMode, state=$($task.State))." -ForegroundColor Yellow
+        } else {
+            Write-Host "==> Starting MediaHubDaemon scheduled task (hidden)..." -ForegroundColor Cyan
+            Start-ScheduledTask -TaskName "MediaHubDaemon" -ErrorAction SilentlyContinue
+        }
     }
 }
 
