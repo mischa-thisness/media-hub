@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Agent Workspace Context (`AGENTS.md`):** Folded MediaHub UX and release-quality invariants (clean Home focus without In Theaters shelf, CAM/HDCAM/TS/Screener filtering, frontier AI concierge pinning) directly into `AGENTS.md`.
+
 ## [v4.7.1] — 2026-12-05
 
 ### Fixed

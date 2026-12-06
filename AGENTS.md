@@ -19,6 +19,11 @@ Read [README.md](README.md), [tvos/MediaHubTV/README.md](tvos/MediaHubTV/README.
 - **Strictly SFW & Secret Isolation:** MediaHub is strictly SFW-only across all UI, indexers, curated playlists, Peer Mesh sync, Apple TV endpoints, and AI routes (`/mcp`, `/api/v1/*`, `/api/v1/events`, `mcp/media_hub_mcp.py`); adult/XXX categories and releases are stripped unconditionally, and raw `secrets.json` values are never returned.
 - **CSRF / DNS-Rebinding Protection:** Reject any `Origin:` header (`403`) on `/mcp` and `/api/v1/*`, set `Cache-Control: no-store`, keep loopback-only by default unless `MEDIAHUB_MCP_TOKEN` / `agentRemoteToken` is configured (verified with constant-time comparison). Keep the `:3101` TV LAN bridge restricted to RFC 1918 / Tailscale CGNAT addresses and Bearer-authenticated via 6-digit PIN pairing.
 
+## UX & Content Quality Invariants
+- **Clean Home Focus:** Keep the Home view focused immediately on **Up Next / Continue Watching** and **In Your Library** (no rotating hero carousel clutter and no **In Theaters** shelf).
+- **Release Quality Gate:** Filter low-quality `CAM` / `HDCAM` / `TS` / `Telesync` / `Screener` releases out of default movie matching and Smart Download pipelines.
+- **Frontier AI Concierge Only:** Pin MediaHub's AI concierge to top-tier reasoning without exposing downgraded Flash-tier model selector toggles in the UI.
+
 ## Verification Commands
 ```bash
 cd server && npm test
