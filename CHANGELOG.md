@@ -6,8 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v4.7.1] — 2026-12-05
+
 ### Fixed
-- **Zima Remote-Mode Safe Desktop Rebuilds (`scripts/build-windows.ps1`, `scripts/build-app.sh`):** Respects `~/.config/media-hub/mode.json` (`"mode": "zima"`) and disabled/unloaded daemon state so automated desktop wrapper updates never re-enable local `MediaHubDaemon` / `com.mediahub.daemon`; `build-app.sh` now also signs with `CODESIGN_IDENTITY` / `Apple Development:` when available.
+- **Remote-Mode-Safe Desktop Rebuilds & Stable macOS Signing (`f6db61b`, `scripts/build-windows.ps1`, `scripts/build-app.sh`):** Respects `~/.config/media-hub/mode.json` (`"mode": "zima"` / remote mode) and disabled/unloaded daemon state so automated desktop wrapper updates never re-enable local `MediaHubDaemon` / `com.mediahub.daemon`; `build-app.sh` now also signs with `CODESIGN_IDENTITY` / `Apple Development:` when available.
+- **Lockfile Version Sync (`124b847`):** Synced `server/package-lock.json` version metadata cleanly.
+
+### Changed
+- **Documentation & Architecture Refresh (`2026-12-05`):** Updated `README.md` (`v4.7.1`) with Release badge, Linux headless NAS/LXC server & Desktop Remote Hub Mode (`~/.config/media-hub/mode.json`, `MEDIAHUB_ALLOW_PRIVATE_LAN_UI`, `MEDIAHUB_URL`, `MEDIAHUB_STORAGE_LABEL`) documentation, and refreshed `docs/assets/architecture.png`.
 
 ## [v4.7.0] — 2026-12-04
 

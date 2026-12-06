@@ -4,15 +4,16 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# MediaHub (v4.6.0)
+# MediaHub (v4.7.1)
 
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/media-hub?style=flat-square)](https://github.com/mischa-thisness/media-hub/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/mischa-thisness/media-hub/ci.yml?branch=main&style=flat-square)](https://github.com/mischa-thisness/media-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2010%2F11%20%7C%20Apple%20TV%204K%20%7C%20Android%20%7C%20Linux-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
 [![Local First](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20First-16A34A?style=flat-square)](#security-model)
 
-A radically simplified, sovereign **native macOS (Apple Silicon), Windows 10/11 (x64 & ARM64), Apple TV 4K (`tvOS`), and Android** unified media discovery, download, organization, and playback hub — with **Peer Mesh federation, zero-transcode 4K HDR fMP4 HLS streaming, embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP, OpenAPI 3.1, and real-time SSE** — running with only **2 background daemons** (`MediaHub` on `127.0.0.1:3100` + `Prowlarr` on `127.0.0.1:9696`) plus native **IINA** / **mpv.net** / **Apple TV AVPlayer** playback and **Transmission** downloads.
+A radically simplified, sovereign **native macOS (Apple Silicon), Windows 10/11 (x64 & ARM64), headless Linux NAS / Proxmox LXC, Apple TV 4K (`tvOS`), and Android** unified media discovery, download, organization, and playback hub — with **Desktop Remote Hub Mode, Peer Mesh federation, zero-transcode 4K HDR fMP4 HLS streaming, embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP, OpenAPI 3.1, and real-time SSE** — running locally with only **2 background daemons** (`MediaHub` on `127.0.0.1:3100` + `Prowlarr` on `127.0.0.1:9696`) or headless 24/7 on a Linux NAS/LXC, paired with native **IINA** / **mpv.net** / **Apple TV AVPlayer** playback and **Transmission** downloads.
 
 [Highlights](#highlights) · [Apple TV 4K](#apple-tv-4k-mediahubtv--living-room-cinema) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Cross-Platform Parity](#cross-platform-native-feature-parity) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration--runtime-data) · [Security Model](#security-model) · [Documentation](#documentation)
 
@@ -40,6 +41,10 @@ Licensed under the [MIT License](LICENSE).
   - **Liquid Glass Cinema UI & 3D Parallax Assets:** OLED-first ambient focus backdrop that adapts to the focused poster, floating translucent hero metadata bar, focus-safe filter pills, single-line emerald `Watched` & cyan Hub badges, custom 3D layered parallax tvOS App Icon, and wide Top Shelf banner.
   - **Zero-Transcode 4K HDR / Dolby Vision HLS Remux:** Streams local `.mkv` / `.mp4` libraries directly from any paired Mac or Windows hub over LAN (`:3101`) or Tailscale (`:8446`) using on-the-fly FFmpeg fragmented MP4 (`-c:v copy -tag:v hvc1`) with Dolby Vision/HDR10 preservation, multi-track AC3/AAC surround audio, and WebVTT subtitles — zero CPU video transcoding.
   - **1-Click Target Hub Switcher, Trailers, Cast & Live Top Shelf:** Route downloads to either paired desktop hub with inline live download progress, watch native TMDB trailers, browse Cast & Actor Filmography sheets and More Like This rails, enjoy in-player **Up Next** auto-play countdowns plus native `AVKit` Audio Track & 1-click OpenSubtitles menus, and resume right from the Apple TV home screen via the `MediaHubTVTopShelf` extension (`mediahubtv://` deep links).
+
+- **Headless Linux NAS / Proxmox LXC & Desktop Remote Hub Mode (`v4.7.x`):**
+  - Run the MediaHub daemon 24/7 on a dedicated headless Linux NAS / Proxmox LXC with opt-in private-LAN/Tailscale UI access (`MEDIAHUB_ALLOW_PRIVATE_LAN_UI=1`), ext4/hardlink zero-copy organizing, and custom storage labels (`MEDIAHUB_STORAGE_LABEL`).
+  - Point native macOS (`MediaHub.app`) and Windows 11 (`MediaHub.exe` + `MpvPlayerBridge`) shells at your remote hub via `~/.config/media-hub/mode.json` (`"mode": "remote"` or `"zima"`, automatic `remoteLanUrl` → `remoteTailscaleUrl` failover) or `MEDIAHUB_URL`, while keeping native local `IINA`/`mpv.net` playback and remote-mode-safe desktop rebuilds that preserve disabled local daemons.
 
 - **Peer Mesh Multi-Machine Federation (`:8446`):**
   - Pair macOS and Windows MediaHub nodes over LAN or Tailscale with **two-way CRDT watch progress & completion sync**, delete tombstones, shared local FTS5 torrent index replication, cross-hub stream handoff, and unified library badges (`Mac Hub` / `PC Hub`).
@@ -153,9 +158,9 @@ See [mcp/README.md](mcp/README.md) for full client configs, remote Bearer auth, 
 | :--- | :--- | :--- | :--- |
 | **Native Shell** | Swift `WKWebView` (`MediaHubApp.swift` → `/Applications/MediaHub.app`) | C# / .NET 8 WinForms + **Edge WebView2** (`windows/MediaHubApp/` → `MediaHub.exe`) with DWM dark titlebar & system tray | Native SwiftUI **Liquid Glass** app (`tvos/MediaHubTV/`) + Live Top Shelf Extension & 3D parallax icon |
 | **Native Player + Live Sync** | `iina-cli` + Unix-socket mpv IPC two-way sync | `mpv.net` / `mpv` + **Windows Named Pipe** (`\\.\pipe\mediahub-mpv-*`) two-way sync | Native `AVPlayer` over Zero-Transcode fMP4 HLS (`hvc1` / HDR / DV) + in-player Up Next & Audio/Sub bar |
-| **Zero-Copy Organizer & Mesh** | APFS clone (`COPYFILE_FICLONE`) + macOS Trash + Peer Mesh (`:8446`) | NTFS hardlink (`fs.linkSync`) + Windows Recycle Bin + Peer Mesh (`:8446`) | Streams from & triggers downloads on either paired Mac or Windows Hub via 1-click switcher |
-| **Discovery & Pairing** | Local daemon `:3100` + TV LAN bridge `:3101` + UDP `:3102` | Local daemon `:3100` + TV LAN bridge `:3101` + UDP `:3102` | Automatic UDP/Bonjour discovery + 6-digit PIN pairing + Tailscale fallback |
-| **Daemon / App Lifecycle** | `launchd` (`com.mediahub.daemon`) | Windows Scheduled Task (`MediaHubDaemon`) or hidden `node.exe` | Wireless `devicectl` deploy + optional 5-day background auto-refresh LaunchAgent |
+| **Zero-Copy Organizer & Mesh** | APFS clone (`COPYFILE_FICLONE`) + macOS Trash + Peer Mesh (`:8446`) + Remote Hub Mode | NTFS hardlink (`fs.linkSync`) + Windows Recycle Bin + Peer Mesh (`:8446`) + Remote Hub Mode | Streams from & triggers downloads on any paired Mac, Windows, or Linux NAS Hub via 1-click switcher |
+| **Discovery & Pairing** | Local daemon `:3100` (or `~/.config/media-hub/mode.json` remote) + TV LAN `:3101` + UDP `:3102` | Local daemon `:3100` (or `~/.config/media-hub/mode.json` remote) + TV LAN `:3101` + UDP `:3102` | Automatic UDP/Bonjour discovery + 6-digit PIN pairing + Tailscale fallback |
+| **Daemon / App Lifecycle** | `launchd` (`com.mediahub.daemon`) + stable `CODESIGN_IDENTITY` / Apple Dev signing | Windows Scheduled Task (`MediaHubDaemon`) or hidden `node.exe` (auto-skipped in remote mode) | Wireless `devicectl` deploy + optional 5-day background auto-refresh LaunchAgent |
 | **Local Games & Travel** | `.app` / `.dmg` + Retro ROMs + Android ADB sync | `.exe` / `.lnk` / `.msi` + Steam shelf + Retro ROMs + ADB sync | Living-room Movies, TV, Curated Lists, Trailers, Cast & Filmography |
 
 ---
@@ -257,13 +262,28 @@ cd media-hub
 ./scripts/install-tvos-autorefresh.sh
 ```
 
-### Headless Server (macOS / Windows / Linux)
+### Headless Server & Linux NAS / Proxmox LXC (macOS / Windows / Linux)
 ```bash
 cd server && npm ci && npm run build
 cd ../web && npm ci && npm run build
 cd ../server && npm start
 # Ready on http://127.0.0.1:3100 (UI & MCP) and private LAN :3101 (Apple TV bridge)
+
+# Optional: dedicated headless Linux NAS/LXC UI mode (private RFC 1918 LAN / Tailscale only)
+MEDIAHUB_ALLOW_PRIVATE_LAN_UI=1 MEDIAHUB_STORAGE_LABEL="NAS Pool (ext4)" npm start
 ```
+
+### Desktop Remote Hub Mode (`~/.config/media-hub/mode.json`)
+To connect `MediaHub.app` (macOS) or `MediaHub.exe` (Windows 11) directly to a remote Linux NAS/LXC hub with automatic LAN → Tailscale failover (without starting a local desktop daemon), create `~/.config/media-hub/mode.json` (or set `MEDIAHUB_URL`):
+```json
+{
+  "mode": "remote",
+  "label": "Home NAS",
+  "remoteLanUrl": "http://192.168.1.50:3100",
+  "remoteTailscaleUrl": "http://100.64.0.50:3100"
+}
+```
+Both `./scripts/build-app.sh` (which also auto-signs with `CODESIGN_IDENTITY` / `Apple Development:` when present) and `.\scripts\build-windows.ps1` automatically respect remote mode and never re-enable a disabled local daemon during desktop wrapper rebuilds.
 
 ### Running Tests
 ```bash
@@ -275,7 +295,7 @@ python3 mcp/media_hub_mcp.py --self-test
 
 ## Configuration & Runtime Data
 
-No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `TMDB_API_KEY`, `PROWLARR_API_KEY`, `TRANSMISSION_RPC_URL`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`):
+No API keys, tokens, or personal data are stored in this repository. Runtime paths are resolved per OS (see [config/secrets.example.json](config/secrets.example.json)) and can be overridden via environment variables (`MEDIAHUB_DATA_DIR`, `MEDIAHUB_MEDIA_DIR`, `MEDIAHUB_DOWNLOADS_DIR`, `MEDIAHUB_URL`, `MEDIAHUB_ALLOW_PRIVATE_LAN_UI`, `MEDIAHUB_STORAGE_LABEL`, `TMDB_API_KEY`, `PROWLARR_API_KEY`, `TRANSMISSION_RPC_URL`, `MEDIAHUB_PLAYER_PATH`, `MEDIAHUB_MCP_ENABLED`, `MEDIAHUB_MCP_TOKEN`):
 
 | File | macOS | Windows |
 | :--- | :--- | :--- |
