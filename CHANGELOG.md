@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
 - **Agent Workspace Context (`AGENTS.md`):** Folded MediaHub UX and release-quality invariants (clean Home focus without In Theaters shelf, CAM/HDCAM/TS/Screener filtering, frontier AI concierge pinning) directly into `AGENTS.md`.
 
 ## [v4.7.1] — 2026-12-05

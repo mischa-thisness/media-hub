@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`media-hub` v4.1.0)
 
-MediaHub ships as a **first-class, AI-agent-native local media platform** with zero cloud lock-in. Whenever the MediaHub daemon (`127.0.0.1:3100`) is running, it directly exposes:
+MediaHub ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE server**. Whenever the MediaHub daemon (`127.0.0.1:3100`) is running, it directly exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:3100/mcp` (JSON-RPC 2.0, MCP protocol versions `2024-11-05`–`2026-01-26`, zero extra runtime dependencies)
 - **Universal Stdio / HTTP MCP Bridge:** `python3 mcp/media_hub_mcp.py` (Python 3.9+ stdlib only, zero `pip` packages, with read-only SQLite offline fallback when the daemon is stopped)

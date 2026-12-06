@@ -6,7 +6,7 @@ If you discover a security issue in MediaHub — including CSRF/DNS-rebinding by
 
 ## Security Architecture & Guardrails
 
-MediaHub is engineered as a **strictly local-first** daemon (`127.0.0.1:3100`) with defense-in-depth protections:
+MediaHub binds strictly to loopback (`127.0.0.1:3100`) by default with explicit LAN/Tailscale authentication boundaries and defense-in-depth protections:
 
 1. **Loopback-Only Binding & CSRF / DNS-Rebinding Defense**
    - Core routes validate local `Host` headers (`localhost`, `127.0.0.1`, `[::1]`) and reject cross-origin browser requests (`403`).

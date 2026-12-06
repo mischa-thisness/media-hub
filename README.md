@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
-  <img src="docs/assets/hero-banner.png" alt="MediaHub — SOVEREIGN CINEMA HUB" width="100%" />
+  <img src="docs/assets/hero-banner.png" alt="MediaHub — 2-Daemon Native Cinema Hub" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # MediaHub (v4.7.1)
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2010%2F11%20%7C%20Apple%20TV%204K%20%7C%20Android%20%7C%20Linux-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Local First](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20First-16A34A?style=flat-square)](#security-model)
+[![Streaming](https://img.shields.io/badge/Streaming-Zero--Transcode_4K_HDR_HLS-FF1E56?style=flat-square)](#apple-tv-4k-mediahubtv--living-room-cinema)
 
-A radically simplified, sovereign **native macOS (Apple Silicon), Windows 10/11 (x64 & ARM64), headless Linux NAS / Proxmox LXC, Apple TV 4K (`tvOS`), and Android** unified media discovery, download, organization, and playback hub — with **Desktop Remote Hub Mode, Peer Mesh federation, zero-transcode 4K HDR fMP4 HLS streaming, embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP, OpenAPI 3.1, and real-time SSE** — running locally with only **2 background daemons** (`MediaHub` on `127.0.0.1:3100` + `Prowlarr` on `127.0.0.1:9696`) or headless 24/7 on a Linux NAS/LXC, paired with native **IINA** / **mpv.net** / **Apple TV AVPlayer** playback and **Transmission** downloads.
+A minimal 2-daemon **native macOS (Apple Silicon), Windows 10/11 (x64 & ARM64), headless Linux NAS / Proxmox LXC, Apple TV 4K (`tvOS`), and Android** unified media discovery, download, organization, and playback hub — with **Desktop Remote Hub Mode, Peer Mesh federation, zero-transcode 4K HDR fMP4 HLS streaming, embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP, OpenAPI 3.1, and real-time SSE** — running locally with only **2 background daemons** (`MediaHub` on `127.0.0.1:3100` + `Prowlarr` on `127.0.0.1:9696`) or headless 24/7 on a Linux NAS/LXC, paired with native **IINA** / **mpv.net** / **Apple TV AVPlayer** playback and **Transmission** downloads.
 
 [Highlights](#highlights) · [Apple TV 4K](#apple-tv-4k-mediahubtv--living-room-cinema) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Cross-Platform Parity](#cross-platform-native-feature-parity) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration--runtime-data) · [Security Model](#security-model) · [Documentation](#documentation)
 
@@ -21,7 +21,7 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
@@ -31,7 +31,7 @@ Licensed under the [MIT License](LICENSE).
 <p align="center">
   <img src="docs/assets/showcase-appletv.png" alt="MediaHubTV Native Apple TV 4K Visual Showcase — Liquid Glass, 3D Parallax Icon, Top Shelf & Zero-Transcode 4K HDR HLS" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -165,13 +165,13 @@ See [mcp/README.md](mcp/README.md) for full client configs, remote Bearer auth, 
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="MediaHub Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 

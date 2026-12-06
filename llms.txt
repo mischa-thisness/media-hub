@@ -1,6 +1,6 @@
 # MediaHub (v4.6.0)
 
-> Sovereign local-first native macOS, Windows 10/11, Apple TV 4K (`tvOS`), and Android unified media discovery, Peer Mesh federation, download, organization, zero-transcode 4K HDR HLS streaming, and native IINA/mpv/AVPlayer cinema hub with embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP bridge, OpenAPI 3.1, and real-time SSE.
+> 2-daemon native macOS, Windows 10/11, Apple TV 4K (`tvOS`), headless Linux NAS/LXC, and Android media discovery, Peer Mesh federation, download, organization, zero-transcode 4K HDR HLS streaming, and native IINA/mpv/AVPlayer cinema hub with embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP bridge, OpenAPI 3.1, and real-time SSE.
 
 ## Quick AI Agent Connection
 
