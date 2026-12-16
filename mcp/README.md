@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`media-hub` v4.1.0)
+# MCP & AI Agent Integration (`media-hub` v4.7.1)
 
 MediaHub ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE server**. Whenever the MediaHub daemon (`127.0.0.1:3100`) is running, it directly exposes:
 

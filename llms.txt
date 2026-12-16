@@ -1,4 +1,4 @@
-# MediaHub (v4.6.0)
+# MediaHub (v4.7.1)
 
 > 2-daemon native macOS, Windows 10/11, Apple TV 4K (`tvOS`), headless Linux NAS/LXC, and Android media discovery, Peer Mesh federation, download, organization, zero-transcode 4K HDR HLS streaming, and native IINA/mpv/AVPlayer cinema hub with embedded Streamable HTTP MCP, universal Python stdio/HTTP MCP bridge, OpenAPI 3.1, and real-time SSE.
 
@@ -41,7 +41,8 @@
 - `diagnose-media-stack`
 
 ## Hard Security Boundaries
-- Loopback-only (`127.0.0.1`) by default; rejects any browser `Origin:` header (`403`) with `Cache-Control: no-store`.
+- Loopback-only (`127.0.0.1`) by default (verified via TCP socket `remoteAddress`, not HTTP `Host` alone); rejects any browser `Origin:` header (`403`) with `Cache-Control: no-store`.
+- Linux headless NAS/LXC & Desktop Remote Hub Mode (`~/.config/media-hub/mode.json`, `MEDIAHUB_ALLOW_PRIVATE_LAN_UI`, `MEDIAHUB_URL`, `MEDIAHUB_STORAGE_LABEL`) keeps remote-mode desktop rebuilds safe without re-enabling local daemons.
 - Private-LAN Apple TV bridge (`:3101`) is restricted to RFC 1918 / Tailscale CGNAT addresses and gated behind 6-digit PIN pairing + Bearer auth.
 - Optional remote access via timing-safe `Authorization: Bearer <MEDIAHUB_MCP_TOKEN>` and master toggle `agent_mcp_enabled`.
 - **Strictly SFW-only (`sfw_only: true`) and automatic secret redaction (`secrets.json` keys and tokens are never exposed to AI agents).**

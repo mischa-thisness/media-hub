@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-media_hub_mcp.py — Universal Zero-Dependency MCP Server & Bridge for MediaHub (v4.1.0).
+media_hub_mcp.py — Universal Zero-Dependency MCP Server & Bridge for MediaHub (v4.7.1).
 
 Pure Python 3.9+ standard library (zero pip dependencies). Works on macOS, Windows, and Linux:
   1. Live Fast Path: Proxies MCP JSON-RPC 2.0 to MediaHub's embedded Streamable HTTP MCP
@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "media-hub"
-SERVER_VERSION = "4.6.0"
+SERVER_VERSION = "4.7.1"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 DEFAULT_PROTOCOL = "2025-11-25"
 ADULT_TOKENS = {"adult", "private", "xxx"}
